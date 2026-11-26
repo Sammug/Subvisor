@@ -31,6 +31,13 @@
       "command": "cargo run -p helm-protocol --bin export-schema",
       "options": { "cwd": "${workspaceFolder}/daemon" },
       "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "protocol: gen",
+      "type": "shell",
+      "command": "npx --yes pnpm@12.23.0 --dir protocol install && npx --yes pnpm@12.23.0 --dir protocol gen",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
     }
   ]
 }

@@ -1,0 +1,12 @@
+{
+  "name": "helm-protocol-codegen",
+  "private": true,
+  "description": "Generates Kotlin and TypeScript types from protocol/schemas",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "gen": "bash scripts/gen.sh"
+  },
+  "devDependencies": {
+    "quicktype": "26.0.0"
+  }
+}
