@@ -35,7 +35,7 @@
     {
       "label": "protocol: gen",
       "type": "shell",
-      "command": "npx --yes pnpm@12.23.0 --dir protocol install && npx --yes pnpm@12.23.0 --dir protocol gen",
+      "command": "npm --prefix protocol ci && npm --prefix protocol run gen",
       "options": { "cwd": "${workspaceFolder}" },
       "problemMatcher": []
     }

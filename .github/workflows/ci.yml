@@ -32,12 +32,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: protocol/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pnpm --dir protocol install --frozen-lockfile
-      - run: pnpm --dir protocol gen
+      - run: npm --prefix protocol ci
+      - run: npm --prefix protocol run gen
       - run: git diff --exit-code protocol/generated

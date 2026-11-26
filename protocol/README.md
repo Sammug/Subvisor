@@ -16,8 +16,8 @@ Wire protocol artifacts shared by every Helm client (PLAN.md §4).
 Flow when the protocol changes: edit the Rust types → `export-schema` (above) → `gen`:
 
 ```sh
-npx --yes pnpm@12.23.0 --dir protocol install
-npx --yes pnpm@12.23.0 --dir protocol gen
+npm --prefix protocol ci
+npm --prefix protocol run gen
 ```
 
-(`pnpm --dir protocol gen` also works if pnpm is on your PATH; the version is pinned via `packageManager` in `package.json`.) Commit the regenerated files. CI (`protocol-codegen`) fails if they are stale.
+Commit the regenerated files. CI (`protocol-codegen`) fails if they are stale.
