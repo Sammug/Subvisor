@@ -1,3 +1,5 @@
 //! Agent supervisor, lifecycle FSM and event bus.
-//!
-//! Placeholder — see PLAN.md §3.3.
+
+pub mod bus;
+pub mod fsm;
+pub mod redact;
