@@ -5,12 +5,21 @@
 //! the Kotlin (plugin) and TypeScript (web, VS Code) types are generated.
 //! Never hand-edit the generated files.
 
+pub mod payloads;
+pub mod rpc;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::{Deserialize, Serialize};
+
+pub use payloads::*;
+pub use rpc::{
+    DispatchParams, DispatchResult, HelloParams, HelloResult, KillParams, KillResult, RequestId,
+    RpcError, RpcNotification, RpcRequest, RpcResponse, SubscribeParams,
+};
 
 /// Major protocol version carried in every event's `v` field.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -38,6 +47,8 @@ pub struct Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum EventKind {
+    #[serde(rename = "session.started")]
+    SessionStarted,
     #[serde(rename = "message.delta")]
     MessageDelta,
     #[serde(rename = "reasoning.delta")]
@@ -83,6 +94,13 @@ pub enum AgentState {
     Killed,
 }
 
+impl AgentState {
+    /// True once the agent can make no further progress.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Killed)
+    }
+}
+
 /// Contents of the discovery file `~/.helm/daemon.json` (mode 0600).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +117,25 @@ pub fn schemas() -> BTreeMap<&'static str, Schema> {
         ("event", schema_for!(Event)),
         ("agent-state", schema_for!(AgentState)),
         ("daemon-info", schema_for!(DaemonInfo)),
+        ("rpc-request", schema_for!(RpcRequest)),
+        ("rpc-response", schema_for!(RpcResponse)),
+        ("rpc-notification", schema_for!(RpcNotification)),
+        ("hello-params", schema_for!(HelloParams)),
+        ("hello-result", schema_for!(HelloResult)),
+        ("dispatch-params", schema_for!(DispatchParams)),
+        ("dispatch-result", schema_for!(DispatchResult)),
+        ("kill-params", schema_for!(KillParams)),
+        ("kill-result", schema_for!(KillResult)),
+        ("subscribe-params", schema_for!(SubscribeParams)),
+        ("state-payload", schema_for!(StatePayload)),
+        ("text-delta-payload", schema_for!(TextDeltaPayload)),
+        (
+            "session-started-payload",
+            schema_for!(SessionStartedPayload),
+        ),
+        ("tool-call-payload", schema_for!(ToolCallPayload)),
+        ("tool-result-payload", schema_for!(ToolResultPayload)),
+        ("error-payload", schema_for!(ErrorPayload)),
     ])
 }
 

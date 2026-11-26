@@ -65,6 +65,7 @@
     "EventKind": {
       "type": "string",
       "enum": [
+        "session.started",
         "message.delta",
         "reasoning.delta",
         "tool_call.requested",

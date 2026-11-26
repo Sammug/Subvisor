@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HelloResult",
+  "type": "object",
+  "properties": {
+    "daemonVersion": {
+      "type": "string"
+    },
+    "protocol": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "daemonVersion",
+    "protocol"
+  ]
+}

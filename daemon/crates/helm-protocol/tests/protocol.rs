@@ -40,3 +40,55 @@ fn event_fixtures_round_trip() {
     }
     assert!(count > 0, "no event fixtures found in {}", dir.display());
 }
+
+mod rpc_types {
+    use helm_protocol::rpc::{RequestId, RpcError, RpcRequest, RpcResponse};
+    use helm_protocol::{AgentState, DispatchParams};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn dispatch_params_defaults_provider_to_claude_code() {
+        let p: DispatchParams = serde_json::from_str(r#"{"prompt":"p","cwd":"/r"}"#).unwrap();
+        assert_eq!(p.provider, "claude-code");
+        assert_eq!(p.model, None);
+    }
+
+    #[test]
+    fn rpc_response_ok_omits_error() {
+        let v = serde_json::to_value(RpcResponse::ok(RequestId::Num(1), json!({}))).unwrap();
+        assert_eq!(v, json!({"jsonrpc":"2.0","id":1,"result":{}}));
+    }
+
+    #[test]
+    fn rpc_response_err_with_unknown_id_is_null() {
+        let err = RpcError {
+            code: -32700,
+            message: "parse error".into(),
+            data: None,
+        };
+        let v = serde_json::to_value(RpcResponse::err(None, err)).unwrap();
+        assert_eq!(v["id"], Value::Null);
+        assert!(v.get("id").is_some());
+        assert!(v.get("result").is_none());
+        assert_eq!(v["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn rpc_request_accepts_string_id() {
+        let r: RpcRequest =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":"a","method":"m"}"#).unwrap();
+        assert_eq!(r.id, RequestId::Str("a".into()));
+        assert_eq!(r.params, Value::Null);
+    }
+
+    #[test]
+    fn terminal_states() {
+        use AgentState::*;
+        for s in [Completed, Failed, Killed] {
+            assert!(s.is_terminal(), "{s:?}");
+        }
+        for s in [Created, Running, AwaitingApproval, Paused] {
+            assert!(!s.is_terminal(), "{s:?}");
+        }
+    }
+}

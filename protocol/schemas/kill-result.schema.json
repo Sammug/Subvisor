@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KillResult",
+  "type": "object",
+  "properties": {
+    "state": {
+      "$ref": "#/$defs/AgentState"
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "$defs": {
+    "AgentState": {
+      "description": "Agent lifecycle state (PLAN.md §3.2).",
+      "type": "string",
+      "enum": [
+        "created",
+        "running",
+        "awaitingApproval",
+        "paused",
+        "completed",
+        "failed",
+        "killed"
+      ]
+    }
+  }
+}

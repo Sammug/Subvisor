@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolCallPayload",
+  "type": "object",
+  "properties": {
+    "args": true,
+    "callId": {
+      "type": "string"
+    },
+    "risk": {
+      "$ref": "#/$defs/Risk"
+    },
+    "tool": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "callId",
+    "tool",
+    "args",
+    "risk"
+  ],
+  "$defs": {
+    "Risk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  }
+}

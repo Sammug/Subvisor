@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolResultPayload",
+  "description": "`output` is truncated to 2048 chars plus `\"…\"` by the producer.",
+  "type": "object",
+  "properties": {
+    "callId": {
+      "type": "string"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "output": {
+      "type": "string"
+    },
+    "tool": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "callId",
+    "tool",
+    "ok",
+    "output"
+  ]
+}

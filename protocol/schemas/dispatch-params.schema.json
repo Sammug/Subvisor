@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DispatchParams",
+  "type": "object",
+  "properties": {
+    "cwd": {
+      "type": "string"
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "prompt": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string",
+      "default": "claude-code"
+    }
+  },
+  "required": [
+    "prompt",
+    "cwd"
+  ]
+}
