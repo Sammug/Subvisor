@@ -83,6 +83,17 @@ impl Store {
     /// Open (creating if needed) a database file, run migrations, enable WAL.
     /// On Unix the file is restricted to mode 0600.
     pub async fn open(path: &Path) -> Result<Store, StoreError> {
+        // Pre-create at 0600 so SQLite's -wal/-shm sidecars inherit the mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
+        }
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)

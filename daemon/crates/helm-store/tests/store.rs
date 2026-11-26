@@ -86,7 +86,15 @@ async fn db_file_is_0600() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helm.db");
-    let _store = Store::open(&path).await.unwrap();
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let store = Store::open(&path).await.unwrap();
+    store.append(draft("A")).await.unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    let wal = dir.path().join("helm.db-wal");
+    assert!(wal.exists(), "WAL sidecar should exist while store is open");
+    assert_eq!(mode(&wal), 0o600);
+    let shm = dir.path().join("helm.db-shm");
+    if shm.exists() {
+        assert_eq!(mode(&shm), 0o600);
+    }
 }
