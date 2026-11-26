@@ -31,3 +31,6 @@ dist/
 # Secrets
 .env
 .env.*
+
+# Superpowers SDD scratch
+.superpowers/
