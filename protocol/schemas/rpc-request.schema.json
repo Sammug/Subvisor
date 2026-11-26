@@ -4,7 +4,7 @@
   "type": "object",
   "properties": {
     "id": {
-      "$ref": "#/$defs/RequestId"
+      "description": "JSON-RPC id: a number or a string (any JSON value in the schema for codegen)."
     },
     "jsonrpc": {
       "type": "string"
@@ -20,19 +20,5 @@
     "jsonrpc",
     "id",
     "method"
-  ],
-  "$defs": {
-    "RequestId": {
-      "description": "JSON-RPC request id: number or string.",
-      "anyOf": [
-        {
-          "type": "integer",
-          "format": "int64"
-        },
-        {
-          "type": "string"
-        }
-      ]
-    }
-  }
+  ]
 }

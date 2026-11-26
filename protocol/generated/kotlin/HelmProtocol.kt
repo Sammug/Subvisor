@@ -23,11 +23,7 @@
 // val toolCallPayload       = json.parse(ToolCallPayload.serializer(), jsonString)
 // val toolResultPayload     = json.parse(ToolResultPayload.serializer(), jsonString)
 
-@file:UseSerializers(OffsetDateTimeSerializer::class)
-
 package dev.helm.protocol
-
-import java.time.OffsetDateTime
 
 import kotlinx.serialization.*
 import kotlinx.serialization.json.*
@@ -86,7 +82,11 @@ data class Event (
     @SerialName("taskId")
     val taskID: String? = null,
 
-    val ts: OffsetDateTime,
+    /**
+     * RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.
+     */
+    val ts: String,
+
     val usage: EventSchema? = null,
     val v: Long
 )
@@ -163,17 +163,15 @@ data class RPCNotification (
 
 @Serializable
 data class RPCRequest (
-    val id: RPCRequestID,
+    /**
+     * JSON-RPC id: a number or a string (any JSON value in the schema for codegen).
+     */
+    val id: JsonElement?,
+
     val jsonrpc: String,
     val method: String,
     val params: JsonElement? = null
 )
-
-@Serializable
-sealed class RPCRequestID {
-    class IntegerValue(val value: Long)  : RPCRequestID()
-    class StringValue(val value: String) : RPCRequestID()
-}
 
 /**
  * Response envelope. `id` is always emitted (`null` when the request id is unknown).
@@ -181,7 +179,12 @@ sealed class RPCRequestID {
 @Serializable
 data class RPCResponse (
     val error: RPCResponseSchema? = null,
-    val id: RPCResponseID? = null,
+
+    /**
+     * JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen).
+     */
+    val id: JsonElement? = null,
+
     val jsonrpc: String,
     val result: JsonElement? = null
 )
@@ -192,13 +195,6 @@ data class RPCResponseSchema (
     val data: JsonElement? = null,
     val message: String
 )
-
-@Serializable
-sealed class RPCResponseID {
-    class IntegerValue(val value: Long)  : RPCResponseID()
-    class StringValue(val value: String) : RPCResponseID()
-    class NullValue()                    : RPCResponseID()
-}
 
 @Serializable
 data class SessionStartedPayload (
@@ -267,11 +263,3 @@ data class ToolResultPayload (
     val output: String,
     val tool: String
 )
-
-object OffsetDateTimeSerializer : KSerializer<OffsetDateTime> {
-    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("OffsetDateTime", PrimitiveKind.STRING)
-    override fun deserialize(decoder: Decoder): OffsetDateTime = OffsetDateTime.parse(decoder.decodeString())
-    override fun serialize(encoder: Encoder, value: OffsetDateTime) {
-        encoder.encodeString(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(value))
-    }
-}

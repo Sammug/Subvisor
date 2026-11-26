@@ -18,6 +18,8 @@ pub enum RequestId {
 #[serde(rename_all = "camelCase")]
 pub struct RpcRequest {
     pub jsonrpc: String,
+    /// JSON-RPC id: a number or a string (any JSON value in the schema for codegen).
+    #[schemars(with = "serde_json::Value")]
     pub id: RequestId,
     pub method: String,
     #[serde(default)]
@@ -29,6 +31,8 @@ pub struct RpcRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RpcResponse {
     pub jsonrpc: String,
+    /// JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen).
+    #[schemars(with = "Option<serde_json::Value>")]
     pub id: Option<RequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,

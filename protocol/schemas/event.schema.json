@@ -34,8 +34,8 @@
       ]
     },
     "ts": {
-      "type": "string",
-      "format": "date-time"
+      "description": "RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.",
+      "type": "string"
     },
     "usage": {
       "anyOf": [

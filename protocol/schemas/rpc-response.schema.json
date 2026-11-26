@@ -15,14 +15,7 @@
       ]
     },
     "id": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/RequestId"
-        },
-        {
-          "type": "null"
-        }
-      ]
+      "description": "JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen)."
     },
     "jsonrpc": {
       "type": "string"
@@ -33,18 +26,6 @@
     "jsonrpc"
   ],
   "$defs": {
-    "RequestId": {
-      "description": "JSON-RPC request id: number or string.",
-      "anyOf": [
-        {
-          "type": "integer",
-          "format": "int64"
-        },
-        {
-          "type": "string"
-        }
-      ]
-    },
     "RpcError": {
       "type": "object",
       "properties": {

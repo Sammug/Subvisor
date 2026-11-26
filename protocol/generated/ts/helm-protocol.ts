@@ -43,9 +43,12 @@ export interface Event {
     provider: string;
     seq:      number;
     taskId?:  null | string;
-    ts:       Date;
-    usage?:   null | EventSchema;
-    v:        number;
+    /**
+     * RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.
+     */
+    ts:     string;
+    usage?: null | EventSchema;
+    v:      number;
     [property: string]: unknown;
 }
 
@@ -97,7 +100,10 @@ export interface RPCNotification {
 }
 
 export interface RPCRequest {
-    id:      number | string;
+    /**
+     * JSON-RPC id: a number or a string (any JSON value in the schema for codegen).
+     */
+    id:      unknown;
     jsonrpc: string;
     method:  string;
     params?: unknown;
@@ -108,8 +114,11 @@ export interface RPCRequest {
  * Response envelope. `id` is always emitted (`null` when the request id is unknown).
  */
 export interface RPCResponse {
-    error?:  null | RPCResponseSchema;
-    id?:     number | null | string;
+    error?: null | RPCResponseSchema;
+    /**
+     * JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen).
+     */
+    id?:     unknown;
     jsonrpc: string;
     result?: unknown;
     [property: string]: unknown;

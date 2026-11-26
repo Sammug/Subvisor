@@ -31,6 +31,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub struct Event {
     pub v: u32,
     pub seq: u64,
+    /// RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.
+    #[schemars(with = "String")]
     pub ts: DateTime<Utc>,
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
