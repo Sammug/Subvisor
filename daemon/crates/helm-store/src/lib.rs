@@ -1,3 +1,173 @@
-//! SQLite persistence (sqlx): event log, checkpoints, policies, skills registry.
+//! SQLite persistence (sqlx): append-only event log.
 //!
-//! Placeholder — see PLAN.md §3.3.
+//! See PLAN.md §3.3.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use chrono::{DateTime, SubsecRound, Utc};
+use helm_protocol::{Event, EventKind, PROTOCOL_VERSION, Usage};
+use serde_json::Value;
+use sqlx::Row;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
+};
+
+/// Errors produced by the store.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid timestamp: {0}")]
+    Timestamp(#[from] chrono::ParseError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("corrupt row: {0}")]
+    Corrupt(String),
+}
+
+/// An event before the store assigns `v`, `seq` and `ts`.
+#[derive(Debug, Clone)]
+pub struct EventDraft {
+    pub agent_id: String,
+    pub task_id: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+    pub kind: EventKind,
+    pub payload: Value,
+    pub usage: Option<Usage>,
+}
+
+/// Append-only SQLite event log.
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+}
+
+fn kind_to_str(kind: EventKind) -> Result<String, StoreError> {
+    match serde_json::to_value(kind)? {
+        Value::String(s) => Ok(s),
+        other => Err(StoreError::Corrupt(format!("kind serialized to {other}"))),
+    }
+}
+
+fn kind_from_str(s: &str) -> Result<EventKind, StoreError> {
+    Ok(serde_json::from_value(Value::String(s.to_owned()))?)
+}
+
+fn row_to_event(row: &SqliteRow) -> Result<Event, StoreError> {
+    let seq: i64 = row.try_get("seq")?;
+    let ts: String = row.try_get("ts")?;
+    let kind: String = row.try_get("kind")?;
+    let payload: String = row.try_get("payload")?;
+    let usage: Option<String> = row.try_get("usage")?;
+    Ok(Event {
+        v: PROTOCOL_VERSION,
+        seq: u64::try_from(seq).map_err(|_| StoreError::Corrupt(format!("negative seq {seq}")))?,
+        ts: DateTime::parse_from_rfc3339(&ts)?.with_timezone(&Utc),
+        agent_id: row.try_get("agent_id")?,
+        task_id: row.try_get("task_id")?,
+        provider: row.try_get("provider")?,
+        model: row.try_get("model")?,
+        kind: kind_from_str(&kind)?,
+        payload: serde_json::from_str(&payload)?,
+        usage: usage.as_deref().map(serde_json::from_str).transpose()?,
+    })
+}
+
+impl Store {
+    /// Open (creating if needed) a database file, run migrations, enable WAL.
+    /// On Unix the file is restricted to mode 0600.
+    pub async fn open(path: &Path) -> Result<Store, StoreError> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await?;
+        sqlx::migrate!().run(&pool).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Store { pool })
+    }
+
+    /// Open an in-memory database (single connection: memory DBs are per-connection).
+    pub async fn open_memory() -> Result<Store, StoreError> {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        Ok(Store { pool })
+    }
+
+    /// Append an event, assigning `seq` and `ts` (UTC, millisecond precision).
+    pub async fn append(&self, draft: EventDraft) -> Result<Event, StoreError> {
+        let ts = Utc::now().trunc_subsecs(3);
+        let kind = kind_to_str(draft.kind)?;
+        let payload = serde_json::to_string(&draft.payload)?;
+        let usage = draft
+            .usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let ts_str = ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let result = sqlx::query(
+            "INSERT INTO events (ts, agent_id, task_id, provider, model, kind, payload, usage) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&ts_str)
+        .bind(&draft.agent_id)
+        .bind(&draft.task_id)
+        .bind(&draft.provider)
+        .bind(&draft.model)
+        .bind(&kind)
+        .bind(&payload)
+        .bind(&usage)
+        .execute(&self.pool)
+        .await?;
+        let seq = u64::try_from(result.last_insert_rowid())
+            .map_err(|_| StoreError::Corrupt("negative rowid".into()))?;
+        Ok(Event {
+            v: PROTOCOL_VERSION,
+            seq,
+            ts,
+            agent_id: draft.agent_id,
+            task_id: draft.task_id,
+            provider: draft.provider,
+            model: draft.model,
+            kind: draft.kind,
+            payload: draft.payload,
+            usage: draft.usage,
+        })
+    }
+
+    /// Events with `seq > after_seq`, ascending, at most `limit`.
+    /// `agent_id = None` returns all agents' events.
+    pub async fn events_after(
+        &self,
+        agent_id: Option<&str>,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>, StoreError> {
+        let after = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT seq, ts, agent_id, task_id, provider, model, kind, payload, usage \
+             FROM events WHERE seq > ?1 AND (?2 IS NULL OR agent_id = ?2) \
+             ORDER BY seq ASC LIMIT ?3",
+        )
+        .bind(after)
+        .bind(agent_id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_event).collect()
+    }
+}

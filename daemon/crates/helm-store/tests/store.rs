@@ -1,0 +1,92 @@
+use helm_protocol::{EventKind, Usage};
+use helm_store::{EventDraft, Store};
+use serde_json::json;
+
+fn draft(agent: &str) -> EventDraft {
+    EventDraft {
+        agent_id: agent.into(),
+        task_id: None,
+        provider: "test".into(),
+        model: None,
+        kind: EventKind::SessionStarted,
+        payload: json!({}),
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn append_assigns_increasing_seq() {
+    let store = Store::open_memory().await.unwrap();
+    let mut seqs = vec![];
+    for _ in 0..3 {
+        let e = store.append(draft("A")).await.unwrap();
+        assert_eq!(e.v, 1);
+        seqs.push(e.seq);
+    }
+    assert_eq!(seqs, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn events_after_filters_by_agent_and_seq() {
+    let store = Store::open_memory().await.unwrap();
+    for a in ["A", "B", "A", "B", "A"] {
+        store.append(draft(a)).await.unwrap();
+    }
+    let got = store.events_after(Some("A"), 1, 100).await.unwrap();
+    let seqs: Vec<u64> = got.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![3, 5]);
+    assert!(got.iter().all(|e| e.agent_id == "A"));
+    let all = store.events_after(None, 0, 100).await.unwrap();
+    assert_eq!(all.len(), 5);
+}
+
+#[tokio::test]
+async fn events_after_respects_limit() {
+    let store = Store::open_memory().await.unwrap();
+    for _ in 0..5 {
+        store.append(draft("A")).await.unwrap();
+    }
+    let got = store.events_after(Some("A"), 0, 2).await.unwrap();
+    assert_eq!(got.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+}
+
+#[tokio::test]
+async fn round_trips_payload_and_usage() {
+    let store = Store::open_memory().await.unwrap();
+    let mut d = draft("A");
+    d.kind = EventKind::ToolCallRequested;
+    d.task_id = Some("t1".into());
+    d.payload = json!({"tool": "bash", "args": {"cmd": "ls"}});
+    d.usage = Some(Usage::default());
+    let written = store.append(d).await.unwrap();
+    let read = store.events_after(Some("A"), 0, 10).await.unwrap();
+    assert_eq!(read, vec![written.clone()]);
+    assert_eq!(written.model, None);
+    assert!(written.usage.is_some());
+}
+
+#[tokio::test]
+async fn persists_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let store = Store::open(&path).await.unwrap();
+        store.append(draft("A")).await.unwrap();
+    }
+    let store = Store::open(&path).await.unwrap();
+    let got = store.events_after(None, 0, 10).await.unwrap();
+    assert_eq!(got.len(), 1);
+    let next = store.append(draft("A")).await.unwrap();
+    assert_eq!(next.seq, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn db_file_is_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let _store = Store::open(&path).await.unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
