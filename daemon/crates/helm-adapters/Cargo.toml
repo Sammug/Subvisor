@@ -1,0 +1,13 @@
+[package]
+name = "helm-adapters"
+description = "Provider adapters: Anthropic, OpenAI, Gemini (own loop) and Claude Code, Gemini CLI, Codex (wrapped)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "bins/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.96"
+license = "UNLICENSED" # see PLAN.md §10 Q4
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# internal
+helm-protocol = { path = "crates/helm-protocol" }
+helm-core = { path = "crates/helm-core" }
+helm-store = { path = "crates/helm-store" }
+helm-adapters = { path = "crates/helm-adapters" }
+helm-mcp = { path = "crates/helm-mcp" }
+helm-policy = { path = "crates/helm-policy" }
+helm-worktree = { path = "crates/helm-worktree" }
+helm-server = { path = "crates/helm-server" }
+
+# external — add to a crate with `foo.workspace = true`
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+schemars = { version = "1.2.3", features = ["chrono04"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+tokio = { version = "1.54.1", features = ["full"] }
+axum = { version = "0.8.9", features = ["ws"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "chrono", "json"] }
+rmcp = "3.12.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }

@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "daemon: run",
+      "type": "shell",
+      "command": "cargo run -p helmd",
+      "options": { "cwd": "${workspaceFolder}/daemon", "env": { "RUST_LOG": "info,helm=debug" } },
+      "problemMatcher": ["$rustc"],
+      "isBackground": false
+    },
+    {
+      "label": "daemon: test",
+      "type": "shell",
+      "command": "cargo test --workspace",
+      "options": { "cwd": "${workspaceFolder}/daemon" },
+      "problemMatcher": ["$rustc"],
+      "group": { "kind": "test", "isDefault": true }
+    },
+    {
+      "label": "daemon: lint",
+      "type": "shell",
+      "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings",
+      "options": { "cwd": "${workspaceFolder}/daemon" },
+      "problemMatcher": ["$rustc"],
+      "group": "build"
+    },
+    {
+      "label": "protocol: export schema",
+      "type": "shell",
+      "command": "cargo run -p helm-protocol --bin export-schema",
+      "options": { "cwd": "${workspaceFolder}/daemon" },
+      "problemMatcher": ["$rustc"]
+    }
+  ]
+}

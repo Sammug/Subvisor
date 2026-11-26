@@ -1,0 +1,21 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug helmd",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["build", "-p", "helmd", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "helmd" } },
+      "env": { "RUST_LOG": "info,helm=debug" },
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Debug helm CLI",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["build", "-p", "helm", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "helm" } },
+      "args": ["run", "hello"],
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}

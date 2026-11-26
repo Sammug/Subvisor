@@ -1,0 +1,33 @@
+# Rust
+/daemon/target/
+
+# Node
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Gradle / IntelliJ plugin
+.gradle/
+/ide/jetbrains/build/
+/ide/jetbrains/.intellijPlatform/
+*.iml
+.idea/
+
+# Local runtime state & logs
+.helm/
+*.log
+*.db
+*.db-shm
+*.db-wal
+
+# OS / editor
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+
+# Secrets
+.env
+.env.*

@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event",
+  "description": "Normalized agent event (`helm.event.v1`). Every agent action is one of these,\nappended to the event log.",
+  "type": "object",
+  "properties": {
+    "agentId": {
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/EventKind"
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "payload": {
+      "default": null
+    },
+    "provider": {
+      "type": "string"
+    },
+    "seq": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "taskId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "usage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Usage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "v": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "v",
+    "seq",
+    "ts",
+    "agentId",
+    "provider",
+    "kind"
+  ],
+  "$defs": {
+    "EventKind": {
+      "type": "string",
+      "enum": [
+        "message.delta",
+        "reasoning.delta",
+        "tool_call.requested",
+        "tool_call.approved",
+        "tool_call.denied",
+        "tool_call.completed",
+        "file_edit.proposed",
+        "usage",
+        "state",
+        "error"
+      ]
+    },
+    "Usage": {
+      "description": "Token and cost accounting attached to an event.",
+      "type": "object",
+      "properties": {
+        "cacheTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usd": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "inTok",
+        "outTok",
+        "cacheTok",
+        "usd"
+      ]
+    }
+  }
+}
