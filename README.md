@@ -2,7 +2,7 @@
 
 Local control plane for running, steering and governing AI agents — cloud APIs (Anthropic, OpenAI, Gemini) and CLI coding agents (Claude Code, Gemini CLI, Codex CLI) — with JetBrains/Android Studio and VS Code as the context and approval surface.
 
-**Status:** repo scaffolded; M0 (walking skeleton) not started. See [PLAN.md](PLAN.md).
+**Status:** M0 complete (pending manual smoke test). See [PLAN.md](PLAN.md).
 
 ## Layout
 
@@ -29,3 +29,15 @@ cargo run -p helm-protocol --bin export-schema          # after changing protoco
 ```
 
 VS Code tasks (`daemon: run|test|lint`, `protocol: export schema`) and LLDB launch configs are in `.vscode/`.
+
+## Colleague setup
+
+1. Install the binaries `helmd` and `helm` (for now, download the `helm-<target>` artifact from the latest CI run on `main`) and put them on your `PATH`.
+2. Be signed in to Claude Code: `claude` must work in a terminal. No API key is needed; Helm uses your existing Claude Code login.
+3. Start the daemon: `helmd`
+4. In another terminal: `helm run "Summarize README.md in one sentence"`, then `helm tail <id>` to replay or follow an agent and `helm kill <id>` to stop it.
+
+Notes:
+
+- Binaries are not codesigned or notarized yet. macOS may quarantine downloaded binaries: `xattr -d com.apple.quarantine helmd helm`.
+- Safety default: Claude Code runs with `--permission-prompts none`, so actions that need approval are denied until Helm approvals land.

@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -38,3 +39,63 @@ jobs:
       - run: npm --prefix protocol ci
       - run: npm --prefix protocol run gen
       - run: git diff --exit-code protocol/generated
+
+  # Cross-compiled release binaries. Unsigned: codesigning/notarization is not
+  # part of M0. Runs only on pushes to main and version tags, not on PRs.
+  helm-binaries:
+    name: binaries (${{ matrix.target }})
+    if: github.event_name == 'push'
+    needs: [daemon]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            zig: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    defaults:
+      run:
+        working-directory: daemon
+    env:
+      RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - name: Add target
+        run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+          key: ${{ matrix.target }}
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        uses: mlugg/setup-zig@v2
+      - name: Install cargo-zigbuild
+        if: matrix.zig
+        run: cargo install cargo-zigbuild --locked
+      - name: Build (zigbuild, static musl)
+        if: matrix.zig
+        run: cargo zigbuild --release --locked -p helmd -p helm --target ${{ matrix.target }}
+      - name: Build
+        if: ${{ !matrix.zig }}
+        run: cargo build --release --locked -p helmd -p helm --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helm-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            daemon/target/${{ matrix.target }}/release/helmd
+            daemon/target/${{ matrix.target }}/release/helm
+            daemon/target/${{ matrix.target }}/release/helmd.exe
+            daemon/target/${{ matrix.target }}/release/helm.exe
