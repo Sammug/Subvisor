@@ -6,6 +6,7 @@
 //! cancellation they return `Err(AdapterError::Cancelled)` once the agent has
 //! stopped.
 
+pub mod claude_code;
 pub mod fake;
 
 use std::path::PathBuf;

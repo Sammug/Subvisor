@@ -17,4 +17,14 @@ thiserror.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+serde.workspace = true
 helm-protocol.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
