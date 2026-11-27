@@ -11,3 +11,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
+futures-util.workspace = true
+helm-core.workspace = true
+helm-protocol.workspace = true
+helm-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+helm-adapters.workspace = true
+tokio-tungstenite.workspace = true

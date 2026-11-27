@@ -4,5 +4,5 @@ One file per decision: `NNNN-short-title.md`, copied from `0000-template.md`. Ne
 
 | # | Title | Status |
 |---|---|---|
-| 0001 | Protocol & transport | To write (PLAN.md §11) |
+| 0001 | Protocol & transport | Accepted |
 | 0002 | Adapter trait & Claude Code adapter | Accepted |

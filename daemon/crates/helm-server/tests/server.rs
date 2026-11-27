@@ -1,0 +1,366 @@
+//! End-to-end tests against a real server on an ephemeral port.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use helm_adapters::Adapter;
+use helm_adapters::fake::FakeAdapter;
+use helm_core::bus::EventBus;
+use helm_core::supervisor::Supervisor;
+use helm_server::{AppState, bind, router};
+use helm_store::Store;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TOKEN: &str = "test-token-0123456789";
+
+struct Server {
+    port: u16,
+    bus: Arc<EventBus>,
+}
+
+async fn start(adapter: FakeAdapter, capacity: usize) -> Server {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, capacity));
+    let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(adapter)];
+    let supervisor = Supervisor::new(bus.clone(), adapters);
+    let (listener, addr) = bind(0).await.unwrap();
+    let state = AppState {
+        supervisor,
+        bus: bus.clone(),
+        token: TOKEN.into(),
+        port: addr.port(),
+        version: "test",
+    };
+    let app = router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Server {
+        port: addr.port(),
+        bus,
+    }
+}
+
+fn fake(interval_ms: u64, ticks: Option<usize>) -> FakeAdapter {
+    FakeAdapter {
+        interval: Duration::from_millis(interval_ms),
+        ticks,
+    }
+}
+
+/// Send a hand-written upgrade request and return the HTTP status code.
+async fn raw_status(port: u16, host: &str, origin: Option<&str>, auth: Option<&str>) -> u16 {
+    let mut req = format!(
+        "GET /rpc HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    );
+    if let Some(o) = origin {
+        req.push_str(&format!("Origin: {o}\r\n"));
+    }
+    if let Some(a) = auth {
+        req.push_str(&format!("Authorization: {a}\r\n"));
+    }
+    req.push_str("\r\n");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = s.read(&mut buf).await.unwrap();
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    head.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+struct Client {
+    ws: Ws,
+    next_id: i64,
+    pending: Vec<Value>,
+}
+
+impl Client {
+    async fn connect(port: u16) -> Client {
+        let mut req = format!("ws://127.0.0.1:{port}/rpc")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        Client {
+            ws,
+            next_id: 1,
+            pending: vec![],
+        }
+    }
+
+    async fn hello(&mut self) {
+        let r = self
+            .call("session.hello", json!({"client": "test", "protocol": 1}))
+            .await;
+        assert!(r.get("result").is_some(), "hello failed: {r}");
+    }
+
+    async fn send_raw(&mut self, text: &str) {
+        self.ws.send(Message::text(text)).await.unwrap();
+    }
+
+    async fn read_json(&mut self) -> Value {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(10), self.ws.next())
+                .await
+                .expect("timed out waiting for message")
+                .expect("stream ended")
+                .expect("ws error");
+            if let Message::Text(t) = m {
+                return serde_json::from_str(t.as_str()).unwrap();
+            }
+        }
+    }
+
+    /// Send a request and return its response; notifications seen meanwhile are queued.
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send_raw(&req.to_string()).await;
+        loop {
+            let v = self.read_json().await;
+            if v.get("method").is_some() {
+                self.pending.push(v);
+            } else {
+                assert_eq!(v["id"], json!(id));
+                return v;
+            }
+        }
+    }
+
+    async fn next_event(&mut self) -> Value {
+        let v = if self.pending.is_empty() {
+            self.read_json().await
+        } else {
+            self.pending.remove(0)
+        };
+        assert_eq!(v["method"], "event");
+        v["params"].clone()
+    }
+}
+
+fn cwd() -> String {
+    std::env::temp_dir().to_str().unwrap().to_string()
+}
+
+async fn dispatch(c: &mut Client) -> String {
+    let r = c
+        .call(
+            "task.dispatch",
+            json!({"prompt": "x", "provider": "fake", "cwd": cwd()}),
+        )
+        .await;
+    r["result"]["agentId"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn rejects_missing_or_wrong_token() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let host = format!("127.0.0.1:{}", s.port);
+    assert_eq!(raw_status(s.port, &host, None, None).await, 401);
+    assert_eq!(
+        raw_status(s.port, &host, None, Some("Bearer wrong")).await,
+        401
+    );
+    assert_eq!(
+        raw_status(s.port, &host, None, Some(&format!("Basic {TOKEN}"))).await,
+        401
+    );
+    assert_eq!(
+        raw_status(s.port, &host, None, Some(&format!("Bearer {TOKEN}"))).await,
+        101
+    );
+}
+
+#[tokio::test]
+async fn rejects_foreign_origin() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let host = format!("127.0.0.1:{}", s.port);
+    let auth = format!("Bearer {TOKEN}");
+    assert_eq!(
+        raw_status(s.port, &host, Some("https://evil.example"), Some(&auth)).await,
+        403
+    );
+}
+
+#[tokio::test]
+async fn rejects_foreign_host() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let auth = format!("Bearer {TOKEN}");
+    let host = format!("evil.example:{}", s.port);
+    assert_eq!(raw_status(s.port, &host, None, Some(&auth)).await, 403);
+}
+
+#[tokio::test]
+async fn accepts_localhost_origin() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let auth = format!("Bearer {TOKEN}");
+    let host = format!("localhost:{}", s.port);
+    let origin = format!("http://localhost:{}", s.port);
+    assert_eq!(
+        raw_status(s.port, &host, Some(&origin), Some(&auth)).await,
+        101
+    );
+    let mut req = format!("ws://127.0.0.1:{}/rpc", s.port)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Authorization", auth.parse().unwrap());
+    req.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{}", s.port).parse().unwrap(),
+    );
+    assert!(tokio_tungstenite::connect_async(req).await.is_ok());
+}
+
+#[tokio::test]
+async fn requires_hello_first() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let mut c = Client::connect(s.port).await;
+    let r = c.call("task.dispatch", json!({})).await;
+    assert_eq!(r["error"]["code"], -32005);
+}
+
+#[tokio::test]
+async fn rejects_protocol_mismatch() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let mut c = Client::connect(s.port).await;
+    let r = c
+        .call("session.hello", json!({"client": "t", "protocol": 2}))
+        .await;
+    assert_eq!(r["error"]["code"], -32004);
+    let r = c.call("task.dispatch", json!({})).await;
+    assert_eq!(r["error"]["code"], -32005);
+}
+
+#[tokio::test]
+async fn parse_error_on_garbage() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let mut c = Client::connect(s.port).await;
+    c.send_raw("{not json").await;
+    let r = c.read_json().await;
+    assert_eq!(r["error"]["code"], -32700);
+    assert!(r["id"].is_null());
+    c.send_raw("[1,2]").await;
+    let r = c.read_json().await;
+    assert_eq!(r["error"]["code"], -32600);
+    assert!(r["id"].is_null());
+}
+
+#[tokio::test]
+async fn unknown_method() {
+    let s = start(fake(5, Some(1)), 64).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let r = c.call("nope.nothing", json!({})).await;
+    assert_eq!(r["error"]["code"], -32601);
+    let r = c.call("task.dispatch", json!({"bogus": 1})).await;
+    assert_eq!(r["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn dispatch_subscribe_kill_flow() {
+    let s = start(fake(10, None), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let agent = dispatch(&mut c).await;
+    let r = c
+        .call("events.subscribe", json!({"agentId": agent, "afterSeq": 0}))
+        .await;
+    assert_eq!(r["result"], json!({}));
+    let mut deltas = 0;
+    while deltas < 2 {
+        let e = c.next_event().await;
+        assert_eq!(e["agentId"], agent);
+        if e["kind"] == "message.delta" {
+            deltas += 1;
+        }
+    }
+    let r = c.call("agent.kill", json!({"agentId": agent})).await;
+    assert_eq!(r["result"], json!({"state": "killed"}));
+    loop {
+        let e = c.next_event().await;
+        if e["kind"] == "state" && e["payload"]["state"] == "killed" {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscribe_replays_then_streams_without_gaps_or_dupes() {
+    let s = start(fake(5, Some(20)), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let agent = dispatch(&mut c).await;
+    tokio::time::sleep(Duration::from_millis(40)).await; // mid-run
+    let r = c
+        .call("events.subscribe", json!({"agentId": agent, "afterSeq": 0}))
+        .await;
+    assert_eq!(r["result"], json!({}));
+    let mut seqs = vec![];
+    loop {
+        let e = c.next_event().await;
+        seqs.push(e["seq"].as_u64().unwrap());
+        if e["kind"] == "state" && e["payload"]["state"] == "completed" {
+            break;
+        }
+    }
+    let stored: Vec<u64> = s
+        .bus
+        .store()
+        .events_after(Some(&agent), 0, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(seqs, stored);
+    assert!(seqs.len() >= 20);
+}
+
+#[tokio::test]
+async fn lagged_subscriber_recovers_from_store() {
+    let s = start(fake(0, Some(200)), 4).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let agent = dispatch(&mut c).await;
+    let r = c
+        .call("events.subscribe", json!({"agentId": agent, "afterSeq": 0}))
+        .await;
+    assert_eq!(r["result"], json!({}));
+    tokio::time::sleep(Duration::from_millis(300)).await; // slow reader
+    let mut seqs = vec![];
+    loop {
+        let e = c.next_event().await;
+        seqs.push(e["seq"].as_u64().unwrap());
+        if e["kind"] == "state" && e["payload"]["state"] == "completed" {
+            break;
+        }
+    }
+    let stored: Vec<u64> = s
+        .bus
+        .store()
+        .events_after(Some(&agent), 0, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(
+        seqs.iter().collect::<HashSet<_>>().len(),
+        seqs.len(),
+        "dupes"
+    );
+    assert_eq!(seqs, stored);
+}
