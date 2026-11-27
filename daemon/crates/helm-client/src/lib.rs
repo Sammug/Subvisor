@@ -1,0 +1,182 @@
+//! Helm daemon client: discovery file plus JSON-RPC over WebSocket.
+
+pub mod discovery;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use helm_protocol::rpc::{
+    DispatchParams, DispatchResult, HelloParams, KillParams, KillResult, RpcError, SubscribeParams,
+    methods,
+};
+use helm_protocol::{Event, PROTOCOL_VERSION};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("helmd is not running")]
+    NotRunning,
+    #[error("rpc error {}: {}", .0.code, .0.message)]
+    Rpc(RpcError),
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("protocol: {0}")]
+    Protocol(String),
+}
+
+type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>>>;
+
+pub struct Client {
+    sink: tokio::sync::Mutex<Sink>,
+    pending: Pending,
+    next_id: AtomicU64,
+    events: mpsc::UnboundedReceiver<Event>,
+}
+
+fn lock(
+    p: &Pending,
+) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>> {
+    p.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Client {
+    /// Connect, authenticate and complete `session.hello`.
+    pub async fn connect(port: u16, token: &str) -> Result<Client, ClientError> {
+        let mut req = format!("ws://127.0.0.1:{port}/rpc")
+            .into_client_request()
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| ClientError::Protocol("invalid token".into()))?,
+        );
+        let (ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let (sink, mut stream) = ws.split();
+        let pending: Pending = Arc::default();
+        let (etx, events) = mpsc::unbounded_channel();
+
+        let reader_pending = pending.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let Message::Text(t) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
+                    continue;
+                };
+                if v.get("method").and_then(Value::as_str) == Some(methods::EVENT) {
+                    if let Some(ev) = v
+                        .get("params")
+                        .and_then(|p| serde_json::from_value(p.clone()).ok())
+                    {
+                        let _ = etx.send(ev);
+                    }
+                    continue;
+                }
+                let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let outcome = match v.get("error") {
+                    Some(e) => Err(serde_json::from_value::<RpcError>(e.clone())
+                        .map(ClientError::Rpc)
+                        .unwrap_or_else(|e| ClientError::Protocol(e.to_string()))),
+                    None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                if let Some(tx) = lock(&reader_pending).remove(&id) {
+                    let _ = tx.send(outcome);
+                }
+            }
+            // Connection closed: fail everything still waiting.
+            for (_, tx) in lock(&reader_pending).drain() {
+                let _ = tx.send(Err(ClientError::Transport("connection closed".into())));
+            }
+        });
+
+        let client = Client {
+            sink: tokio::sync::Mutex::new(sink),
+            pending,
+            next_id: AtomicU64::new(1),
+            events,
+        };
+        let _: Value = client
+            .request(
+                methods::SESSION_HELLO,
+                HelloParams {
+                    client: "helm-cli".into(),
+                    protocol: PROTOCOL_VERSION,
+                },
+            )
+            .await?;
+        Ok(client)
+    }
+
+    /// Connect using the discovery file under `home`.
+    pub async fn connect_discovered(home: &Path) -> Result<Client, ClientError> {
+        match discovery::read(home) {
+            Ok(Some(info)) if discovery::is_alive(&info) => {
+                Client::connect(info.port, &info.token).await
+            }
+            Ok(_) => Err(ClientError::NotRunning),
+            Err(e) => Err(ClientError::Protocol(format!("discovery file: {e}"))),
+        }
+    }
+
+    pub async fn request<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: P,
+    ) -> Result<R, ClientError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let params =
+            serde_json::to_value(params).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let (tx, rx) = oneshot::channel();
+        lock(&self.pending).insert(id, tx);
+        let text =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        if let Err(e) = self.sink.lock().await.send(Message::text(text)).await {
+            lock(&self.pending).remove(&id);
+            return Err(ClientError::Transport(e.to_string()));
+        }
+        let v = rx
+            .await
+            .map_err(|_| ClientError::Transport("connection closed".into()))??;
+        serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+
+    /// Next event notification; `None` once the connection is closed.
+    pub async fn next_event(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+
+    pub async fn dispatch(&self, p: DispatchParams) -> Result<DispatchResult, ClientError> {
+        self.request(methods::TASK_DISPATCH, p).await
+    }
+
+    pub async fn kill(&self, agent_id: &str) -> Result<KillResult, ClientError> {
+        self.request(
+            methods::AGENT_KILL,
+            KillParams {
+                agent_id: agent_id.into(),
+            },
+        )
+        .await
+    }
+
+    pub async fn subscribe(&self, p: SubscribeParams) -> Result<(), ClientError> {
+        let _: Value = self.request(methods::EVENTS_SUBSCRIBE, p).await?;
+        Ok(())
+    }
+}

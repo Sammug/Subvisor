@@ -737,6 +737,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "helm-client"
+version = "0.0.1"
+dependencies = [
+ "dirs",
+ "futures-util",
+ "helm-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "helm-core"
 version = "0.0.1"
 dependencies = [
@@ -814,6 +829,18 @@ name = "helmd"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "axum",
+ "clap",
+ "getrandom 0.4.3",
+ "helm-adapters",
+ "helm-client",
+ "helm-core",
+ "helm-protocol",
+ "helm-server",
+ "helm-store",
+ "hex",
+ "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

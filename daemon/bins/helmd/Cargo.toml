@@ -14,3 +14,17 @@ workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+axum.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+helm-adapters.workspace = true
+helm-client.workspace = true
+helm-core.workspace = true
+helm-protocol.workspace = true
+helm-server.workspace = true
+helm-store.workspace = true
+hex.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
