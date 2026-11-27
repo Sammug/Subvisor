@@ -53,10 +53,12 @@ Lines with a non-null `parent_tool_use_id` (subagent traffic) are skipped: M0 sh
 
 **Process handling.** The child runs in its own process group. On cancel Helm sends SIGINT to the group, waits `kill_grace` (default 3 s), then SIGKILL to the group, so grandchildren (tool subprocesses) die too. On Windows it falls back to `Child::kill`. If stdout ends with no `result` line the run fails with `Process { exit_code, stderr_tail }` (covers logged-out or crashed CLI); the last 2 KiB of stderr are kept.
 
+**Bounded wait after `result`.** Once the `result` line has been seen, the CLI gets `kill_grace` to close stdout and exit; if it lingers, the process group is SIGKILLed and the run returns the recorded outcome. After any normal or failed exit Helm also sends a final SIGKILL to the group (ESRCH ignored) so leftover group members never outlive the agent.
+
 ## Consequences
 
 - Works with whatever login the developer's CLI has; Helm holds no Anthropic credentials.
 - Helm depends on an external CLI's output format; the tested version is recorded here and the mapper ignores unknown lines rather than failing.
-- `tool_use`/`tool_result` shapes were not observed in the version capture (the prompt used no tools); they follow the documented API shapes and should be re-verified against a real tool run.
+- The `tool_use`/`tool_result` shapes were confirmed against a real 2.1.332 run on 2026-11-27.
 - `--permission-prompts none` means tools needing approval are denied by the CLI. Hook-based approvals (Helm gating tool calls through Claude Code hooks) arrive in M4.
 - Costs are reported, not computed: `usd` stays `0.0` until Helm has its own price table.
