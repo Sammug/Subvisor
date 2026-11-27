@@ -118,7 +118,8 @@ mod tests {
             bus.publish(draft("b", n)).await.unwrap();
         }
         let (tx, mut wire) = mpsc::channel::<Message>(1024);
-        let out = Out::new(tx, CancellationToken::new());
+        let (ptx, _prx) = mpsc::channel::<Message>(1);
+        let out = Out::new(tx, ptx, CancellationToken::new());
         let task = tokio::spawn(run(bus.clone(), rx, out, Some("a".into()), 0));
         for n in 50..60 {
             bus.publish(draft("a", n)).await.unwrap();

@@ -364,3 +364,34 @@ async fn lagged_subscriber_recovers_from_store() {
     );
     assert_eq!(seqs, stored);
 }
+
+#[tokio::test]
+async fn request_during_backpressured_replay_gets_a_response() {
+    use helm_protocol::EventKind;
+    use helm_store::EventDraft;
+
+    let s = start(fake(5, Some(1)), 64).await;
+    // ~20 MB of history so the writer queue and socket buffers both fill.
+    let blob = "x".repeat(2048);
+    for n in 0..10_000u32 {
+        s.bus
+            .publish(EventDraft {
+                agent_id: "hist".into(),
+                task_id: None,
+                provider: "fake".into(),
+                model: None,
+                kind: EventKind::MessageDelta,
+                payload: json!({ "n": n, "blob": blob }),
+                usage: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let r = c.call("events.subscribe", json!({"afterSeq": 0})).await;
+    assert_eq!(r["result"], json!({}));
+    tokio::time::sleep(Duration::from_millis(500)).await; // client is not reading
+    let r = c.call("agent.kill", json!({"agentId": "nope"})).await;
+    assert_eq!(r["error"]["code"], -32001, "connection was dropped: {r}");
+}

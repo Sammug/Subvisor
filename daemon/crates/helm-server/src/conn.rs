@@ -21,6 +21,9 @@ use crate::AppState;
 use crate::subscribe;
 
 const WRITER_CAPACITY: usize = 1024;
+/// Reserved queue for request responses, polled before notifications so a
+/// catching-up subscription can never crowd a response out.
+const PRIORITY_CAPACITY: usize = 64;
 /// How long a producer may wait for room in a full writer queue before the
 /// connection is dropped as a stalled client.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,14 +31,21 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Handle to a connection's writer queue.
 #[derive(Clone)]
 pub(crate) struct Out {
+    /// Notifications (bounded, backpressured).
     tx: mpsc::Sender<Message>,
+    /// Responses (small, polled first by the writer).
+    prio: mpsc::Sender<Message>,
     /// Cancelled when the connection must be torn down.
     pub(crate) dead: CancellationToken,
 }
 
 impl Out {
-    pub(crate) fn new(tx: mpsc::Sender<Message>, dead: CancellationToken) -> Out {
-        Out { tx, dead }
+    pub(crate) fn new(
+        tx: mpsc::Sender<Message>,
+        prio: mpsc::Sender<Message>,
+        dead: CancellationToken,
+    ) -> Out {
+        Out { tx, prio, dead }
     }
 
     fn encode(v: &impl Serialize) -> Option<Message> {
@@ -48,14 +58,14 @@ impl Out {
         }
     }
 
-    /// Non-blocking send used by the request loop. A full queue means a slow
-    /// client: drop the connection rather than buffer without bound.
+    /// Non-blocking send of a response on the priority queue. It only fills if
+    /// the client sends requests without ever reading responses: drop it then.
     pub(crate) fn send(&self, v: &impl Serialize) -> bool {
         let Some(m) = Self::encode(v) else {
             return false;
         };
-        if self.tx.try_send(m).is_err() {
-            tracing::warn!("writer queue full or closed; dropping connection");
+        if self.prio.try_send(m).is_err() {
+            tracing::warn!("response queue full or closed; dropping connection");
             self.dead.cancel();
             return false;
         }
@@ -100,14 +110,34 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Message>(WRITER_CAPACITY);
     let dead = CancellationToken::new();
-    let out = Out::new(tx, dead.clone());
+    let (ptx, mut prx) = mpsc::channel::<Message>(PRIORITY_CAPACITY);
+    let out = Out::new(tx, ptx, dead.clone());
 
     let writer_dead = dead.clone();
-    let writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if sink.send(m).await.is_err() {
-                writer_dead.cancel();
-                return;
+    let mut writer = tokio::spawn(async move {
+        let (mut prio_open, mut events_open) = (true, true);
+        while prio_open || events_open {
+            let m = tokio::select! {
+                biased;
+                m = prx.recv(), if prio_open => m,
+                m = rx.recv(), if events_open => m,
+            };
+            match m {
+                Some(m) => {
+                    if sink.send(m).await.is_err() {
+                        writer_dead.cancel();
+                        return;
+                    }
+                }
+                None => {
+                    // Whichever queue just closed; the other branch re-checks.
+                    if prx.is_closed() && prx.is_empty() {
+                        prio_open = false;
+                    }
+                    if rx.is_closed() && rx.is_empty() {
+                        events_open = false;
+                    }
+                }
             }
         }
         let _ = sink.close().await;
@@ -146,7 +176,12 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
     drop(conn);
     // All senders are gone (the subscription task was aborted), so the writer
     // drains what is queued and closes. Do not wait on a stalled socket.
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 struct Conn {
@@ -164,9 +199,6 @@ impl Conn {
         let Some((p, rx)) = self.pending_sub.take() else {
             return;
         };
-        if let Some(old) = self.sub.take() {
-            old.abort();
-        }
         self.sub = Some(tokio::spawn(subscribe::run(
             self.state.bus.clone(),
             rx,
@@ -267,6 +299,12 @@ impl Conn {
                 let p: SubscribeParams = parse_params(req.params)?;
                 // Subscribe to the bus *before* replaying so nothing is missed.
                 let rx = self.state.bus.subscribe();
+                // Stop the old subscription before replying so it cannot emit
+                // after the new response.
+                if let Some(old) = self.sub.take() {
+                    old.abort();
+                    let _ = old.await;
+                }
                 self.pending_sub = Some((p, rx));
                 Ok(json!({}))
             }
