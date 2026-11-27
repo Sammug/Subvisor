@@ -604,11 +604,18 @@ dependencies = [
 name = "helm-core"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "helm-adapters",
  "helm-protocol",
  "helm-store",
  "regex",
+ "serde",
  "serde_json",
+ "thiserror",
  "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

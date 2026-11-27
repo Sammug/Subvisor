@@ -3,3 +3,4 @@
 pub mod bus;
 pub mod fsm;
 pub mod redact;
+pub mod supervisor;
