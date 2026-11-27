@@ -40,6 +40,8 @@ pub enum SupervisorError {
     AgentNotRunning(AgentState),
     #[error("invalid cwd: {0}")]
     InvalidCwd(String),
+    #[error("invalid params: {0}")]
+    InvalidParams(String),
     #[error("store error: {0}")]
     Store(#[from] StoreError),
 }
@@ -51,6 +53,7 @@ impl SupervisorError {
             Self::AgentNotFound(_) => codes::AGENT_NOT_FOUND,
             Self::AgentNotRunning(_) => codes::AGENT_NOT_RUNNING,
             Self::InvalidCwd(_) => codes::INVALID_CWD,
+            Self::InvalidParams(_) => codes::INVALID_PARAMS,
             Self::Store(_) => codes::INTERNAL_ERROR,
         }
     }
@@ -73,6 +76,14 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Model ids are passed as an argv value to the provider CLI; keep them inert.
+fn valid_model(m: &str) -> bool {
+    !m.is_empty()
+        && !m.starts_with('-')
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'))
 }
 
 pub struct Supervisor {
@@ -144,6 +155,13 @@ impl Supervisor {
             .get(&p.provider)
             .cloned()
             .ok_or_else(|| SupervisorError::UnknownProvider(p.provider.clone()))?;
+        if let Some(m) = &p.model
+            && !valid_model(m)
+        {
+            return Err(SupervisorError::InvalidParams(format!(
+                "invalid model {m:?}: must be non-empty, not start with '-', and use only [A-Za-z0-9._:/@-]"
+            )));
+        }
         let cwd = PathBuf::from(&p.cwd);
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(SupervisorError::InvalidCwd(p.cwd));

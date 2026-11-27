@@ -42,6 +42,15 @@ pub struct EventDraft {
     pub usage: Option<Usage>,
 }
 
+/// An agent whose most recent `state` event is not terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedAgent {
+    pub agent_id: String,
+    pub task_id: Option<String>,
+    pub provider: String,
+    pub model: Option<String>,
+}
+
 /// Append-only SQLite event log.
 #[derive(Clone)]
 pub struct Store {
@@ -180,5 +189,36 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_event).collect()
+    }
+
+    /// Agents whose LAST `state` event is not `completed`, `failed` or `killed`
+    /// (ordered by first appearance). Used to reconcile after an unclean exit.
+    pub async fn agents_without_terminal_state(&self) -> Result<Vec<UnfinishedAgent>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT agent_id, task_id, provider, model, payload FROM events e \
+             WHERE kind = 'state' \
+               AND seq = (SELECT MAX(seq) FROM events WHERE agent_id = e.agent_id AND kind = 'state') \
+             ORDER BY seq ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let payload: String = row.try_get("payload")?;
+            let v: Value = serde_json::from_str(&payload)?;
+            let terminal = matches!(
+                v.get("state").and_then(Value::as_str),
+                Some("completed" | "failed" | "killed")
+            );
+            if !terminal {
+                out.push(UnfinishedAgent {
+                    agent_id: row.try_get("agent_id")?,
+                    task_id: row.try_get("task_id")?,
+                    provider: row.try_get("provider")?,
+                    model: row.try_get("model")?,
+                });
+            }
+        }
+        Ok(out)
     }
 }

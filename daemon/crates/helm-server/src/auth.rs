@@ -12,6 +12,10 @@ use subtle::ConstantTimeEq;
 /// * `Origin` must be absent or `http://127.0.0.1:<port>` / `http://localhost:<port>` (else 403).
 /// * `Authorization` must be `Bearer <token>` (else 401).
 pub fn check(headers: &HeaderMap, port: u16, token: &str) -> Result<(), StatusCode> {
+    // Fail closed: an unconfigured token must never authenticate anyone.
+    if token.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -76,6 +80,14 @@ mod tests {
     fn prefix_of_token_is_rejected() {
         let h = headers(Some("127.0.0.1:1"), None, Some("Bearer t"));
         assert_eq!(check(&h, 1, "tt"), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn empty_configured_token_rejects_everything() {
+        for auth in ["Bearer ", "Bearer", "Bearer t"] {
+            let h = headers(Some("127.0.0.1:1"), None, Some(auth));
+            assert_eq!(check(&h, 1, ""), Err(StatusCode::UNAUTHORIZED), "{auth}");
+        }
     }
 
     #[test]

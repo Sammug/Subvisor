@@ -211,6 +211,23 @@ async fn unknown_provider_rejected() {
 }
 
 #[tokio::test]
+async fn invalid_model_rejected() {
+    let (sup, _) = setup(Some(1), 1).await;
+    for model in ["", "--bare", "-x", "opus 4", "a;b", "m\n", "$(id)"] {
+        let mut p = params("fake", tmp());
+        p.model = Some(model.into());
+        let e = sup.dispatch(p).await.unwrap_err();
+        assert!(matches!(e, SupervisorError::InvalidParams(_)), "{model:?}");
+        assert_eq!(e.rpc_code(), codes::INVALID_PARAMS);
+    }
+    for model in ["opus", "claude-opus-4-5", "us.anthropic.x:1/y@z"] {
+        let mut p = params("fake", tmp());
+        p.model = Some(model.into());
+        sup.dispatch(p).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn relative_or_missing_cwd_rejected() {
     let (sup, _) = setup(Some(1), 1).await;
     for cwd in ["relative/dir", "/definitely/not/a/real/dir/helm"] {

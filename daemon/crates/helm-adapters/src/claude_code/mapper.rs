@@ -196,6 +196,9 @@ fn stream_event(v: &Value) -> Vec<Mapped> {
         _ => return Vec::new(),
     };
     let text = delta.get(key).and_then(Value::as_str).unwrap_or_default();
+    if text.is_empty() {
+        return Vec::new();
+    }
     let payload = TextDeltaPayload {
         text: text.to_string(),
     };
@@ -284,6 +287,21 @@ mod tests {
         );
         assert_eq!(r[0].0, EventKind::ReasoningDelta);
         assert_eq!(r[0].1, json!({"text":"hmm"}));
+        // Empty deltas are dropped.
+        assert!(
+            one(
+                &mut m,
+                json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}}),
+            )
+            .is_empty()
+        );
+        assert!(
+            one(
+                &mut m,
+                json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}}),
+            )
+            .is_empty()
+        );
         // Subagent traffic is skipped.
         let s = one(
             &mut m,

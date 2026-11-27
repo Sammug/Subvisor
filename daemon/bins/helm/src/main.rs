@@ -147,19 +147,30 @@ async fn run(
         })
         .await?;
     use std::io::Write;
+    let mut wrote_text = false;
+    let end_line = |wrote: bool| {
+        if wrote {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\n");
+            let _ = out.flush();
+        }
+    };
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                end_line(wrote_text);
                 eprintln!("detached — agent still running; stop it with: helm kill {id}");
                 return Ok(0);
             }
             ev = client.next_event() => {
                 let Some(ev) = ev else {
+                    end_line(wrote_text);
                     eprintln!("error: connection to helmd closed");
                     return Ok(1);
                 };
                 if ev.kind == EventKind::MessageDelta {
                     if let Some(t) = ev.payload.get("text").and_then(|t| t.as_str()) {
+                        wrote_text |= !t.is_empty();
                         let mut out = std::io::stdout();
                         let _ = out.write_all(t.as_bytes());
                         let _ = out.flush();
@@ -167,7 +178,11 @@ async fn run(
                 } else {
                     eprintln!("{}", format::format_event(&ev));
                 }
-                match terminal_state(&ev) {
+                let term = terminal_state(&ev);
+                if term.is_some() {
+                    end_line(wrote_text);
+                }
+                match term {
                     Some(AgentState::Completed) => return Ok(0),
                     Some(AgentState::Failed) => return Ok(1),
                     Some(_) => return Ok(130),

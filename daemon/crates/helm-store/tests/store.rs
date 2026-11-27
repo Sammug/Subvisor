@@ -98,3 +98,41 @@ async fn db_file_is_0600() {
         assert_eq!(mode(&shm), 0o600);
     }
 }
+
+fn state_draft(agent: &str, state: &str) -> EventDraft {
+    EventDraft {
+        agent_id: agent.into(),
+        task_id: Some(format!("tk_{agent}")),
+        provider: "p".into(),
+        model: Some("m".into()),
+        kind: EventKind::State,
+        payload: json!({"state": state}),
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn agents_without_terminal_state_uses_last_state_event() {
+    let store = Store::open_memory().await.unwrap();
+    // A: created -> running (unfinished). B: created -> running -> killed (done).
+    // C: only non-state events (not an agent we track). D: failed then nothing else.
+    for (a, s) in [
+        ("A", "created"),
+        ("B", "created"),
+        ("A", "running"),
+        ("B", "running"),
+        ("B", "killed"),
+        ("D", "failed"),
+    ] {
+        store.append(state_draft(a, s)).await.unwrap();
+    }
+    store.append(draft("C")).await.unwrap();
+    // Non-state events after a terminal state do not matter.
+    store.append(draft("B")).await.unwrap();
+    let got = store.agents_without_terminal_state().await.unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].agent_id, "A");
+    assert_eq!(got[0].task_id.as_deref(), Some("tk_A"));
+    assert_eq!(got[0].provider, "p");
+    assert_eq!(got[0].model.as_deref(), Some("m"));
+}

@@ -14,9 +14,9 @@ use helm_adapters::fake::FakeAdapter;
 use helm_client::discovery;
 use helm_core::bus::EventBus;
 use helm_core::supervisor::Supervisor;
-use helm_protocol::DaemonInfo;
+use helm_protocol::{DaemonInfo, EventKind};
 use helm_server::{AppState, bind, router};
-use helm_store::Store;
+use helm_store::{EventDraft, Store};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -80,7 +80,10 @@ async fn main() -> anyhow::Result<ExitCode> {
     let store = Store::open(&home.join("helm.db"))
         .await
         .context("opening store")?;
-    let bus = Arc::new(EventBus::new(store, 1024));
+    let bus = Arc::new(EventBus::new(store.clone(), 1024));
+    reconcile(&store, &bus)
+        .await
+        .context("reconciling unfinished agents")?;
 
     match find_claude(cli.claude_bin.as_deref()) {
         Some(bin) => {
@@ -142,18 +145,43 @@ async fn main() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Agents left non-terminal by an unclean exit can never finish: mark them failed so
+/// `tail` terminates and the history is consistent.
+async fn reconcile(store: &Store, bus: &EventBus) -> anyhow::Result<()> {
+    let orphans = store.agents_without_terminal_state().await?;
+    for o in orphans {
+        tracing::warn!(agent = %o.agent_id, "marking agent from previous run as failed");
+        bus.publish(EventDraft {
+            agent_id: o.agent_id,
+            task_id: o.task_id,
+            provider: o.provider,
+            model: o.model,
+            kind: EventKind::State,
+            payload: serde_json::json!({"state": "failed", "reason": "daemon restarted"}),
+            usage: None,
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
+        // SIGHUP (terminal closed) is treated exactly like SIGTERM.
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) {
+            (Ok(mut term), Ok(mut hup)) => {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = term.recv() => {}
+                    _ = hup.recv() => {}
                 }
             }
-            Err(_) => {
+            _ => {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }

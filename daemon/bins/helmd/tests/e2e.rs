@@ -18,9 +18,19 @@ impl Drop for Daemon {
     }
 }
 
+/// Absolute path to the shared fake `claude`, so tests never probe a real install.
+fn fake_claude() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/helm-adapters/tests/fixtures/claude_code/fake-claude.sh")
+        .canonicalize()
+        .unwrap()
+}
+
 fn spawn(home: &Path) -> Daemon {
     Daemon(
         Command::new(env!("CARGO_BIN_EXE_helmd"))
+            .arg("--claude-bin")
+            .arg(fake_claude())
             .env("HELM_HOME", home)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -58,6 +68,8 @@ async fn second_daemon_refuses() {
     let first = spawn(home.path());
     wait_for_info(home.path(), Some(first.0.id()));
     let second = Command::new(env!("CARGO_BIN_EXE_helmd"))
+        .arg("--claude-bin")
+        .arg(fake_claude())
         .env("HELM_HOME", home.path())
         .output()
         .unwrap();
@@ -160,6 +172,8 @@ fn spawn_fake(home: &Path) -> Daemon {
     Daemon(
         Command::new(env!("CARGO_BIN_EXE_helmd"))
             .arg("--enable-fake")
+            .arg("--claude-bin")
+            .arg(fake_claude())
             .env("HELM_HOME", home)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -322,4 +336,154 @@ async fn m0_exit_dispatch_watch_kill_persisted() {
         .filter(|e| matches!(state(e).as_deref(), Some("completed" | "failed" | "killed")))
         .count();
     assert_eq!(terminal, 1, "events: {events:?}");
+}
+
+/// Starts helmd with a fake `claude` that never produces output and never exits.
+#[cfg(unix)]
+fn spawn_hanging(home: &Path) -> Daemon {
+    Daemon(
+        Command::new(env!("CARGO_BIN_EXE_helmd"))
+            .arg("--claude-bin")
+            .arg(fake_claude())
+            .env("HELM_HOME", home)
+            .env("FAKE_CLAUDE_HANG", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// Closing the terminal sends SIGHUP: helmd must shut down exactly as for SIGTERM
+/// (kill agents, persist `killed`, remove the discovery file, exit 0).
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_shuts_down_gracefully_and_kills_agents() {
+    use helm_protocol::rpc::{DispatchParams, SubscribeParams};
+    use helm_protocol::{Event, EventKind};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut d = spawn_hanging(home.path());
+    wait_for_info(home.path(), Some(d.0.id()));
+
+    let mut client = Client::connect_discovered(home.path()).await.unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let agent = client
+        .dispatch(DispatchParams {
+            prompt: "hang".into(),
+            provider: "claude-code".into(),
+            model: None,
+            cwd: cwd
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    client
+        .subscribe(SubscribeParams {
+            agent_id: Some(agent.clone()),
+            after_seq: 0,
+        })
+        .await
+        .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(15), client.next_event())
+            .await
+            .expect("timed out waiting for running state")
+            .expect("connection closed");
+        if ev.kind == EventKind::State && ev.payload["state"] == "running" {
+            break;
+        }
+    }
+    // Give the adapter a moment to spawn the child before the hangup.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let st = Command::new("kill")
+        .arg("-HUP")
+        .arg(d.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(s) = d.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "helmd did not exit on SIGHUP");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(discovery::read(home.path()).unwrap().is_none());
+
+    let store = helm_store::Store::open(&home.path().join("helm.db"))
+        .await
+        .unwrap();
+    let events: Vec<Event> = store.events_after(Some(&agent), 0, 1000).await.unwrap();
+    let last = events.last().expect("no events");
+    assert_eq!(last.kind, EventKind::State, "{events:?}");
+    assert_eq!(last.payload["state"], "killed", "{events:?}");
+}
+
+/// After an unclean exit the store holds an agent with no terminal state. On startup
+/// helmd must fail it with reason "daemon restarted" so `tail` terminates.
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_reconciles_unfinished_agents() {
+    use helm_protocol::EventKind;
+    use helm_store::EventDraft;
+
+    let home = tempfile::tempdir().unwrap();
+    {
+        let store = helm_store::Store::open(&home.path().join("helm.db"))
+            .await
+            .unwrap();
+        for state in ["created", "running"] {
+            store
+                .append(EventDraft {
+                    agent_id: "ag_orphan".into(),
+                    task_id: Some("tk_orphan".into()),
+                    provider: "claude-code".into(),
+                    model: None,
+                    kind: EventKind::State,
+                    payload: serde_json::json!({"state": state}),
+                    usage: None,
+                })
+                .await
+                .unwrap();
+        }
+        // An agent that already finished must be left alone.
+        store
+            .append(EventDraft {
+                agent_id: "ag_done".into(),
+                task_id: None,
+                provider: "claude-code".into(),
+                model: None,
+                kind: EventKind::State,
+                payload: serde_json::json!({"state": "completed"}),
+                usage: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let d = spawn_hanging(home.path());
+    // The discovery file is written only after reconciliation.
+    wait_for_info(home.path(), Some(d.0.id()));
+
+    let store = helm_store::Store::open(&home.path().join("helm.db"))
+        .await
+        .unwrap();
+    let orphan = store.events_after(Some("ag_orphan"), 0, 100).await.unwrap();
+    let last = orphan.last().unwrap();
+    assert_eq!(last.kind, EventKind::State);
+    assert_eq!(last.payload["state"], "failed");
+    assert_eq!(last.payload["reason"], "daemon restarted");
+    assert_eq!(last.task_id.as_deref(), Some("tk_orphan"));
+    assert_eq!(last.provider, "claude-code");
+    let done = store.events_after(Some("ag_done"), 0, 100).await.unwrap();
+    assert_eq!(done.len(), 1, "{done:?}");
 }
