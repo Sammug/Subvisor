@@ -43,8 +43,32 @@ async fn main() -> anyhow::Result<ExitCode> {
 
     let home = discovery::helm_home();
     discovery::ensure_home(&home).context("creating helm home")?;
-    if let Some(info) = discovery::read(&home).unwrap_or(None)
-        && discovery::is_alive(&info)
+
+    // Single-instance lock, held (via `_lock`) for the daemon's lifetime.
+    let lock_path = home.join("helmd.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _lock = opts.open(&lock_path).context("opening lock file")?;
+    let existing = discovery::read(&home).unwrap_or(None);
+    match _lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            match existing {
+                Some(i) => eprintln!("helmd already running on port {} (pid {})", i.port, i.pid),
+                None => eprintln!("helmd already running (starting up)"),
+            }
+            return Ok(ExitCode::from(1));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).context("locking helmd.lock"),
+    }
+    // Also covers a daemon from an older version that does not take the lock.
+    if let Some(info) = existing
+        && discovery::is_alive(&info).await
     {
         eprintln!(
             "helmd already running on port {} (pid {})",

@@ -22,7 +22,7 @@ fn spawn(home: &Path) -> Daemon {
         Command::new(env!("CARGO_BIN_EXE_helmd"))
             .env("HELM_HOME", home)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap(),
     )
@@ -109,4 +109,22 @@ async fn sigterm_removes_discovery() {
     };
     assert_eq!(status.code(), Some(0));
     assert!(discovery::read(home.path()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn concurrent_starts_leave_exactly_one_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let mut daemons: Vec<Daemon> = (0..4).map(|_| spawn(home.path())).collect();
+    std::thread::sleep(Duration::from_secs(2));
+    let mut running = vec![];
+    for d in &mut daemons {
+        match d.0.try_wait().unwrap() {
+            None => running.push(d.0.id()),
+            Some(s) => assert_eq!(s.code(), Some(1)),
+        }
+    }
+    assert_eq!(running.len(), 1, "running: {running:?}");
+    let info = wait_for_info(home.path(), Some(running[0]));
+    assert_eq!(info.pid, running[0]);
+    Client::connect_discovered(home.path()).await.unwrap();
 }

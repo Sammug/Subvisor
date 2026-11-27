@@ -1,7 +1,7 @@
 //! Discovery file (`$HELM_HOME/daemon.json`).
 
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,10 +70,17 @@ pub fn remove_if_owned(home: &Path, pid: u32) -> io::Result<()> {
     }
 }
 
-/// Whether something accepts TCP connections on the daemon's port.
-pub fn is_alive(info: &DaemonInfo) -> bool {
+/// Whether something accepts TCP connections on the daemon's port (500 ms timeout).
+pub async fn is_alive(info: &DaemonInfo) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(addr)
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]
@@ -121,12 +128,12 @@ mod tests {
         assert!(read(d.path()).unwrap().is_none());
     }
 
-    #[test]
-    fn is_alive_false_for_closed_port() {
+    #[tokio::test]
+    async fn is_alive_false_for_closed_port() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        assert!(is_alive(&info(1, port)));
+        assert!(is_alive(&info(1, port)).await);
         drop(l);
-        assert!(!is_alive(&info(1, port)));
+        assert!(!is_alive(&info(1, port)).await);
     }
 }

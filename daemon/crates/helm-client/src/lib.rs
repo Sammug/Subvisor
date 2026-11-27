@@ -36,7 +36,16 @@ pub enum ClientError {
 }
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>>>;
+type Waiter = oneshot::Sender<Result<Value, ClientError>>;
+
+/// In-flight requests plus a `closed` flag, both guarded by one lock so a
+/// request can never be registered after the reader has drained the map.
+#[derive(Default)]
+struct PendingState {
+    map: HashMap<u64, Waiter>,
+    closed: bool,
+}
+type Pending = Arc<Mutex<PendingState>>;
 
 pub struct Client {
     sink: tokio::sync::Mutex<Sink>,
@@ -45,9 +54,7 @@ pub struct Client {
     events: mpsc::UnboundedReceiver<Event>,
 }
 
-fn lock(
-    p: &Pending,
-) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, ClientError>>>> {
+fn lock(p: &Pending) -> std::sync::MutexGuard<'_, PendingState> {
     p.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -95,12 +102,14 @@ impl Client {
                         .unwrap_or_else(|e| ClientError::Protocol(e.to_string()))),
                     None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
                 };
-                if let Some(tx) = lock(&reader_pending).remove(&id) {
+                if let Some(tx) = lock(&reader_pending).map.remove(&id) {
                     let _ = tx.send(outcome);
                 }
             }
             // Connection closed: fail everything still waiting.
-            for (_, tx) in lock(&reader_pending).drain() {
+            let mut st = lock(&reader_pending);
+            st.closed = true;
+            for (_, tx) in st.map.drain() {
                 let _ = tx.send(Err(ClientError::Transport("connection closed".into())));
             }
         });
@@ -126,7 +135,7 @@ impl Client {
     /// Connect using the discovery file under `home`.
     pub async fn connect_discovered(home: &Path) -> Result<Client, ClientError> {
         match discovery::read(home) {
-            Ok(Some(info)) if discovery::is_alive(&info) => {
+            Ok(Some(info)) if discovery::is_alive(&info).await => {
                 Client::connect(info.port, &info.token).await
             }
             Ok(_) => Err(ClientError::NotRunning),
@@ -143,11 +152,17 @@ impl Client {
         let params =
             serde_json::to_value(params).map_err(|e| ClientError::Protocol(e.to_string()))?;
         let (tx, rx) = oneshot::channel();
-        lock(&self.pending).insert(id, tx);
+        {
+            let mut st = lock(&self.pending);
+            if st.closed {
+                return Err(ClientError::Transport("connection closed".into()));
+            }
+            st.map.insert(id, tx);
+        }
         let text =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
         if let Err(e) = self.sink.lock().await.send(Message::text(text)).await {
-            lock(&self.pending).remove(&id);
+            lock(&self.pending).map.remove(&id);
             return Err(ClientError::Transport(e.to_string()));
         }
         let v = rx
