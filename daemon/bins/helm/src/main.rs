@@ -1,6 +1,16 @@
 //! `helm` — command-line client for `helmd`.
 
+mod format;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
 use clap::{Parser, Subcommand};
+use helm_client::{Client, ClientError, discovery};
+use helm_protocol::rpc::{DispatchParams, SubscribeParams};
+use helm_protocol::{AgentState, Event, EventKind};
+
+const NOT_RUNNING: &str = "helmd is not running — start it with: helmd";
 
 #[derive(Parser)]
 #[command(name = "helm", version, about = "Control plane for AI agents")]
@@ -16,11 +26,31 @@ enum Command {
     /// Stop the running daemon.
     Stop,
     /// Dispatch a task to a new agent.
-    Run { prompt: String },
+    Run {
+        prompt: String,
+        /// Agent provider.
+        #[arg(long, default_value = "claude-code")]
+        provider: String,
+        /// Model id.
+        #[arg(long)]
+        model: Option<String>,
+        /// Working directory for the agent.
+        #[arg(long, default_value = ".")]
+        cwd: PathBuf,
+        /// Print the agent id and exit without following.
+        #[arg(long)]
+        detach: bool,
+    },
     /// Stream normalized events.
     Tail {
         /// Only show events for this agent.
         agent: Option<String>,
+        /// Replay events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        after_seq: u64,
+        /// Print one JSON event per line.
+        #[arg(long)]
+        json: bool,
     },
     /// Kill an agent.
     Kill { agent: String },
@@ -28,15 +58,170 @@ enum Command {
     Hook,
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let name = match cli.command {
-        Command::Start => "start",
-        Command::Stop => "stop",
-        Command::Run { .. } => "run",
-        Command::Tail { .. } => "tail",
-        Command::Kill { .. } => "kill",
-        Command::Hook => "hook",
+    let home = discovery::helm_home();
+    let result = match cli.command {
+        Command::Start => return unimplemented_cmd("start"),
+        Command::Stop => return unimplemented_cmd("stop"),
+        Command::Hook => return unimplemented_cmd("hook"),
+        Command::Run {
+            prompt,
+            provider,
+            model,
+            cwd,
+            detach,
+        } => run(&home, prompt, provider, model, &cwd, detach).await,
+        Command::Tail {
+            agent,
+            after_seq,
+            json,
+        } => tail(&home, agent, after_seq, json).await,
+        Command::Kill { agent } => kill(&home, &agent).await,
     };
-    anyhow::bail!("`helm {name}` is not implemented yet (M0)")
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(ClientError::NotRunning) => {
+            eprintln!("{NOT_RUNNING}");
+            ExitCode::from(2)
+        }
+        Err(ClientError::Rpc(e)) => {
+            eprintln!("{}", e.message);
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn unimplemented_cmd(name: &str) -> ExitCode {
+    eprintln!("`helm {name}` is not implemented yet (M0)");
+    ExitCode::from(1)
+}
+
+/// Terminal state carried by a `state` event, if any.
+fn terminal_state(e: &Event) -> Option<AgentState> {
+    if e.kind != EventKind::State {
+        return None;
+    }
+    let s: AgentState = serde_json::from_value(e.payload.get("state")?.clone()).ok()?;
+    s.is_terminal().then_some(s)
+}
+
+async fn run(
+    home: &Path,
+    prompt: String,
+    provider: String,
+    model: Option<String>,
+    cwd: &Path,
+    detach: bool,
+) -> Result<u8, ClientError> {
+    let cwd = match cwd.canonicalize() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: cannot resolve --cwd {}: {e}", cwd.display());
+            return Ok(1);
+        }
+    };
+    let mut client = Client::connect_discovered(home).await?;
+    let res = client
+        .dispatch(DispatchParams {
+            prompt,
+            provider,
+            model,
+            cwd: cwd.to_string_lossy().into_owned(),
+        })
+        .await?;
+    let id = res.agent_id;
+    eprintln!("agent {id}");
+    if detach {
+        return Ok(0);
+    }
+    client
+        .subscribe(SubscribeParams {
+            agent_id: Some(id.clone()),
+            after_seq: 0,
+        })
+        .await?;
+    use std::io::Write;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("detached — agent still running; stop it with: helm kill {id}");
+                return Ok(0);
+            }
+            ev = client.next_event() => {
+                let Some(ev) = ev else {
+                    eprintln!("error: connection to helmd closed");
+                    return Ok(1);
+                };
+                if ev.kind == EventKind::MessageDelta {
+                    if let Some(t) = ev.payload.get("text").and_then(|t| t.as_str()) {
+                        let mut out = std::io::stdout();
+                        let _ = out.write_all(t.as_bytes());
+                        let _ = out.flush();
+                    }
+                } else {
+                    eprintln!("{}", format::format_event(&ev));
+                }
+                match terminal_state(&ev) {
+                    Some(AgentState::Completed) => return Ok(0),
+                    Some(AgentState::Failed) => return Ok(1),
+                    Some(_) => return Ok(130),
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+async fn tail(
+    home: &Path,
+    agent: Option<String>,
+    after_seq: u64,
+    json: bool,
+) -> Result<u8, ClientError> {
+    let mut client = Client::connect_discovered(home).await?;
+    client
+        .subscribe(SubscribeParams {
+            agent_id: agent.clone(),
+            after_seq,
+        })
+        .await?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(0),
+            ev = client.next_event() => {
+                let Some(ev) = ev else {
+                    eprintln!("error: connection to helmd closed");
+                    return Ok(1);
+                };
+                if json {
+                    match serde_json::to_string(&ev) {
+                        Ok(line) => println!("{line}"),
+                        Err(e) => eprintln!("error: {e}"),
+                    }
+                } else {
+                    println!("{}", format::format_event(&ev));
+                }
+                if agent.is_some() && terminal_state(&ev).is_some() {
+                    return Ok(0);
+                }
+            }
+        }
+    }
+}
+
+async fn kill(home: &Path, agent: &str) -> Result<u8, ClientError> {
+    let client = Client::connect_discovered(home).await?;
+    let res = client.kill(agent).await?;
+    let state = serde_json::to_value(res.state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    println!("{state}");
+    Ok(0)
 }

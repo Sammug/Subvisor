@@ -714,7 +714,12 @@ name = "helm"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
+ "helm-client",
+ "helm-protocol",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -839,6 +844,7 @@ dependencies = [
  "helm-server",
  "helm-store",
  "hex",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

@@ -13,3 +13,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+chrono.workspace = true
+helm-client.workspace = true
+helm-protocol.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
