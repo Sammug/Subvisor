@@ -210,3 +210,116 @@ fn cli_reports_not_running() {
         "stderr: {err}"
     );
 }
+
+/// M0 exit check: dispatch a (fake) Claude Code session, watch it stream, kill
+/// it, then confirm the whole story is persisted in the event store.
+#[cfg(unix)]
+#[tokio::test]
+async fn m0_exit_dispatch_watch_kill_persisted() {
+    use helm_protocol::rpc::{DispatchParams, SubscribeParams};
+    use helm_protocol::{Event, EventKind};
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/helm-adapters/tests/fixtures/claude_code");
+    let fake = fixtures.join("fake-claude.sh").canonicalize().unwrap();
+    let fixture = fixtures.join("text_only.jsonl").canonicalize().unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let mut d = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_helmd"))
+            .arg("--claude-bin")
+            .arg(&fake)
+            .env("HELM_HOME", home.path())
+            .env("FAKE_CLAUDE_FIXTURE", &fixture)
+            .env("FAKE_CLAUDE_DELAY", "0.2")
+            .env("FAKE_CLAUDE_HANG", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_info(home.path(), Some(d.0.id()));
+
+    let mut client = Client::connect_discovered(home.path()).await.unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let res = client
+        .dispatch(DispatchParams {
+            prompt: "hello".into(),
+            provider: "claude-code".into(),
+            model: None,
+            cwd: cwd
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        })
+        .await
+        .unwrap();
+    let agent = res.agent_id;
+    client
+        .subscribe(SubscribeParams {
+            agent_id: Some(agent.clone()),
+            after_seq: 0,
+        })
+        .await
+        .unwrap();
+
+    // Watch until the session started and at least one delta streamed.
+    let (mut started, mut deltas) = (false, 0);
+    while !(started && deltas >= 1) {
+        let ev = tokio::time::timeout(Duration::from_secs(15), client.next_event())
+            .await
+            .expect("timed out waiting for streamed events")
+            .expect("connection closed");
+        match ev.kind {
+            EventKind::SessionStarted => started = true,
+            EventKind::MessageDelta => deltas += 1,
+            _ => {}
+        }
+    }
+
+    client.kill(&agent).await.unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(15), client.next_event())
+            .await
+            .expect("timed out waiting for killed state")
+            .expect("connection closed");
+        if ev.kind == EventKind::State && ev.payload["state"] == "killed" {
+            break;
+        }
+    }
+
+    // Stop the daemon cleanly and wait for it to release the db and lock.
+    let st = Command::new("kill")
+        .arg("-TERM")
+        .arg(d.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while d.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "helmd did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let store = helm_store::Store::open(&home.path().join("helm.db"))
+        .await
+        .unwrap();
+    let events: Vec<Event> = store.events_after(Some(&agent), 0, 1000).await.unwrap();
+    let state = |e: &Event| {
+        (e.kind == EventKind::State).then(|| e.payload["state"].as_str().unwrap_or("").to_string())
+    };
+    let pos = |pred: &dyn Fn(&Event) -> bool| events.iter().position(pred);
+    let created = pos(&|e| state(e).as_deref() == Some("created")).expect("created");
+    let running = pos(&|e| state(e).as_deref() == Some("running")).expect("running");
+    let started = pos(&|e| e.kind == EventKind::SessionStarted).expect("session.started");
+    let delta = pos(&|e| e.kind == EventKind::MessageDelta).expect("message.delta");
+    let killed = pos(&|e| state(e).as_deref() == Some("killed")).expect("killed");
+    assert!(created < running && running < started && started < delta && delta < killed);
+    let terminal = events
+        .iter()
+        .filter(|e| matches!(state(e).as_deref(), Some("completed" | "failed" | "killed")))
+        .count();
+    assert_eq!(terminal, 1, "events: {events:?}");
+}
