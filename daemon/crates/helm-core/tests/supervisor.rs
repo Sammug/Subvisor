@@ -23,6 +23,56 @@ impl Adapter for FailAdapter {
     }
 }
 
+struct PanicAdapter;
+
+#[async_trait]
+impl Adapter for PanicAdapter {
+    fn provider(&self) -> &'static str {
+        "panicking"
+    }
+    async fn run(&self, _ctx: RunContext) -> Result<(), AdapterError> {
+        panic!("boom");
+    }
+}
+
+/// Ignores cancel for ~300 ms, emitting an event during teardown, then
+/// returns `Err(Cancelled)`.
+struct SlowStopAdapter;
+
+#[async_trait]
+impl Adapter for SlowStopAdapter {
+    fn provider(&self) -> &'static str {
+        "slowstop"
+    }
+    async fn run(&self, ctx: RunContext) -> Result<(), AdapterError> {
+        ctx.cancel.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        ctx.sink
+            .emit(
+                EventKind::MessageDelta,
+                serde_json::json!({"text": "bye"}),
+                None,
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Err(AdapterError::Cancelled)
+    }
+}
+
+/// Ignores cancel and completes successfully 200 ms later.
+struct StubbornOkAdapter;
+
+#[async_trait]
+impl Adapter for StubbornOkAdapter {
+    fn provider(&self) -> &'static str {
+        "stubborn"
+    }
+    async fn run(&self, _ctx: RunContext) -> Result<(), AdapterError> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(())
+    }
+}
+
 async fn setup(ticks: Option<usize>, interval_ms: u64) -> (Arc<Supervisor>, Arc<EventBus>) {
     let store = Store::open_memory().await.unwrap();
     let bus = Arc::new(EventBus::new(store, 1024));
@@ -31,7 +81,19 @@ async fn setup(ticks: Option<usize>, interval_ms: u64) -> (Arc<Supervisor>, Arc<
         ticks,
     });
     let fail: Arc<dyn Adapter> = Arc::new(FailAdapter);
-    (Supervisor::new(bus.clone(), vec![fake, fail]), bus)
+    (
+        Supervisor::new(
+            bus.clone(),
+            vec![
+                fake,
+                fail,
+                Arc::new(PanicAdapter),
+                Arc::new(SlowStopAdapter),
+                Arc::new(StubbornOkAdapter),
+            ],
+        ),
+        bus,
+    )
 }
 
 fn params(provider: &str, cwd: String) -> DispatchParams {
@@ -131,6 +193,12 @@ async fn kill_vs_complete_race_has_one_terminal_state() {
             .filter(|e| e.kind == EventKind::State && state_of(e).is_terminal())
             .count();
         assert_eq!(terminals, 1, "agent {}", r.agent_id);
+        let last = events(&bus, &r.agent_id).await.pop().unwrap();
+        assert!(
+            last.kind == EventKind::State && state_of(&last).is_terminal(),
+            "terminal state must be last event for {}",
+            r.agent_id
+        );
     }
 }
 
@@ -183,4 +251,95 @@ async fn shutdown_kills_all_running_agents() {
     sup.shutdown().await;
     assert_eq!(sup.state(&a.agent_id), Some(AgentState::Killed));
     assert_eq!(sup.state(&b.agent_id), Some(AgentState::Killed));
+}
+
+async fn assert_terminal_last(bus: &EventBus, id: &str, expect: AgentState) {
+    let evs = events(bus, id).await;
+    let terminals: Vec<_> = evs
+        .iter()
+        .filter(|e| e.kind == EventKind::State && state_of(e).is_terminal())
+        .collect();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(state_of(terminals[0]), expect);
+    assert_eq!(
+        terminals[0].seq,
+        evs.last().unwrap().seq,
+        "terminal not last"
+    );
+}
+
+#[tokio::test]
+async fn adapter_panic_marks_failed_with_internal_error() {
+    let (sup, bus) = setup(None, 1).await;
+    let r = sup.dispatch(params("panicking", tmp())).await.unwrap();
+    assert_eq!(wait_terminal(&sup, &r.agent_id).await, AgentState::Failed);
+    let evs = events(&bus, &r.agent_id).await;
+    let n = evs.len();
+    assert_eq!(evs[n - 2].kind, EventKind::Error);
+    let err: ErrorPayload = serde_json::from_value(evs[n - 2].payload.clone()).unwrap();
+    assert_eq!(err.code.as_deref(), Some("internal"));
+    assert_terminal_last(&bus, &r.agent_id, AgentState::Failed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn double_concurrent_kill_waits_for_teardown() {
+    let (sup, bus) = setup(None, 1).await;
+    let r = sup.dispatch(params("slowstop", tmp())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (s1, s2) = (sup.clone(), sup.clone());
+    let (id1, id2) = (r.agent_id.clone(), r.agent_id.clone());
+    let k1 = tokio::spawn(async move { s1.kill(&id1).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let k2 = tokio::spawn(async move { s2.kill(&id2).await });
+    let (a, b) = (k1.await.unwrap(), k2.await.unwrap());
+    assert!(matches!(a, Ok(AgentState::Killed)));
+    assert!(matches!(b, Ok(AgentState::Killed)));
+    // Both returned only after teardown: the teardown event is persisted
+    // before the terminal state, which is the last event.
+    let evs = events(&bus, &r.agent_id).await;
+    assert!(evs.iter().any(|e| e.kind == EventKind::MessageDelta));
+    assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
+}
+
+#[tokio::test]
+async fn shutdown_during_kill_waits_for_teardown() {
+    let (sup, bus) = setup(None, 1).await;
+    let r = sup.dispatch(params("slowstop", tmp())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let s1 = sup.clone();
+    let id = r.agent_id.clone();
+    let k = tokio::spawn(async move { s1.kill(&id).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    sup.shutdown().await;
+    assert_eq!(sup.state(&r.agent_id), Some(AgentState::Killed));
+    assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
+    let _ = k.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_immediately_after_dispatch_leaves_terminal_last() {
+    let (sup, bus) = setup(None, 1).await;
+    for _ in 0..30 {
+        let r = sup.dispatch(params("fake", tmp())).await.unwrap();
+        assert!(matches!(
+            sup.kill(&r.agent_id).await,
+            Ok(AgentState::Killed)
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
+    }
+}
+
+#[tokio::test]
+async fn kill_returns_actual_state_when_completion_wins() {
+    let (sup, bus) = setup(None, 1).await;
+    let r = sup.dispatch(params("stubborn", tmp())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(sup.kill(&r.agent_id).await.unwrap(), AgentState::Completed);
+    assert_terminal_last(&bus, &r.agent_id, AgentState::Completed).await;
+    // Already terminal on entry -> AgentNotRunning.
+    assert!(matches!(
+        sup.kill(&r.agent_id).await,
+        Err(SupervisorError::AgentNotRunning(AgentState::Completed))
+    ));
 }

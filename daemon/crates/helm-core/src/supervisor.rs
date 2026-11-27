@@ -20,7 +20,8 @@ use helm_protocol::rpc::{DispatchParams, DispatchResult, codes};
 use helm_protocol::{AgentState, EventKind, Usage};
 use helm_store::{EventDraft, StoreError};
 use serde_json::Value;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -62,6 +63,16 @@ struct AgentEntry {
     model: Option<String>,
     cancel: CancellationToken,
     handle: Option<JoinHandle<()>>,
+    /// Closed (sender dropped) once the agent task has fully ended.
+    done: Option<watch::Receiver<()>>,
+}
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub struct Supervisor {
@@ -150,6 +161,7 @@ impl Supervisor {
                 model: p.model.clone(),
                 cancel: cancel.clone(),
                 handle: None,
+                done: None,
             },
         );
 
@@ -164,44 +176,75 @@ impl Supervisor {
         self.publish_state(&agent_id, AgentState::Created, None)
             .await?;
 
-        // Created -> Running, unless a kill got in first.
-        let moved = {
-            let mut agents = self.lock();
-            match agents.get_mut(&agent_id) {
-                Some(e) if can_transition(e.state, AgentState::Running) => {
-                    e.state = AgentState::Running;
-                    true
-                }
-                _ => false,
-            }
+        let ctx = RunContext {
+            agent_id: agent_id.clone(),
+            prompt: p.prompt,
+            model: p.model,
+            cwd,
+            sink,
+            cancel,
         };
-        if moved {
-            self.publish_state(&agent_id, AgentState::Running, None)
-                .await?;
-            let ctx = RunContext {
-                agent_id: agent_id.clone(),
-                prompt: p.prompt,
-                model: p.model,
-                cwd,
-                sink,
-                cancel,
-            };
-            let sup = Arc::clone(self);
-            let id = agent_id.clone();
-            let handle = tokio::spawn(async move {
-                let result = adapter.run(ctx).await;
-                sup.finish_from_result(&id, result).await;
-            });
-            if let Some(e) = self.lock().get_mut(&agent_id) {
+
+        // Created -> Running and spawn the task in one critical section, so a
+        // concurrent kill either sees Created (and we skip spawning) or sees a
+        // spawned task with a handle and completion signal.
+        {
+            let mut agents = self.lock();
+            if let Some(e) = agents.get_mut(&agent_id)
+                && can_transition(e.state, AgentState::Running)
+            {
+                e.state = AgentState::Running;
+                let (done_tx, done_rx) = watch::channel(());
+                let sup = Arc::clone(self);
+                let id = agent_id.clone();
+                let handle = tokio::spawn(async move {
+                    // Dropped (signalling completion) when this task ends or is aborted.
+                    let _done = done_tx;
+                    sup.run_agent(&id, adapter, ctx).await;
+                });
                 e.handle = Some(handle);
+                e.done = Some(done_rx);
             }
         }
 
         Ok(DispatchResult { task_id, agent_id })
     }
 
+    /// Body of the per-agent task: publish `running`, run the adapter in an
+    /// inner task (so a panic is observed), then decide the terminal state.
+    async fn run_agent(&self, agent_id: &str, adapter: Arc<dyn Adapter>, ctx: RunContext) {
+        let result = match self
+            .publish_state(agent_id, AgentState::Running, None)
+            .await
+        {
+            Err(e) => Err(AdapterError::Internal(anyhow::anyhow!(
+                "failed to publish running state: {e}"
+            ))),
+            Ok(()) => {
+                let inner = tokio::spawn(async move { adapter.run(ctx).await });
+                // Aborting this task (kill timeout) must also stop the adapter.
+                let _guard = AbortOnDrop(inner.abort_handle());
+                match inner.await {
+                    Ok(r) => r,
+                    Err(e) if e.is_panic() => {
+                        Err(AdapterError::Internal(anyhow::anyhow!("adapter panicked")))
+                    }
+                    Err(_) => Err(AdapterError::Cancelled),
+                }
+            }
+        };
+        self.finish_from_result(agent_id, result).await;
+    }
+
+    /// Stop an agent and wait for its teardown. Every caller (not only the
+    /// first) waits up to 10 s for the adapter task to end; only the caller that
+    /// holds the task handle aborts on timeout.
+    ///
+    /// Returns the agent's actual terminal state: `Killed` normally, but e.g.
+    /// `Completed` if completion won the race with the cancel. Returns
+    /// `AgentNotRunning(state)` if the agent was already terminal on entry.
     pub async fn kill(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
-        let (cancel, handle) = {
+        let (cancel, handle, done) = {
             let mut agents = self.lock();
             let e = agents
                 .get_mut(agent_id)
@@ -209,13 +252,17 @@ impl Supervisor {
             if e.state.is_terminal() {
                 return Err(SupervisorError::AgentNotRunning(e.state));
             }
-            (e.cancel.clone(), e.handle.take())
+            (e.cancel.clone(), e.handle.take(), e.done.clone())
         };
         cancel.cancel();
-        if let Some(mut handle) = handle
-            && tokio::time::timeout(KILL_GRACE, &mut handle).await.is_err()
-        {
-            handle.abort();
+        if let Some(mut done) = done {
+            let wait = async { while done.changed().await.is_ok() {} };
+            if tokio::time::timeout(KILL_GRACE, wait).await.is_err()
+                && let Some(handle) = handle
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         self.finish(agent_id, AgentState::Killed, Some("user"), None)
             .await?;
