@@ -92,11 +92,20 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, ctx: RunContext) -> Result<(), A
     let mut mapper = Mapper::new(ctx.cwd.display().to_string(), cli_version);
     let mut lines = BufReader::new(stdout).lines();
 
+    // Set once the `result` line has been seen: claude then gets `kill_grace` to close
+    // stdout and exit before its process group is killed.
+    let mut linger: Option<tokio::time::Instant> = None;
     let res = loop {
         tokio::select! {
             () = ctx.cancel.cancelled() => {
                 terminate(&mut child, pgid, cfg).await;
                 break Err(AdapterError::Cancelled);
+            }
+            () = async { tokio::time::sleep_until(linger.unwrap_or_else(tokio::time::Instant::now)).await },
+                if linger.is_some() =>
+            {
+                kill_group(pgid);
+                break finish(&mut child, &mapper, (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await;
             }
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
@@ -118,8 +127,11 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, ctx: RunContext) -> Result<(), A
                             }
                         }
                     }
+                    if linger.is_none() && mapper.outcome().is_some() {
+                        linger = Some(tokio::time::Instant::now() + cfg.kill_grace);
+                    }
                 }
-                Ok(None) => break finish(&mut child, &mapper, &tail, &stderr_task, &ctx.cancel, pgid, cfg).await,
+                Ok(None) => break finish(&mut child, &mapper, (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await,
                 Err(e) => {
                     terminate(&mut child, pgid, cfg).await;
                     break Err(AdapterError::Protocol(format!("reading claude stdout: {e}")));
@@ -127,6 +139,8 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, ctx: RunContext) -> Result<(), A
             }
         }
     };
+    // Whatever happened, nothing in the agent's process group may outlive the run.
+    kill_group(pgid);
     write.abort();
     stderr_task.abort();
     res
@@ -136,18 +150,31 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, ctx: RunContext) -> Result<(), A
 async fn finish(
     child: &mut Child,
     mapper: &Mapper,
-    tail: &Tail,
-    stderr_task: &tokio::task::JoinHandle<()>,
+    (tail, stderr_task): (&Tail, &tokio::task::JoinHandle<()>),
     cancel: &CancellationToken,
     pgid: Option<u32>,
+    linger: Option<tokio::time::Instant>,
     cfg: &ClaudeCodeConfig,
 ) -> Result<(), AdapterError> {
+    // With a recorded outcome the wait is bounded by the post-result deadline.
+    let wait = async {
+        match linger {
+            Some(deadline) => match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(s) => s.ok(),
+                Err(_) => {
+                    kill_group(pgid);
+                    child.wait().await.ok()
+                }
+            },
+            None => child.wait().await.ok(),
+        }
+    };
     let status: Option<ExitStatus> = tokio::select! {
         () = cancel.cancelled() => {
             terminate(child, pgid, cfg).await;
             return Err(AdapterError::Cancelled);
         }
-        s = child.wait() => s.ok(),
+        s = wait => s,
     };
     // Let the stderr reader drain what the exited process wrote.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
@@ -172,6 +199,20 @@ async fn finish(
             })
         }
     }
+}
+
+/// SIGKILL the whole process group; a group that is already gone (ESRCH) is fine.
+fn kill_group(pgid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{Signal, killpg};
+        use nix::unistd::Pid;
+        if let Some(pgid) = pgid.and_then(|p| i32::try_from(p).ok()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }
 
 /// Stop the child and its whole process group: SIGINT, grace period, then SIGKILL.

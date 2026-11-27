@@ -295,3 +295,65 @@ async fn cancel_kills_process_group() {
         .success();
     assert!(!alive, "grandchild {pid} still alive");
 }
+
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// claude prints its `result` line and then lingers (never closes stdout / exits):
+/// the run must finish with the recorded outcome within `kill_grace`, and no
+/// process in the group may survive.
+#[tokio::test]
+async fn lingering_after_result_is_bounded_and_group_is_cleaned_up() {
+    let d = tempfile::tempdir().unwrap();
+    let pid_file = d.path().join("child.pid");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_HANG", "1".into()),
+            ("FAKE_CLAUDE_SPAWN_CHILD", "1".into()),
+            ("FAKE_CLAUDE_CHILD_PID_OUT", pid_file.display().to_string()),
+        ],
+    );
+    let t = Instant::now();
+    let r = run_with(bin, "p", None).await; // kill_grace = 1 s
+    let elapsed = t.elapsed();
+    r.result.unwrap();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(r.rec.kinds().last(), Some(&EventKind::Usage));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pid_alive(pid), "grandchild {pid} still alive");
+}
+
+/// A clean exit that leaves a descendant holding the pipes must not leak it either.
+#[tokio::test]
+async fn leftover_group_members_are_killed_after_normal_exit() {
+    let d = tempfile::tempdir().unwrap();
+    let pid_file = d.path().join("child.pid");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_SPAWN_CHILD", "1".into()),
+            ("FAKE_CLAUDE_CHILD_PID_OUT", pid_file.display().to_string()),
+        ],
+    );
+    run_with(bin, "p", None).await.result.unwrap();
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pid_alive(pid), "grandchild {pid} still alive");
+}
