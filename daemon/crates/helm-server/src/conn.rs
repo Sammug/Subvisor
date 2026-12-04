@@ -1,9 +1,16 @@
 //! One WebSocket connection: reader loop, single writer task, JSON-RPC dispatch.
+//!
+//! `session.hello` and `events.subscribe` are handled inline by the reader loop
+//! because their ordering matters. Every other request runs in its own task, so
+//! a slow request (e.g. `hook.report` waiting on an approval) never blocks the
+//! connection's other requests or its Close frame.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
+use helm_core::RequestCtx;
 use helm_protocol::Event;
 use helm_protocol::rpc::{codes, methods};
 use helm_protocol::{
@@ -13,17 +20,26 @@ use helm_protocol::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::subscribe;
 
+#[cfg(test)]
+mod tests;
+
 const WRITER_CAPACITY: usize = 1024;
+/// Requests (other than hello/subscribe) that may run at once per connection.
+const MAX_IN_FLIGHT: usize = 64;
 /// Reserved queue for request responses, polled before notifications so a
-/// catching-up subscription can never crowd a response out.
-const PRIORITY_CAPACITY: usize = 64;
+/// catching-up subscription can never crowd a response out. Room for every
+/// in-flight response plus the reader's inline ones.
+const PRIORITY_CAPACITY: usize = 2 * MAX_IN_FLIGHT;
+/// After the connection closes, how long in-flight handlers get to react to
+/// `conn_closed` before they are aborted.
+const HANDLER_GRACE: Duration = Duration::from_secs(2);
 /// How long a producer may wait for room in a full writer queue before the
 /// connection is dropped as a stalled client.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -143,17 +159,27 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
         let _ = sink.close().await;
     });
 
+    let conn_closed = CancellationToken::new();
     let mut conn = Conn {
         state,
         out,
         hello_done: false,
+        approvals_capable: false,
         sub: None,
         pending_sub: None,
+        conn_closed: conn_closed.clone(),
+        tasks: JoinSet::new(),
+        in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
     };
 
     loop {
         let msg = tokio::select! {
             () = dead.cancelled() => break,
+            // Reap finished request tasks so the set does not grow unbounded.
+            Some(res) = conn.tasks.join_next() => {
+                reap(res, &dead);
+                continue;
+            }
             m = stream.next() => m,
         };
         match msg {
@@ -170,11 +196,23 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
         }
     }
 
+    conn_closed.cancel();
     if let Some(h) = conn.sub.take() {
         h.abort();
     }
+    // Handlers watching `conn_closed` get a moment to finish (and answer, if
+    // the socket is still writable); anything still running is aborted.
+    let mut tasks = std::mem::take(&mut conn.tasks);
     drop(conn);
-    // All senders are gone (the subscription task was aborted), so the writer
+    let drain = async {
+        while let Some(res) = tasks.join_next().await {
+            reap(res, &dead);
+        }
+    };
+    if tokio::time::timeout(HANDLER_GRACE, drain).await.is_err() {
+        tasks.shutdown().await;
+    }
+    // All senders are gone (the subscription and request tasks have ended), so the writer
     // drains what is queued and closes. Do not wait on a stalled socket.
     if tokio::time::timeout(Duration::from_secs(2), &mut writer)
         .await
@@ -184,14 +222,33 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
     }
 }
 
+/// A request task ended. A panicking handler never answers, so drop the
+/// connection rather than leave the client waiting forever.
+fn reap(res: Result<(), JoinError>, dead: &CancellationToken) {
+    if let Err(e) = res
+        && e.is_panic()
+    {
+        tracing::error!("request handler panicked; dropping connection");
+        dead.cancel();
+    }
+}
+
 struct Conn {
     state: AppState,
     out: Out,
     hello_done: bool,
+    /// From the last successful `session.hello`.
+    approvals_capable: bool,
     sub: Option<JoinHandle<()>>,
     /// Set by `events.subscribe`; spawned only after the response is queued so
     /// the response always precedes the first notification.
     pending_sub: Option<(SubscribeParams, broadcast::Receiver<Event>)>,
+    /// Cancelled when the reader loop ends for any reason.
+    conn_closed: CancellationToken,
+    /// Spawned request handlers.
+    tasks: JoinSet<()>,
+    /// Bounds `tasks` to `MAX_IN_FLIGHT`.
+    in_flight: Arc<Semaphore>,
 }
 
 impl Conn {
@@ -241,8 +298,15 @@ impl Conn {
             return;
         }
 
+        let inline = req.method == methods::SESSION_HELLO
+            || req.method == methods::EVENTS_SUBSCRIBE
+            || !self.hello_done;
+        if !inline {
+            self.spawn_request(req);
+            return;
+        }
         let id = req.id.clone();
-        let resp = match self.call(req).await {
+        let resp = match self.call_inline(req).await {
             Ok(v) => RpcResponse::ok(id, v),
             Err(e) => RpcResponse::err(Some(id), e),
         };
@@ -250,7 +314,36 @@ impl Conn {
         self.start_pending_sub();
     }
 
-    async fn call(&mut self, req: RpcRequest) -> Result<Value, RpcError> {
+    /// Run `req` in its own task; its response goes out on the priority queue.
+    fn spawn_request(&mut self, req: RpcRequest) {
+        let Ok(permit) = self.in_flight.clone().try_acquire_owned() else {
+            self.out.send(&RpcResponse::err(
+                Some(req.id),
+                rpc_err(codes::INTERNAL_ERROR, "too many concurrent requests"),
+            ));
+            return;
+        };
+        let state = self.state.clone();
+        let out = self.out.clone();
+        let ctx = RequestCtx {
+            conn_closed: self.conn_closed.clone(),
+            approvals_capable: self.approvals_capable,
+        };
+        self.tasks.spawn(async move {
+            // Held until the response is queued, so at most MAX_IN_FLIGHT
+            // responses from handlers can be pending at once.
+            let _permit = permit;
+            let id = req.id.clone();
+            let resp = match call(&state, req, ctx).await {
+                Ok(v) => RpcResponse::ok(id, v),
+                Err(e) => RpcResponse::err(Some(id), e),
+            };
+            out.send(&resp);
+        });
+    }
+
+    /// Requests whose ordering relative to later requests matters.
+    async fn call_inline(&mut self, req: RpcRequest) -> Result<Value, RpcError> {
         if req.method != methods::SESSION_HELLO && !self.hello_done {
             return Err(rpc_err(
                 codes::HELLO_REQUIRED,
@@ -270,30 +363,11 @@ impl Conn {
                     ));
                 }
                 self.hello_done = true;
+                self.approvals_capable = p.approvals;
                 to_result(&HelloResult {
                     daemon_version: self.state.version.to_string(),
                     protocol: PROTOCOL_VERSION,
                 })
-            }
-            methods::TASK_DISPATCH => {
-                let p: DispatchParams = parse_params(req.params)?;
-                let r = self
-                    .state
-                    .supervisor
-                    .dispatch(p)
-                    .await
-                    .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
-                to_result(&r)
-            }
-            methods::AGENT_KILL => {
-                let p: KillParams = parse_params(req.params)?;
-                let state = self
-                    .state
-                    .supervisor
-                    .kill(&p.agent_id)
-                    .await
-                    .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
-                to_result(&KillResult { state })
             }
             methods::EVENTS_SUBSCRIBE => {
                 let p: SubscribeParams = parse_params(req.params)?;
@@ -308,10 +382,43 @@ impl Conn {
                 self.pending_sub = Some((p, rx));
                 Ok(json!({}))
             }
-            other => Err(rpc_err(
-                codes::METHOD_NOT_FOUND,
-                format!("method not found: {other}"),
-            )),
+            other => unreachable!("{other} is not handled inline"),
         }
+    }
+}
+
+/// Every request except `session.hello` and `events.subscribe`, run in its own
+/// task after hello.
+async fn call(
+    state: &AppState,
+    req: RpcRequest,
+    // Consumed by `hook.report` (approvals) in a later task.
+    #[cfg_attr(not(test), allow(unused_variables))] ctx: RequestCtx,
+) -> Result<Value, RpcError> {
+    match req.method.as_str() {
+        methods::TASK_DISPATCH => {
+            let p: DispatchParams = parse_params(req.params)?;
+            let r = state
+                .supervisor
+                .dispatch(p)
+                .await
+                .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
+            to_result(&r)
+        }
+        methods::AGENT_KILL => {
+            let p: KillParams = parse_params(req.params)?;
+            let agent_state = state
+                .supervisor
+                .kill(&p.agent_id)
+                .await
+                .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
+            to_result(&KillResult { state: agent_state })
+        }
+        #[cfg(test)]
+        m if m.starts_with("test.") => tests::call(m, req.params, &ctx).await,
+        other => Err(rpc_err(
+            codes::METHOD_NOT_FOUND,
+            format!("method not found: {other}"),
+        )),
     }
 }
