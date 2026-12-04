@@ -21,8 +21,10 @@ pub fn materialize_plugin(dir: &Path, helm_bin: &Path) -> io::Result<()> {
     let bin = bin
         .to_str()
         .ok_or_else(|| io::Error::other("helm path is not valid UTF-8"))?;
-    // The template places the path inside a JSON string, so substitute it escaped.
-    let escaped = serde_json::to_string(bin).map_err(io::Error::other)?;
+    // Single-quote for the shell (nothing expands inside), then JSON-escape because the
+    // template places the command inside a JSON string.
+    let quoted = format!("'{}'", bin.replace('\'', "'\\''"));
+    let escaped = serde_json::to_string(&quoted).map_err(io::Error::other)?;
     let escaped = &escaped[1..escaped.len() - 1];
     let version = env!("CARGO_PKG_VERSION");
 
@@ -50,8 +52,9 @@ fn make_dir(p: &Path) -> io::Result<()> {
 
 /// Atomic replace (a running `claude` never reads a half-written file).
 fn write_file(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

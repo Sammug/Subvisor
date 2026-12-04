@@ -3,7 +3,7 @@
 //! This runs inside Claude Code's hook machinery, so it must never get in the way:
 //! every failure exits 0 with empty stdout. Set `HELM_HOOK_DEBUG=1` to see why on stderr.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -18,11 +18,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn run(home: &Path, event: &str) -> ExitCode {
-    match forward(home, event).await {
-        Ok(Some(output)) => println!("{output}"),
+    let debug = std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1");
+    if !debug {
+        // A panic must stay silent: this process never gets in Claude Code's way.
+        std::panic::set_hook(Box::new(|_| {}));
+    }
+    let (home, ev) = (home.to_owned(), event.to_owned());
+    // A panic inside `forward` surfaces as a JoinError and fails open.
+    let outcome = tokio::spawn(async move { forward(&home, &ev).await })
+        .await
+        .map_err(|e| format!("internal error: {e}"))
+        .and_then(|r| r);
+    match outcome {
+        Ok(Some(output)) => {
+            // Ignore write errors (e.g. EPIPE when Claude Code closed the pipe).
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{output}");
+            let _ = out.flush();
+        }
         Ok(None) => {}
         Err(e) => {
-            if std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1") {
+            if debug {
                 eprintln!("helm hook {event}: {e}");
             }
         }

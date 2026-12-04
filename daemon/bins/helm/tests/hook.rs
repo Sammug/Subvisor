@@ -34,6 +34,7 @@ fn run_hook(home: &Path, event: &str, stdin: &[u8]) -> (Output, Duration) {
 fn assert_open(out: &Output) {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
 }
 
 fn unused_port() -> u16 {
@@ -123,7 +124,7 @@ fn hook_fails_open_garbage_stdin_and_oversize() {
 fn materialize_plugin_substitutes_path() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("claude-plugin");
-    let bin = dir.path().join("my helm");
+    let bin = dir.path().join("my $HOME `x` 'q' helm");
     std::fs::write(&bin, b"").unwrap();
     helm_client::materialize_plugin(&plugin, &bin).unwrap();
     // Idempotent.
@@ -148,7 +149,10 @@ fn materialize_plugin_substitutes_path() {
         assert_eq!(h["type"], "command");
         assert_eq!(
             h["command"],
-            format!("\"{}\" hook {ev}", abs.display()),
+            format!(
+                "'{}' hook {ev}",
+                abs.display().to_string().replace('\'', "'\\''")
+            ),
             "{ev}"
         );
         let want = if ev == "PermissionRequest" { 3600 } else { 10 };
@@ -175,4 +179,103 @@ fn materialize_plugin_substitutes_path() {
         assert_eq!(mode(&plugin.join("hooks/hooks.json")), 0o600);
         assert_eq!(mode(&plugin.join(".claude-plugin/plugin.json")), 0o600);
     }
+}
+
+#[test]
+fn hook_fails_open_hung_after_hello_uses_response_timeout() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.spawn(async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                while let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["method"] == "session.hello" {
+                        let r = serde_json::json!({"jsonrpc": "2.0", "id": v["id"],
+                            "result": {"protocol": 1, "daemonVersion": "0", "serverVersion": "0"}});
+                        let _ = ws.send(Message::text(r.to_string())).await;
+                    }
+                    // hook.report: never answered.
+                }
+            });
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), port, "tok");
+    let (out, dt) = run_hook(home.path(), "PostToolUse", PAYLOAD.as_bytes());
+    assert_open(&out);
+    assert!(dt > Duration::from_millis(1500), "returned early: {dt:?}");
+    assert!(dt < Duration::from_millis(2500), "took {dt:?}");
+}
+
+/// Claude Code may close the pipe before Helm answers; that must not panic or change the exit code.
+#[cfg(unix)]
+#[test]
+fn hook_closed_stdout_still_exits_zero_silently() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.spawn(async move {
+        let l = tokio::net::TcpListener::from_std(l).unwrap();
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                while let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                    let result = if v["method"] == "session.hello" {
+                        serde_json::json!({"protocol": 1, "daemonVersion": "0", "serverVersion": "0"})
+                    } else {
+                        serde_json::json!({"output": {"x": 1}})
+                    };
+                    let r = serde_json::json!({"jsonrpc": "2.0", "id": v["id"], "result": result});
+                    let _ = ws.send(Message::text(r.to_string())).await;
+                }
+            });
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), port, "tok");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
+        .args(["hook", "PostToolUse"])
+        .env("HELM_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // read end closed: writing gets EPIPE
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(PAYLOAD.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
+}
+
+#[test]
+fn hook_missing_event_arg_exits_zero() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_helm"))
+        .arg("hook")
+        .env("HELM_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_open(&out);
 }

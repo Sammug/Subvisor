@@ -716,11 +716,13 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "futures-util",
  "helm-client",
  "helm-protocol",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]
