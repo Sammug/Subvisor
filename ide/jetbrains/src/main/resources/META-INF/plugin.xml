@@ -1,0 +1,15 @@
+<idea-plugin>
+    <id>dev.helm.jetbrains</id>
+    <name>Helm</name>
+    <vendor>Helm</vendor>
+    <description><![CDATA[
+    Run and supervise Claude Code agents from the IDE through the local Helm daemon (<code>helmd</code>):
+    dispatch tasks, follow their output, answer tool approvals and talk to running agents.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <!-- Without Git the branch is just omitted from dispatch context. -->
+    <depends optional="true" config-file="helm-git.xml">Git4Idea</depends>
+
+    <resource-bundle>messages.HelmBundle</resource-bundle>
+</idea-plugin>

@@ -1,5 +1,52 @@
-# ide/jetbrains — JetBrains / Android Studio plugin
+# ide/jetbrains — Helm plugin for Android Studio / IntelliJ
 
-Kotlin, IntelliJ Platform Gradle Plugin 2.x, targeting IntelliJ 2024.2+ and matching Android Studio builds (PLAN.md §5, Phase 1 / M1). Not started.
+Kotlin plugin (id `dev.helm.jetbrains`) that is a thin client of the local Helm daemon (`helmd`) over its JSON-RPC/WebSocket protocol. Supports builds 251–253.* (IntelliJ 2025.1 through Android Studio 2025.3); compiled against IntelliJ IDEA Community 2025.1.
 
-Prerequisites: JDK 21 (required by 2024.2+ platform builds) and the Gradle wrapper (`gradle wrapper` once, then commit `gradlew` + `gradle/wrapper/`).
+## Build
+
+Needs JDK 21. Without a system JDK 21, use Android Studio's runtime:
+
+```sh
+export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+./gradlew build test verifyPlugin   # compile, unit tests, Plugin Verifier
+./gradlew runIde                    # sandbox Android Studio with the plugin
+```
+
+- `runIde` starts the local Android Studio (`androidStudioPath` in `gradle.properties`); it falls back to IntelliJ IDEA Community when that path doesn't exist.
+- `verifyPlugin` checks IC 2025.1 and the local Android Studio. Without the local one (CI), it downloads the Android Studio release named by `androidStudioVersion`.
+- VS Code tasks: `plugin: build` and `plugin: runIde`.
+
+## Versions
+
+| Tool | Version | Why |
+|---|---|---|
+| IntelliJ Platform Gradle Plugin | 2.20.1 | Newest 2.x when this project was created |
+| Gradle (wrapper) | 9.9.3 | The version 2.20.1 itself is built and tested with |
+| Kotlin | 2.2.21, `apiVersion`/`languageVersion` 2.1 | Kotlin of the 253 platform; API level 2.1 because 251 bundles the Kotlin 2.1 stdlib |
+| JDK | 21 | Required by 2024.2+ platforms |
+
+## Protocol types
+
+The wire types are `protocol/generated/kotlin/HelmProtocol.kt` (package `dev.helm.protocol`). The build adds that directory as a source dir. Never copy or edit it; change the Rust types in `daemon/crates/helm-protocol` and regenerate (`protocol/README.md`).
+
+Every type has the Rust type's name, and nested fields use the shared type (`AgentsListResult.agents: List<AgentSummary>`, `DispatchParams.context: DispatchContext`). Earlier, quicktype emitted structural copies such as `AgentElement` and `ContextClass`. The cause was that `export-schema` wrote one schema file per type, and each file carried its own copy of the types it used. Now it writes a single bundle (`protocol/schemas/helm-protocol.schema.json`) with every type in `$defs` and `$ref`s between them. `gen.sh` passes each `$defs` entry to quicktype as a top-level type, and fails if the generated names don't match the `$defs` names.
+
+Decode and encode everything with `dev.helm.jetbrains.rpc.HelmJson.json`:
+
+- `ignoreUnknownKeys`: newer daemons may add fields.
+- `explicitNulls = false`: optional fields that are absent decode as `null` and are not written back as `null`.
+- `coerceInputValues`: an unknown enum value in an optional field decodes as absent.
+
+Events stored by older daemons can still lack fields that are now required. For example, `approval.requested` payloads written before `af3a704` have no `agentId` or `requestedAt`. Decoding such a payload into its typed class throws, so the caller must handle that failure instead of letting it break the event stream.
+
+### kotlinx-serialization is not bundled
+
+The platform ships kotlinx-serialization-json, and plugins can see it, so the plugin doesn't bundle its own copy. This was checked once, on 2026-12-04:
+
+- **IC 2025.1:** version 1.7.3, merged into `lib/util-8.jar` on the core classpath.
+- **Android Studio 2025.3 (AI-253.32098.37):** version 1.8.1, the embedded content module `intellij.libraries.kotlinx.serialization.json`. It is declared `visibility="internal"`, but it is loaded by the core class loader. A temporary listener in `runIde` encoded a `HelloParams` with `HelmJson`, and `Json` resolved from `com.intellij.util.lang.PathClassLoader` without errors.
+- **Plugin Verifier:** reports both IDEs Compatible.
+
+The build declares `kotlinx-serialization-json:1.7.3` as `compileOnly`, for two reasons. First, the serialization compiler plugin needs a versioned jar to check, and `util-8.jar` has no manifest, which fails compilation. Second, 1.7.3 is the oldest runtime the plugin will meet. On 253 the verifier reports deprecated `GeneratedSerializer.DefaultImpls.typeParametersSerializers` calls. They come from compiling against 1.7.3, and they still resolve in 1.8.1, which keeps `DefaultImpls` for binary compatibility.
+
+The Kotlin stdlib and kotlinx-coroutines are never bundled either (`kotlin.stdlib.default.dependency=false`).

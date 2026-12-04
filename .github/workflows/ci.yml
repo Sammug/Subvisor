@@ -40,6 +40,29 @@ jobs:
       - run: npm --prefix protocol run gen
       - run: git diff --exit-code protocol/generated
 
+  plugin:
+    name: plugin (build, test, verifyPlugin)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ide/jetbrains
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+      # No local Android Studio on CI: verifyPlugin downloads IC 2025.1 and the
+      # Android Studio release named by `androidStudioVersion` in gradle.properties.
+      - run: ./gradlew build test verifyPlugin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plugin-verifier-reports
+          path: ide/jetbrains/build/reports/pluginVerifier
+          if-no-files-found: ignore
+
   # Cross-compiled release binaries. Unsigned: codesigning/notarization is not
   # part of M0. Runs only on pushes to main and version tags, not on PRs.
   helm-binaries:

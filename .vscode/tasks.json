@@ -33,6 +33,28 @@
       "problemMatcher": ["$rustc"]
     },
     {
+      "label": "plugin: build",
+      "type": "shell",
+      "command": "./gradlew build test verifyPlugin",
+      "options": {
+        "cwd": "${workspaceFolder}/ide/jetbrains",
+        "env": { "JAVA_HOME": "/Applications/Android Studio.app/Contents/jbr/Contents/Home" }
+      },
+      "problemMatcher": [],
+      "group": "build"
+    },
+    {
+      "label": "plugin: runIde",
+      "type": "shell",
+      "command": "./gradlew runIde",
+      "options": {
+        "cwd": "${workspaceFolder}/ide/jetbrains",
+        "env": { "JAVA_HOME": "/Applications/Android Studio.app/Contents/jbr/Contents/Home" }
+      },
+      "problemMatcher": [],
+      "isBackground": false
+    },
+    {
       "label": "protocol: gen",
       "type": "shell",
       "command": "npm --prefix protocol ci && npm --prefix protocol run gen",

@@ -10,6 +10,7 @@ dist/
 .gradle/
 /ide/jetbrains/build/
 /ide/jetbrains/.intellijPlatform/
+/ide/jetbrains/.kotlin/
 *.iml
 .idea/
 
