@@ -40,7 +40,7 @@ VS Code tasks (`daemon: run|test|lint`, `protocol: export schema`) and LLDB laun
 Notes:
 
 - Binaries are not codesigned or notarized yet. macOS may quarantine downloaded binaries: `xattr -d com.apple.quarantine helmd helm`.
-- Safety default: Claude Code runs with `--permission-prompts none`, so actions that need approval are denied until Helm approvals land.
+- Approvals: Helm-run agents run Claude Code with `--permission-prompts none` and send each permission request to Helm. While an approvals-capable client (the IDE) is connected, or for an agent the IDE dispatched, the request waits for an answer there. `helm run` with no IDE connected keeps the M0 behaviour: the request gets no answer and Claude Code denies it at once.
 - Shutdown: `helmd` handles Ctrl-C, SIGTERM and SIGHUP (closing its terminal) the same way: it kills running agents, records them as `killed`, and removes `~/.helm/daemon.json`. If it dies uncleanly (for example SIGKILL), the next start marks any agent left unfinished as `failed` with reason "daemon restarted" so `helm tail` terminates.
 
 ## Terminal sessions
@@ -63,7 +63,7 @@ helm hooks uninstall   # remove it
 
 ## RPC methods
 
-JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`).
+JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`). Error codes per method, event ordering and approval labels for client authors: [docs/protocol-notes.md](docs/protocol-notes.md).
 
 | Method | Purpose |
 |---|---|
@@ -72,7 +72,7 @@ JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.r
 | `agents.list` | List known agents and their state. |
 | `agent.kill` | Kill an agent. |
 | `agent.inject` | Queue a message for an agent (delivered at the end of its turn for terminal sessions). |
-| `agent.stop` | Soft stop at the next tool call. |
+| `agent.stop` | Terminal: soft stop at the next tool call; Helm-run: kill. |
 | `agent.endSession` | End a terminal session. |
 | `agent.finish` | Close a Helm-run agent's conversation. |
 | `agent.takeOver` | End a terminal session and resume it as a Helm-run agent. |

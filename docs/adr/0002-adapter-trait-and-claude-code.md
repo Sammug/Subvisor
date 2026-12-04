@@ -38,7 +38,7 @@ Every user message (the prompt first) is one stdin line, never argv:
 - `--session-id`: a fresh UUID so Helm knows the session id up front. `--resume <id>` replaces it when continuing a session (take over).
 - `--plugin-dir`: loads Helm's hooks plugin for this launch only (ADR-0003 decision 1).
 - **Environment:** the nested-session markers listed in ADR-0003 decision 5 (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, …) are removed, and `HELM_AGENT_ID=<agentId>` is set. Other `CLAUDE_CODE_*` variables (e.g. `CLAUDE_CODE_USE_BEDROCK`) are user configuration and pass through.
-- `--permission-prompts none`: nothing can prompt in a headless run. This stays until Helm-side approvals exist.
+- `--permission-prompts none`: nothing can prompt in a headless run. Permission requests reach Helm through the `PermissionRequest` hook of the `--plugin-dir` plugin instead (ADR-0003 decision 1; amended 2026-12-04). The hook waits for a client's answer while an approvals-capable client is connected or when the agent was dispatched by one; otherwise (`helm run` with no IDE) it returns no decision at once and the CLI denies the action, as in M0.
 - **No `--bare`:** bare mode skips OAuth/keychain, which breaks company logins.
 - **No bypass flags** (`--dangerously-skip-permissions`, `bypassPermissions`): Helm never silently widens the CLI's permissions.
 
@@ -68,5 +68,5 @@ Lines with a non-null `parent_tool_use_id` (subagent traffic) are skipped: M0 sh
 - Works with whatever login the developer's CLI has; Helm holds no Anthropic credentials.
 - Helm depends on an external CLI's output format; the tested version is recorded here and the mapper ignores unknown lines rather than failing.
 - The `tool_use`/`tool_result` shapes were confirmed against a real 2.1.332 run on 2026-11-27.
-- `--permission-prompts none` means tools needing approval are denied by the CLI. Hook-based approvals (Helm gating tool calls through Claude Code hooks) arrive in M4.
+- `--permission-prompts none` means a tool needing approval is denied by the CLI unless Helm's `PermissionRequest` hook returns `allow`, which it does only when a human answered `allow` (M1a; see the `--permission-prompts` bullet above for when the hook waits).
 - Costs are reported, not computed: `usd` stays `0.0` until Helm has its own price table.

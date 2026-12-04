@@ -97,7 +97,8 @@ pub mod codes {
     pub const TAKEOVER_FAILED: i32 = -32011;
     pub const WORKTREE_ERROR: i32 = -32012;
     pub const NOT_A_REPO: i32 = -32013;
-    /// `agent.endSession`/`agent.takeOver`: the process outlived SIGINT and SIGTERM.
+    /// `agent.endSession`: the process outlived SIGINT and SIGTERM
+    /// (`agent.takeOver` reports it as `TAKEOVER_FAILED`).
     pub const PROCESS_DID_NOT_EXIT: i32 = -32014;
     /// `agent.inject`: too many undelivered messages for this agent.
     pub const INBOX_FULL: i32 = -32015;

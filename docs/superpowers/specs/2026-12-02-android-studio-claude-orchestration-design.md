@@ -196,7 +196,7 @@ Today a Helm-run agent is one prompt and one result. To accept messages, the ada
 
 | Situation | Terminal session | Helm-run agent |
 |---|---|---|
-| No IDE (or CLI subscriber) connected when the request arrives | Hook returns no decision immediately, so Claude Code's normal terminal prompt appears. | Wait. The approval stays pending until someone answers or the agent is stopped. |
+| No IDE (or CLI subscriber) connected when the request arrives | Hook returns no decision immediately, so Claude Code's normal terminal prompt appears. | Wait, if an approvals-capable client (the IDE) dispatched the agent. The approval stays pending until someone answers or the agent is stopped. An agent dispatched by a client that does not answer approvals (`helm run`) gets no decision immediately, so Claude Code denies it (M0 behavior). (Amended 2026-12-04, M1a fix wave.) |
 | IDE connected, no answer within the approval timeout (setting, default 30 s; 0 turns IDE-first off) | Hook returns no decision, so the terminal prompt appears. The card shows "answered in terminal / timed out". | Keep waiting. No timeout. |
 | Agent stopped or killed while pending | Not applicable. | Approval is cancelled and the hook returns deny. |
 | Daemon goes away while the hook waits | The hook's socket closes, the hook exits with no output, and the terminal prompt appears. | The agent is killed with the daemon anyway. |
