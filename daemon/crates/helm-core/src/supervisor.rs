@@ -47,6 +47,8 @@ const KILL_GRACE: Duration = Duration::from_secs(10);
 /// How long [`Supervisor::finish`] waits for the agent to reach its terminal state.
 const FINISH_WAIT: Duration = Duration::from_secs(10);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// SIGINT→SIGTERM grace (and the wait after SIGTERM) when ending a terminal session.
+const END_SESSION_GRACE: Duration = Duration::from_secs(5);
 /// Undelivered messages an agent's inbox holds before `inject` is refused.
 const INBOX_CAPACITY: usize = 64;
 const TITLE_CHARS: usize = 80;
@@ -68,6 +70,8 @@ pub struct SupervisorConfig {
     pub plugin_dir: Option<PathBuf>,
     /// An agent idle (waiting for a message) this long is finished automatically.
     pub idle_timeout: Duration,
+    /// End session waits this long after SIGINT before SIGTERM, and again after SIGTERM.
+    pub end_session_grace: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -75,6 +79,7 @@ impl Default for SupervisorConfig {
         Self {
             plugin_dir: None,
             idle_timeout: IDLE_TIMEOUT,
+            end_session_grace: END_SESSION_GRACE,
         }
     }
 }
@@ -211,8 +216,23 @@ struct TerminalSession {
     pending: Vec<(String, ToolUse)>,
     /// Messages to deliver at the next `Stop`, oldest first.
     queue: Vec<String>,
-    /// Soft stop: deny every `PreToolUse` until the next `Stop`.
+    /// Soft stop: deny every `PreToolUse` until the next `Stop` or prompt.
     stop_requested: bool,
+    /// End session (or Take over) is in progress: no second one, no new messages.
+    ending: bool,
+}
+
+/// What [`Supervisor::begin_end`] reserved for ending a terminal session.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct Ending {
+    pid: Option<u32>,
+    /// Fired by `terminal_end` once the session is recorded as ended.
+    ended: CancellationToken,
+    /// The messages still queued (frozen: `inject` is refused from now on).
+    queued: Vec<String>,
+    session_id: Option<String>,
+    cwd: String,
+    model: Option<String>,
 }
 
 /// Facts about a terminal session from one of its hooks.
@@ -702,6 +722,9 @@ impl Supervisor {
                 return Err(SupervisorError::AgentNotRunning(e.state));
             }
             if let Some(t) = e.terminal.as_mut() {
+                if t.ending {
+                    return Err(SupervisorError::Finishing);
+                }
                 if t.queue.len() >= INBOX_CAPACITY {
                     return Err(SupervisorError::InboxFull);
                 }
@@ -1042,6 +1065,17 @@ impl Supervisor {
         err: Option<&AdapterError>,
     ) -> Result<(), SupervisorError> {
         let _t = self.transitions.lock().await;
+        self.conclude_locked(agent_id, to, reason, err).await
+    }
+
+    /// [`Supervisor::conclude`] for a caller already holding `transitions`.
+    async fn conclude_locked(
+        &self,
+        agent_id: &str,
+        to: AgentState,
+        reason: Option<&str>,
+        err: Option<&AdapterError>,
+    ) -> Result<(), SupervisorError> {
         let via_running;
         let reason = {
             let mut agents = self.lock();
@@ -1335,13 +1369,17 @@ impl Supervisor {
     }
 
     /// `UserPromptSubmit`: `message.user`, then `running`. The first prompt
-    /// names the session.
+    /// names the session. A new turn starts, so a soft stop of the previous
+    /// one (which may have ended without `Stop`, e.g. interrupted) is over.
     pub(crate) async fn terminal_prompt(&self, agent_id: &str, prompt: &str) {
         let _t = self.transitions.lock().await;
-        if let Some(e) = self.lock().get_mut(agent_id)
-            && e.title.is_empty()
-        {
-            e.title = title_of(prompt);
+        if let Some(e) = self.lock().get_mut(agent_id) {
+            if e.title.is_empty() {
+                e.title = title_of(prompt);
+            }
+            if let Some(t) = e.terminal.as_mut() {
+                t.stop_requested = false;
+            }
         }
         let msg = to_value(&MessagePayload {
             text: prompt.to_string(),
@@ -1460,7 +1498,12 @@ impl Supervisor {
             .and_then(|e| e.terminal.as_mut())
             .map(|t| {
                 t.stop_requested = false;
-                std::mem::take(&mut t.queue)
+                // A session being ended is not kept going; Take over sends its queue.
+                if t.ending {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut t.queue)
+                }
             })
             .unwrap_or_default();
         if !queued.is_empty() {
@@ -1503,6 +1546,9 @@ impl Supervisor {
     /// `SessionEnd` (or End session without one): `session.ended {reason}`,
     /// then `ended`. Nothing if the session has ended already.
     pub(crate) async fn terminal_end(&self, agent_id: &str, reason: &str) {
+        // Checked and recorded under `transitions`, so a `SessionEnd` racing
+        // End session records one `session.ended`.
+        let _t = self.transitions.lock().await;
         if self.state(agent_id).is_none_or(|s| s.is_terminal()) {
             return;
         }
@@ -1513,7 +1559,7 @@ impl Supervisor {
         self.terminal_event(agent_id, EventKind::SessionEnded, ended)
             .await;
         if let Err(e) = self
-            .conclude(agent_id, AgentState::Ended, Some(reason), None)
+            .conclude_locked(agent_id, AgentState::Ended, Some(reason), None)
             .await
         {
             eprintln!("supervisor: failed to record ended for {agent_id}: {e}");
@@ -1534,6 +1580,9 @@ impl Supervisor {
     /// or `created` before its first prompt) is `AgentNotRunning`.
     pub async fn stop(self: &Arc<Self>, agent_id: &str) -> Result<AgentState, SupervisorError> {
         {
+            // Under `transitions`, like the `Stop` hook: a stop decided after
+            // that turn ended sees `idle`, never re-arms a finished turn.
+            let _t = self.transitions.lock().await;
             let mut agents = self.lock();
             let e = agents
                 .get_mut(agent_id)
@@ -1553,10 +1602,12 @@ impl Supervisor {
 
     /// `agent.endSession`: end a terminal session's `claude` process. It
     /// gets SIGINT (an interactive session ends gracefully on it), then, if
-    /// neither its `SessionEnd` arrived nor it exited within 5 s, SIGTERM and
-    /// 5 s more. The pid is verified before each signal, so a pid reused by
-    /// another process is never signalled. Returns `ended`, with the
-    /// `SessionEnd` reason if it arrived, else `"signalled"`.
+    /// neither its `SessionEnd` arrived nor it exited within the grace
+    /// ([`SupervisorConfig::end_session_grace`], 5 s), SIGTERM and the grace
+    /// again. Only one End session or Take over runs at a time per session
+    /// (a second one gets `AgentNotRunning`). The pid is verified before each
+    /// signal, so a pid reused by another process is never signalled. Returns
+    /// `ended`, with the `SessionEnd` reason if it arrived, else `"signalled"`.
     ///
     /// Runs detached: dropping the caller's future (e.g. its connection
     /// closed) does not stop it half-way.
@@ -1569,63 +1620,123 @@ impl Supervisor {
     }
 
     async fn end_session_inner(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
-        let (pid, ended) = {
-            let agents = self.lock();
-            let e = agents
-                .get(agent_id)
-                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
-            if e.origin != AgentOrigin::Terminal {
-                return Err(SupervisorError::NotSupportedForOrigin(e.origin));
-            }
-            if e.state.is_terminal() {
-                return Err(SupervisorError::AgentNotRunning(e.state));
-            }
-            // Fired by `terminal_end` once the session is recorded as ended.
-            (e.pid, e.cancel.clone())
-        };
-        #[cfg(unix)]
-        {
-            use crate::terminal::{
-                END_SESSION_GRACE, EndSignal, send, verify_claude_pid_async, wait_gone,
-            };
-            let pid = pid.ok_or_else(|| {
-                SupervisorError::NoProcess("the session's hooks reported no claude pid".into())
-            })?;
-            if !verify_claude_pid_async(pid).await || !send(pid, EndSignal::Interrupt) {
-                return Err(SupervisorError::NoProcess(format!(
-                    "pid {pid} is not a claude process of this user"
-                )));
-            }
-            if !wait_gone(pid, &ended, END_SESSION_GRACE).await {
-                if verify_claude_pid_async(pid).await {
-                    send(pid, EndSignal::Terminate);
-                }
-                if !wait_gone(pid, &ended, END_SESSION_GRACE).await {
-                    return Err(SupervisorError::ProcessDidNotExit(pid));
-                }
-            }
-            // A no-op if `SessionEnd` already ended it.
-            self.terminal_end(agent_id, "signalled").await;
-            Ok(self.state(agent_id).unwrap_or(AgentState::Ended))
+        let ending = self.begin_end(agent_id)?;
+        self.finish_end(agent_id, ending, false).await
+    }
+
+    /// Reserve ending terminal session `agent_id`: only one End session or
+    /// Take over at a time (a second one gets `AgentNotRunning`). Pair with
+    /// [`Supervisor::finish_end`] or [`Supervisor::abort_end`].
+    fn begin_end(&self, agent_id: &str) -> Result<Ending, SupervisorError> {
+        let mut agents = self.lock();
+        let e = agents
+            .get_mut(agent_id)
+            .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
+        if e.origin != AgentOrigin::Terminal || cfg!(not(unix)) {
+            return Err(SupervisorError::NotSupportedForOrigin(e.origin));
         }
-        #[cfg(not(unix))]
+        let state = e.state;
+        let Some(t) = e
+            .terminal
+            .as_mut()
+            .filter(|t| !t.ending && !state.is_terminal())
+        else {
+            return Err(SupervisorError::AgentNotRunning(state));
+        };
+        t.ending = true;
+        Ok(Ending {
+            pid: e.pid,
+            ended: e.cancel.clone(),
+            queued: t.queue.clone(),
+            session_id: e.session_id.clone(),
+            cwd: e.cwd.clone(),
+            model: e.model.clone(),
+        })
+    }
+
+    /// Release a [`Supervisor::begin_end`] reservation that did not end the session.
+    fn abort_end(&self, agent_id: &str) {
+        if let Some(t) = self
+            .lock()
+            .get_mut(agent_id)
+            .and_then(|e| e.terminal.as_mut())
         {
-            let _ = (pid, ended);
-            Err(SupervisorError::NotSupportedForOrigin(
-                AgentOrigin::Terminal,
-            ))
+            t.ending = false;
         }
     }
 
-    /// `agent.takeOver`: [`Supervisor::end_session`], then resume the
-    /// session as a Helm-run conversation (`claude -p --resume`, same cwd)
-    /// whose first message is `message` (default: "Continue where you left
-    /// off."). Records `session.ended {reason: "taken over", takenOverBy}` on
-    /// the terminal session and returns the new agent's id.
+    /// Signal and wait (see [`Supervisor::end_session`]). With
+    /// `until_exit`, `SessionEnd` alone is not enough: the process must also
+    /// be gone (Take over must not resume a session its process still runs).
+    /// On failure the reservation is released and the session is untouched.
+    async fn finish_end(
+        &self,
+        agent_id: &str,
+        ending: Ending,
+        until_exit: bool,
+    ) -> Result<AgentState, SupervisorError> {
+        let r = self.signal_end(agent_id, &ending, until_exit).await;
+        if r.is_err() {
+            self.abort_end(agent_id);
+        }
+        r
+    }
+
+    #[cfg(unix)]
+    async fn signal_end(
+        &self,
+        agent_id: &str,
+        ending: &Ending,
+        until_exit: bool,
+    ) -> Result<AgentState, SupervisorError> {
+        use crate::terminal::{EndSignal, PidCheck, check_pid_async, send, wait_gone};
+        let grace = self.config.end_session_grace;
+        let pid = ending.pid.ok_or_else(|| {
+            SupervisorError::NoProcess("the session's hooks reported no claude pid".into())
+        })?;
+        if check_pid_async(pid).await != PidCheck::Claude || !send(pid, EndSignal::Interrupt) {
+            return Err(SupervisorError::NoProcess(format!(
+                "pid {pid} is not a claude process of this user"
+            )));
+        }
+        let ended = (!until_exit).then_some(&ending.ended);
+        if !wait_gone(pid, ended, grace).await {
+            if check_pid_async(pid).await == PidCheck::Claude {
+                send(pid, EndSignal::Terminate);
+            }
+            if !wait_gone(pid, ended, grace).await {
+                return Err(SupervisorError::ProcessDidNotExit(pid));
+            }
+        }
+        // A no-op if `SessionEnd` already ended it.
+        self.terminal_end(agent_id, "signalled").await;
+        Ok(self.state(agent_id).unwrap_or(AgentState::Ended))
+    }
+
+    #[cfg(not(unix))]
+    async fn signal_end(
+        &self,
+        _agent_id: &str,
+        _ending: &Ending,
+        _until_exit: bool,
+    ) -> Result<AgentState, SupervisorError> {
+        Err(SupervisorError::NotSupportedForOrigin(
+            AgentOrigin::Terminal,
+        ))
+    }
+
+    /// `agent.takeOver`: end the session like [`Supervisor::end_session`]
+    /// (but waiting for its process to exit), then resume it as a Helm-run
+    /// conversation (`claude -p --resume`, same cwd, the session's model)
+    /// whose first message is `message`, then the messages still queued for
+    /// the session, else "Continue where you left off.". Records
+    /// `session.ended {reason: "taken over", takenOverBy}` on the terminal
+    /// session and returns the new agent's id.
     ///
     /// Unknown agents and Helm-run agents get their usual errors; every other
-    /// failure is `TakeoverFailed` with the cause. What resuming needs is
-    /// checked first, and a failed End session leaves the session untouched.
+    /// failure (including another End session or Take over in progress) is
+    /// `TakeoverFailed` with the cause. What resuming needs is checked first,
+    /// and a failed End session leaves the session untouched.
     /// Runs detached, like [`Supervisor::end_session`].
     pub async fn take_over(
         self: &Arc<Self>,
@@ -1644,43 +1755,46 @@ impl Supervisor {
         agent_id: &str,
         message: Option<String>,
     ) -> Result<String, SupervisorError> {
-        let (session_id, cwd) = {
-            let agents = self.lock();
-            let e = agents
-                .get(agent_id)
-                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
-            if e.origin != AgentOrigin::Terminal {
-                return Err(SupervisorError::NotSupportedForOrigin(e.origin));
-            }
-            (e.session_id.clone(), e.cwd.clone())
-        };
-        if cfg!(not(unix)) {
-            return Err(SupervisorError::NotSupportedForOrigin(
-                AgentOrigin::Terminal,
-            ));
-        }
         let failed = |e: SupervisorError| SupervisorError::TakeoverFailed(e.to_string());
-        let session_id = session_id
-            .filter(|s| valid_session_id(s))
-            .ok_or_else(|| SupervisorError::TakeoverFailed("no valid session id".into()))?;
-        if !self.adapters.contains_key(TERMINAL_PROVIDER) {
-            return Err(failed(SupervisorError::UnknownProvider(
-                TERMINAL_PROVIDER.into(),
-            )));
-        }
-        let dir = PathBuf::from(&cwd);
-        if !dir.is_absolute() || !dir.is_dir() {
-            return Err(failed(SupervisorError::InvalidCwd(cwd)));
-        }
-        self.end_session_inner(agent_id).await.map_err(failed)?;
-        let prompt = message
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| crate::terminal::TAKE_OVER_PROMPT.to_string());
+        let ending = self.begin_end(agent_id).map_err(|e| match e {
+            SupervisorError::AgentNotFound(_) | SupervisorError::NotSupportedForOrigin(_) => e,
+            other => failed(other),
+        })?;
+        let checked = (|| {
+            let session_id = ending
+                .session_id
+                .clone()
+                .filter(|s| valid_session_id(s))
+                .ok_or_else(|| SupervisorError::TakeoverFailed("no valid session id".into()))?;
+            if !self.adapters.contains_key(TERMINAL_PROVIDER) {
+                return Err(failed(SupervisorError::UnknownProvider(
+                    TERMINAL_PROVIDER.into(),
+                )));
+            }
+            let dir = PathBuf::from(&ending.cwd);
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(failed(SupervisorError::InvalidCwd(ending.cwd.clone())));
+            }
+            Ok(session_id)
+        })();
+        let session_id = match checked {
+            Ok(id) => id,
+            Err(e) => {
+                self.abort_end(agent_id);
+                return Err(e);
+            }
+        };
+        let prompt = crate::terminal::take_over_prompt(message.as_deref(), &ending.queued);
+        let model = ending.model.clone().filter(|m| valid_model(m));
+        let cwd = ending.cwd.clone();
+        self.finish_end(agent_id, ending, true)
+            .await
+            .map_err(failed)?;
         let new_agent_id = self
             .dispatch(DispatchParams {
                 prompt,
                 provider: TERMINAL_PROVIDER.into(),
-                model: None,
+                model,
                 cwd,
                 context: None,
                 worktree: false,

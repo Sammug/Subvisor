@@ -467,7 +467,7 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
             let agent_state = state.supervisor.stop(&p.agent_id).await.map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
-        // Terminal sessions only; waits up to 10 s for the process to end.
+        // Terminal sessions only; waits up to twice the end-session grace (2 × 5 s).
         methods::AGENT_END_SESSION => {
             let p: AgentIdParams = parse_params(req.params)?;
             let agent_state = state

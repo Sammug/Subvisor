@@ -25,12 +25,21 @@ const SID: &str = "0b9f6c1e-1d4f-4a51-9d3e-7f1b2c3d4e5f";
 const AGENT: &str = "term_0b9f6c1e-1d4f-4a51-9d3e-7f1b2c3d4e5f";
 
 async fn setup() -> (Arc<Supervisor>, Arc<EventBus>) {
+    setup_with(SupervisorConfig::default()).await
+}
+
+async fn setup_with(config: SupervisorConfig) -> (Arc<Supervisor>, Arc<EventBus>) {
     let store = Store::open_memory().await.unwrap();
     let bus = Arc::new(EventBus::new(store, 1024));
-    (
-        Supervisor::new(bus.clone(), vec![], SupervisorConfig::default()),
-        bus,
-    )
+    (Supervisor::new(bus.clone(), vec![], config), bus)
+}
+
+/// A short End session grace, for tests that wait it out.
+fn short_grace() -> SupervisorConfig {
+    SupervisorConfig {
+        end_session_grace: Duration::from_secs(1),
+        ..SupervisorConfig::default()
+    }
 }
 
 fn ctx() -> RequestCtx {
@@ -1006,6 +1015,22 @@ async fn soft_stop_denies_next_pre_tool_use() {
     assert_eq!(hook(&sup, "PreToolUse", bash_call("tu_4")).await, None);
 }
 
+/// A turn that ended without `Stop` (e.g. interrupted): the developer's next
+/// prompt starts a new turn, which the old soft stop must not deny.
+#[tokio::test]
+async fn soft_stop_cleared_by_next_prompt() {
+    let (sup, _bus) = setup().await;
+    running_session(&sup).await;
+    assert_eq!(sup.stop(AGENT).await.unwrap(), AgentState::Running);
+    hook(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "something else"}),
+    )
+    .await;
+    assert_eq!(hook(&sup, "PreToolUse", bash_call("tu_1")).await, None);
+}
+
 /// Kill and finish are for Helm-run agents; End session is for terminal ones.
 #[tokio::test]
 async fn control_is_checked_against_origin() {
@@ -1169,8 +1194,9 @@ async fn end_session_signals_claude_named_process() {
     .await;
     let started = Instant::now();
     assert_eq!(sup.end_session(AGENT).await.unwrap(), AgentState::Ended);
+    // Within the (default, 5 s) grace: no SIGTERM was needed.
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(5),
         "SIGINT was enough"
     );
     let status = tokio::time::timeout(Duration::from_secs(2), reaped)
@@ -1239,7 +1265,7 @@ async fn end_session_takes_session_end_reason() {
     kill_pid(pid);
 }
 
-/// A process that ignores SIGINT gets SIGTERM after the 5 s grace.
+/// A process that ignores SIGINT gets SIGTERM after the grace.
 #[cfg(unix)]
 #[tokio::test]
 async fn end_session_escalates_to_sigterm() {
@@ -1248,7 +1274,7 @@ async fn end_session_escalates_to_sigterm() {
     let bin = claude_named_sleep(d.path());
     let (pid, reaped) = run_claude(&bin, true);
     wait_verified(pid).await;
-    let (sup, _bus) = setup().await;
+    let (sup, _bus) = setup_with(short_grace()).await;
     hook_as(
         &sup,
         "UserPromptSubmit",
@@ -1260,8 +1286,9 @@ async fn end_session_escalates_to_sigterm() {
     let started = Instant::now();
     assert_eq!(sup.end_session(AGENT).await.unwrap(), AgentState::Ended);
     let took = started.elapsed();
+    // The 1 s grace, then SIGTERM; generous above for a loaded machine.
     assert!(
-        took >= Duration::from_secs(5) && took < Duration::from_secs(8),
+        took >= Duration::from_secs(1) && took < Duration::from_secs(4),
         "{took:?}"
     );
     let status = tokio::time::timeout(Duration::from_secs(2), reaped)
@@ -1284,6 +1311,15 @@ fn fixtures() -> std::path::PathBuf {
 async fn fake_claude_sup(
     dir: &std::path::Path,
     vars: &[(&str, String)],
+) -> (Arc<Supervisor>, Arc<EventBus>) {
+    fake_claude_sup_with(dir, vars, SupervisorConfig::default()).await
+}
+
+#[cfg(unix)]
+async fn fake_claude_sup_with(
+    dir: &std::path::Path,
+    vars: &[(&str, String)],
+    config: SupervisorConfig,
 ) -> (Arc<Supervisor>, Arc<EventBus>) {
     use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
     use std::os::unix::fs::PermissionsExt;
@@ -1316,10 +1352,7 @@ async fn fake_claude_sup(
         }));
     let store = Store::open_memory().await.unwrap();
     let bus = Arc::new(EventBus::new(store, 1024));
-    (
-        Supervisor::new(bus.clone(), vec![claude], SupervisorConfig::default()),
-        bus,
-    )
+    (Supervisor::new(bus.clone(), vec![claude], config), bus)
 }
 
 #[cfg(unix)]
@@ -1421,4 +1454,223 @@ async fn take_over_without_process_fails_untouched() {
     assert_eq!(events(&bus, AGENT).await.len(), before);
     assert_eq!(sup.list().len(), 1);
     assert!(!args_out.exists());
+}
+
+/// `text` as it appears inside a JSON string (the fake CLI records stdin lines).
+fn json_escaped(text: &str) -> String {
+    let quoted = serde_json::to_string(text).unwrap();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Take over carries the session's model, the developer's message and the
+/// messages still queued; the queue is emptied.
+#[cfg(unix)]
+#[tokio::test]
+async fn take_over_carries_message_queue_and_model() {
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let args_out = cwd.join("args.txt");
+    let stdin_out = cwd.join("stdin.txt");
+    let (sup, bus) = fake_claude_sup(
+        &cwd,
+        &[
+            ("FAKE_CLAUDE_ARGS_OUT", args_out.display().to_string()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin_out.display().to_string()),
+        ],
+    )
+    .await;
+    let bin = claude_named_sleep(&cwd.join("term"));
+    let (pid, _reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    hook_as(
+        &sup,
+        "SessionStart",
+        json!({"source": "startup", "model": "claude-sonnet-4-5"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+    sup.inject(AGENT, "first").await.unwrap();
+    sup.inject(AGENT, "second").await.unwrap();
+
+    let new_id = sup
+        .take_over(AGENT, Some("please finish".into()))
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        if sup.state(&new_id) == Some(AgentState::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let args: Vec<String> = std::fs::read_to_string(&args_out)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let at = args
+        .iter()
+        .position(|a| a == "--model")
+        .expect("no --model");
+    assert_eq!(args[at + 1], "claude-sonnet-4-5", "{args:?}");
+    let stdin = std::fs::read_to_string(&stdin_out).unwrap();
+    let expected = format!("please finish\n\n{PREAMBLE}first\n\nsecond");
+    assert!(stdin.contains(&json_escaped(&expected)), "{stdin}");
+    let term = sup
+        .list()
+        .into_iter()
+        .find(|a| a.agent_id == AGENT)
+        .unwrap();
+    assert_eq!(term.queued_messages, 0);
+    // The queue went to the new agent, not to `message.injected`.
+    assert!(of_kind(&events(&bus, AGENT).await, EventKind::MessageInjected).is_empty());
+    sup.finish(&new_id).await.unwrap();
+}
+
+/// Two Take overs at once: exactly one ends and resumes the session.
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_take_overs_dispatch_once() {
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let args_out = cwd.join("args.txt");
+    let (sup, _bus) = fake_claude_sup(
+        &cwd,
+        &[("FAKE_CLAUDE_ARGS_OUT", args_out.display().to_string())],
+    )
+    .await;
+    let bin = claude_named_sleep(&cwd.join("term"));
+    let (pid, _reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+
+    let (a, b) = tokio::join!(sup.take_over(AGENT, None), sup.take_over(AGENT, None));
+    let (won, lost) = match (a, b) {
+        (Ok(id), Err(e)) | (Err(e), Ok(id)) => (id, e),
+        other => panic!("expected exactly one success: {other:?}"),
+    };
+    assert_eq!(lost.rpc_code(), codes::TAKEOVER_FAILED, "{lost}");
+    let helm: Vec<_> = sup
+        .list()
+        .into_iter()
+        .filter(|a| a.origin == AgentOrigin::Helm)
+        .collect();
+    assert_eq!(helm.len(), 1, "{helm:?}");
+    assert_eq!(helm[0].agent_id, won);
+    for _ in 0..500 {
+        if sup.state(&won) == Some(AgentState::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let resumes = std::fs::read_to_string(&args_out)
+        .unwrap()
+        .lines()
+        .filter(|l| *l == "--resume")
+        .count();
+    assert_eq!(resumes, 1);
+    // End session after the take-over is refused too.
+    assert_eq!(
+        sup.end_session(AGENT).await.unwrap_err().rpc_code(),
+        codes::AGENT_NOT_RUNNING
+    );
+    sup.finish(&won).await.unwrap();
+}
+
+/// Concurrent End sessions: one ends it, the other is refused, and one
+/// `session.ended` is recorded.
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_end_sessions_are_exclusive() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = claude_named_sleep(d.path());
+    let (pid, _reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    let (sup, bus) = setup().await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    let (a, b) = tokio::join!(sup.end_session(AGENT), sup.end_session(AGENT));
+    let results: Vec<Result<AgentState, i32>> = [a, b]
+        .into_iter()
+        .map(|r| r.map_err(|e| e.rpc_code()))
+        .collect();
+    assert!(results.contains(&Ok(AgentState::Ended)), "{results:?}");
+    assert!(
+        results.contains(&Err(codes::AGENT_NOT_RUNNING)),
+        "{results:?}"
+    );
+    assert_eq!(
+        of_kind(&events(&bus, AGENT).await, EventKind::SessionEnded).len(),
+        1
+    );
+}
+
+/// After `SessionEnd`, Take over still waits for the process to exit before
+/// resuming (SIGTERM after the grace if it lingers).
+#[cfg(unix)]
+#[tokio::test]
+async fn take_over_waits_for_exit_after_session_end() {
+    use std::os::unix::process::ExitStatusExt;
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let (sup, _bus) = fake_claude_sup_with(&cwd, &[], short_grace()).await;
+    let bin = claude_named_sleep(&cwd.join("term"));
+    let (pid, reaped) = run_claude(&bin, true);
+    wait_verified(pid).await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+    let taking = {
+        let sup = sup.clone();
+        tokio::spawn(async move { sup.take_over(AGENT, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hook_as(
+        &sup,
+        "SessionEnd",
+        json!({"reason": "other"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!taking.is_finished(), "resumed while the process still ran");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    let status = tokio::time::timeout(Duration::from_secs(4), reaped)
+        .await
+        .expect("process still running")
+        .unwrap();
+    assert_eq!(status.signal(), Some(15), "{status:?}");
+    let new_id = tokio::time::timeout(Duration::from_secs(4), taking)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sup.finish(&new_id).await.unwrap();
 }
