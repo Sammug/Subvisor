@@ -580,25 +580,91 @@ async fn terminal_answer_correlates_by_tool_use_id() {
 }
 
 #[tokio::test]
-async fn terminal_moving_on_resolves_card() {
-    for (event, extra) in [
-        (
-            "PreToolUse",
-            json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "tu_n"}),
-        ),
-        ("Stop", json!({"stop_hook_active": false})),
-    ] {
-        let (sup, bus) = setup().await;
-        let _ide = with_ide(&sup, 30).await;
-        running_session(&sup).await;
-        let h = spawn_permission(&sup, ctx());
-        pending_id(&sup).await;
-        hook(&sup, event, extra).await;
-        assert_eq!(finish_hook(h).await, None, "{event}");
-        let r = resolved(&bus).await;
-        assert_eq!(r.len(), 1, "{event}");
-        assert_eq!(r[0].by, ApprovalResolver::AnsweredInTerminal, "{event}");
-    }
+async fn terminal_stop_resolves_card() {
+    let (sup, bus) = setup().await;
+    let _ide = with_ide(&sup, 30).await;
+    running_session(&sup).await;
+    let h = spawn_permission(&sup, ctx());
+    pending_id(&sup).await;
+    hook(&sup, "Stop", json!({"stop_hook_active": false})).await;
+    assert_eq!(finish_hook(h).await, None);
+    let r = resolved(&bus).await;
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].by, ApprovalResolver::AnsweredInTerminal);
+}
+
+/// Parallel tool calls and subagents report `PreToolUse` under the same
+/// session id: another call's `PreToolUse` does not close the card.
+#[tokio::test]
+async fn other_pre_tool_use_does_not_resolve_card() {
+    let (sup, bus) = setup().await;
+    let _ide = with_ide(&sup, 30).await;
+    running_session(&sup).await;
+    hook(
+        &sup,
+        "PreToolUse",
+        json!({"tool_name": "Write", "tool_input": write_input(), "tool_use_id": "tu_w"}),
+    )
+    .await;
+    let h = spawn_permission(&sup, ctx());
+    let ap = pending_id(&sup).await;
+    hook(
+        &sup,
+        "PreToolUse",
+        json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "tu_n"}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sup.approvals().pending().len(), 1);
+    assert!(resolved(&bus).await.is_empty());
+    // The card still answers normally, and still correlates with its own call.
+    sup.approvals()
+        .respond(&ap, ApprovalDecision::Allow, None)
+        .unwrap();
+    assert!(finish_hook(h).await.is_some());
+    assert_eq!(resolved(&bus).await[0].by, ApprovalResolver::Client);
+}
+
+#[tokio::test]
+async fn session_end_resolves_card_as_agent_stopped() {
+    let (sup, bus) = setup().await;
+    let _ide = with_ide(&sup, 30).await;
+    running_session(&sup).await;
+    let h = spawn_permission(&sup, ctx());
+    let ap = pending_id(&sup).await;
+    hook(&sup, "SessionEnd", json!({"reason": "other"})).await;
+    assert_eq!(finish_hook(h).await, None);
+    let r = resolved(&bus).await;
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].decision, ApprovalDecision::None);
+    assert_eq!(r[0].by, ApprovalResolver::AgentStopped);
+    assert!(matches!(
+        sup.approvals().respond(&ap, ApprovalDecision::Allow, None),
+        Err(ApprovalError::AlreadyResolved)
+    ));
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+}
+
+/// The session's `claude` died without `SessionEnd` and was resumed in a new
+/// process: the latest reported pid (the hook's direct parent) and cwd win.
+#[tokio::test]
+async fn latest_pid_and_cwd_win() {
+    let (sup, _bus) = setup().await;
+    running_session(&sup).await;
+    assert!(sup.list()[0].has_pid);
+    let mut p = params("PreToolUse", json!({"tool_name": "Read", "tool_input": {}}));
+    p.claude_pid = Some(5151);
+    p.payload["cwd"] = json!("/home/dev/other");
+    handle_hook(&sup, p, ctx()).await;
+    assert_eq!(sup.terminal_pid(AGENT), Some(5151));
+    assert_eq!(sup.list()[0].cwd, "/home/dev/other");
+    // A hook that could not identify its `claude` parent clears the pid
+    // rather than leaving a possibly stale one.
+    let mut p = params("Stop", json!({"stop_hook_active": false}));
+    p.claude_pid = None;
+    handle_hook(&sup, p, ctx()).await;
+    assert_eq!(sup.terminal_pid(AGENT), None);
+    assert!(!sup.list()[0].has_pid);
 }
 
 #[tokio::test]

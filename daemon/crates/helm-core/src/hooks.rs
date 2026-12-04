@@ -4,7 +4,9 @@
 //! stream-json output already carries everything else. Terminal sessions
 //! (`helmAgentId` absent) are registered and driven from their hooks, and
 //! their permission requests go to the IDE first while the terminal prompt
-//! stays open (ADR-0003 decision 2).
+//! stays open (ADR-0003 decision 2). A terminal answer is recognised by a
+//! matching `PostToolUse`/`PermissionDenied`, by `Stop`, or by the hook's
+//! connection dropping.
 //!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
@@ -105,10 +107,12 @@ async fn helm_agent_hook(
     }
     // `running → awaitingApproval`, wait for the answer (until the hook's
     // connection closes, the agent is stopped, or a client answers), then back.
+    // Registered before the watcher starts, so an agent stopped from here on
+    // resolves it as `agentStopped`.
+    let registered = sup.approvals().register(req);
     let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
-    let outcome = sup
-        .approvals()
-        .request(req, WaitPolicy::UntilAnswered, cancel.clone())
+    let outcome = registered
+        .wait(WaitPolicy::UntilAnswered, cancel.clone())
         .await;
     cancel.cancel();
     watcher.abort();

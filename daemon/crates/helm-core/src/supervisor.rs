@@ -1163,7 +1163,7 @@ impl Supervisor {
     /// The agent id of terminal session `session_id`, registering it first if
     /// it is unknown or ended (`state created`, then `session.started`). A
     /// re-registered session keeps its agent id, so its history continues.
-    /// `None` while shutting down.
+    /// A known session takes this hook's pid and cwd. `None` while shutting down.
     pub(crate) async fn terminal_session(
         &self,
         session_id: &str,
@@ -1176,8 +1176,12 @@ impl Supervisor {
             if let Some(e) = agents.get_mut(&agent_id)
                 && !e.state.is_terminal()
             {
-                if e.pid.is_none() {
-                    e.pid = info.pid;
+                // The latest hook's direct parent is authoritative (ADR-0003
+                // #6): the session may have been resumed in a new process.
+                // A hook that could not identify it clears a possibly stale pid.
+                e.pid = info.pid;
+                if !info.cwd.is_empty() {
+                    e.cwd = info.cwd;
                 }
                 if e.model.is_none() {
                     e.model = info.model;
@@ -1239,6 +1243,11 @@ impl Supervisor {
         Some(agent_id)
     }
 
+    /// The `claude` pid last reported by a terminal session's hooks.
+    pub fn terminal_pid(&self, agent_id: &str) -> Option<u32> {
+        self.lock().get(agent_id).and_then(|e| e.pid)
+    }
+
     /// Publish an event of a terminal session as is.
     pub(crate) async fn terminal_event(&self, agent_id: &str, kind: EventKind, payload: Value) {
         if let Err(e) = self.publish(agent_id, kind, payload).await {
@@ -1293,18 +1302,17 @@ impl Supervisor {
         self.terminal_running(agent_id).await;
     }
 
-    /// `PreToolUse`: remember the call. Any approval still pending was
-    /// settled in the terminal, since Claude Code has moved on.
+    /// `PreToolUse`: remember the call, for correlating a following
+    /// `PermissionRequest`. It settles no pending approval: parallel tool
+    /// calls and subagents report `PreToolUse` under the same session id.
     pub(crate) fn terminal_pre_tool(&self, agent_id: &str, tool: ToolUse) {
-        let answered = {
-            let mut agents = self.lock();
-            let Some(t) = agents.get_mut(agent_id).and_then(|e| e.terminal.as_mut()) else {
-                return;
-            };
+        if let Some(t) = self
+            .lock()
+            .get_mut(agent_id)
+            .and_then(|e| e.terminal.as_mut())
+        {
             t.last_pre_tool = Some(tool);
-            std::mem::take(&mut t.pending)
-        };
-        self.answered_in_terminal(answered);
+        }
     }
 
     /// `PostToolUse`/`PermissionDenied`: the developer answered this call's
