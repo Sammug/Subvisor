@@ -1,8 +1,6 @@
 package dev.helm.jetbrains.toolwindow
 
 import com.intellij.icons.AllIcons
-import com.intellij.openapi.actionSystem.ActionManager
-import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
@@ -19,6 +17,7 @@ import dev.helm.jetbrains.daemon.TERMINAL_STATES
 import dev.helm.jetbrains.hooks.HooksManager
 import dev.helm.jetbrains.hooks.showTerminalHint
 import dev.helm.jetbrains.rpc.ConnState
+import dev.helm.jetbrains.ui.connectTerminalSessions
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.protocol.AgentOrigin
@@ -93,6 +92,7 @@ internal class AgentListPanel(
         scope.launch {
             while (true) {
                 delay(TICK)
+                hooks.refreshIfStale()
                 tick.value++
             }
         }
@@ -155,9 +155,7 @@ internal class AgentListPanel(
         if (showTerminalHint(hooks.cached.value)) {
             list.emptyText.appendLine(HelmBundle.message("list.hint.terminal") + " ")
             list.emptyText.appendText(HelmBundle.message("list.hint.terminal.link"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) {
-                ActionManager.getInstance().getAction("Helm.ConnectTerminal")?.let { a ->
-                    ActionUtil.invokeAction(a, list, "HelmEmptyState", null, null)
-                }
+                connectTerminalSessions(project)
             }
         }
         hidden.retainAll(agents.keys)

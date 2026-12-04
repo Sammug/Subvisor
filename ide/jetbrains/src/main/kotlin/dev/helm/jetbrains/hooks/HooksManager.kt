@@ -16,13 +16,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Output of `helm hooks status --json`. */
-@Serializable
 data class HooksStatus(
     val installed: Boolean,
     val helmPathOk: Boolean = true,
@@ -72,7 +74,14 @@ class HooksManager internal constructor(
         val r = run(listOf("status", "--json"), STATUS_TIMEOUT) ?: return setCached(null)
         if (r.exitCode != 0) return setCached(null)
         val parsed = try {
-            HelmJson.json.decodeFromString<HooksStatus>(r.stdout.trim())
+            HelmJson.json.parseToJsonElement(r.stdout.trim()).jsonObject.let { o ->
+                // Hand-parsed: a @Serializable class here would add a deprecated GeneratedSerializer call.
+                HooksStatus(
+                    installed = o["installed"]?.jsonPrimitive?.boolean ?: false,
+                    helmPathOk = o["helmPathOk"]?.jsonPrimitive?.boolean ?: true,
+                    blockedByPolicy = o["blockedByPolicy"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content,
+                )
+            }
         } catch (e: Exception) {
             LOG.warn("unreadable `helm hooks status` output: ${r.stdout.take(200)}", e)
             null
@@ -96,7 +105,7 @@ class HooksManager internal constructor(
         val result = when {
             r.timedOut -> Result.failure(IllegalStateException(HelmBundle.message("hooks.error.timeout", timeout.inWholeSeconds)))
             r.exitCode == 0 -> Result.success(r.stdout.trim())
-            else -> Result.failure(IllegalStateException(r.stderr.ifBlank { r.stdout }.trim()))
+            else -> Result.failure(IllegalStateException(listOf(r.stderr, r.stdout).filter { it.isNotBlank() }.joinToString("\n") { it.trim() }))
         }
         status() // keep the menu and the empty state current
         return result

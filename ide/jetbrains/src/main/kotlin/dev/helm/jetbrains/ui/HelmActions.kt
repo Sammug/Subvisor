@@ -81,23 +81,25 @@ class ConnectTerminalSessionsAction : HelmAction() {
         p.description = blocked?.let { HelmBundle.message("hooks.blocked.tooltip", it) }
     }
 
-    override fun actionPerformed(e: AnActionEvent) {
-        val project = e.project
-        val ok = Messages.showOkCancelDialog(
-            project,
-            HelmBundle.message("hooks.connect.message"),
-            HelmBundle.message("hooks.connect.title"),
-            HelmBundle.message("hooks.connect.ok"),
-            Messages.getCancelButton(),
-            Messages.getQuestionIcon(),
-        ) == Messages.OK
-        if (!ok) return
-        service<HooksManager>().launch {
-            val r = service<HooksManager>().install()
-            withContext(Dispatchers.EDT) {
-                r.onSuccess { notifyHooks(project, HelmBundle.message("hooks.connect.done"), NotificationType.INFORMATION) }
-                    .onFailure { showManualCommands(project, it.message.orEmpty()) }
-            }
+    override fun actionPerformed(e: AnActionEvent) = connectTerminalSessions(e.project)
+}
+
+/** Explains, asks, then installs the hooks. Call on the EDT. */
+fun connectTerminalSessions(project: Project?) {
+    val ok = Messages.showOkCancelDialog(
+        project,
+        HelmBundle.message("hooks.connect.message"),
+        HelmBundle.message("hooks.connect.title"),
+        HelmBundle.message("hooks.connect.ok"),
+        Messages.getCancelButton(),
+        Messages.getQuestionIcon(),
+    ) == Messages.OK
+    if (!ok) return
+    service<HooksManager>().launch {
+        val r = service<HooksManager>().install()
+        withContext(Dispatchers.EDT) {
+            r.onSuccess { notifyHooks(project, HelmBundle.message("hooks.connect.done"), NotificationType.INFORMATION) }
+                .onFailure { showManualCommands(project, it.message.orEmpty()) }
         }
     }
 }
@@ -132,13 +134,15 @@ private fun notifyHooks(project: Project?, message: String, type: NotificationTy
 /** Shows what went wrong and the manual commands, with a Copy button for them. */
 internal fun showManualCommands(project: Project?, output: String) {
     val commands = manualCommands(output)
-    val text = if (commands.isEmpty()) output else output + "\n\n" + HelmBundle.message("hooks.failed.manual") + "\n" + commands
+    val fallback = "helm hooks install"
+    val text = if (commands.isEmpty()) output + "\n\n" + HelmBundle.message("hooks.failed.fallback", fallback)
+    else output + "\n\n" + HelmBundle.message("hooks.failed.manual") + "\n" + commands
     val copy = HelmBundle.message("hooks.failed.copy")
     val choice = Messages.showDialog(
         project, text, HelmBundle.message("hooks.failed.title"),
         arrayOf(copy, HelmBundle.message("hooks.failed.close")), 1, Messages.getErrorIcon(),
     )
-    if (choice == 0) CopyPasteManager.getInstance().setContents(StringSelection(commands.ifEmpty { output }))
+    if (choice == 0) CopyPasteManager.getInstance().setContents(StringSelection(commands.ifEmpty { fallback }))
 }
 
 internal fun notifySettingsFailed(message: String) {
