@@ -1,0 +1,78 @@
+package dev.helm.jetbrains.toolwindow
+
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.wm.ToolWindow
+import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.ui.OnePixelSplitter
+import com.intellij.ui.content.ContentFactory
+import dev.helm.jetbrains.HelmBundle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
+import javax.swing.JComponent
+
+/** The "Helm" tool window (id used by `OpenHelmAction`): agent list on the left, the selected agent on the right. */
+class HelmToolWindowFactory : ToolWindowFactory, DumbAware {
+    override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
+        val panel = HelmToolWindowPanel(project)
+        val content = ContentFactory.getInstance().createContent(panel.component, null, false)
+        Disposer.register(content, panel)
+        toolWindow.contentManager.addContent(content)
+        toolWindow.setTitleActions(listOf(ClearFinishedAction(panel)))
+    }
+
+    companion object {
+        const val ID = "Helm"
+    }
+}
+
+/** Project-level coroutine scope (injected by the platform); the tool window's scope is a child of it. */
+@Service(Service.Level.PROJECT)
+class HelmProjectScope(val cs: CoroutineScope)
+
+internal class HelmToolWindowPanel(project: Project) : Disposable {
+    // Background by default; UI work switches to the EDT. Non-modal: the output view writes its document there.
+    private val scope = project.service<HelmProjectScope>().cs.let { parent ->
+        CoroutineScope(
+            parent.coroutineContext + SupervisorJob(parent.coroutineContext.job) + Dispatchers.Default +
+                ModalityState.nonModal().asContextElement(),
+        )
+    }
+    private lateinit var list: AgentListPanel
+    private val detail = AgentDetailPanel(project, scope) { id -> list.select(id) }.also { Disposer.register(this, it) }
+
+    init {
+        list = AgentListPanel(project, scope) { id -> detail.show(id) }
+    }
+
+    val component: JComponent = OnePixelSplitter(false, "Helm.ToolWindow.Splitter", 0.35f).apply {
+        firstComponent = list.component
+        secondComponent = detail.component
+    }
+
+    fun clearFinished() = list.clearFinished()
+
+    override fun dispose() {
+        scope.cancel()
+    }
+}
+
+private class ClearFinishedAction(private val panel: HelmToolWindowPanel) : DumbAwareAction(
+    HelmBundle.message("toolwindow.clearFinished"),
+    HelmBundle.message("toolwindow.clearFinished.description"),
+    AllIcons.Actions.GC,
+) {
+    override fun actionPerformed(e: AnActionEvent) = panel.clearFinished()
+}

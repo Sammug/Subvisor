@@ -44,7 +44,7 @@ class StopHelmAction : HelmAction() {
     override fun actionPerformed(e: AnActionEvent) = service<DaemonLauncher>().stopInBackground()
 }
 
-/** Shows the Helm tool window (added in a later task; does nothing until it exists). */
+/** Shows the Helm tool window ([dev.helm.jetbrains.toolwindow.HelmToolWindowFactory]). */
 class OpenHelmAction : HelmAction() {
     override fun update(e: AnActionEvent) {
         e.presentation.isEnabled = e.project != null &&

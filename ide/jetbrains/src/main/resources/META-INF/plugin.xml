@@ -19,6 +19,8 @@
         <applicationConfigurable parentId="tools" instance="dev.helm.jetbrains.settings.HelmConfigurable"
                                  id="dev.helm.jetbrains.settings" bundle="messages.HelmBundle" key="settings.display"/>
         <postStartupActivity implementation="dev.helm.jetbrains.daemon.HelmStartupActivity"/>
+        <toolWindow id="Helm" anchor="bottom" icon="AllIcons.Toolwindows.ToolWindowMessages" doNotActivateOnStart="true"
+                    factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
     </extensions>
 
     <actions>

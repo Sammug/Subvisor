@@ -1,0 +1,462 @@
+package dev.helm.jetbrains.toolwindow
+
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.MessageDialogBuilder
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.Disposer
+import com.intellij.ui.components.ActionLink
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBPanelWithEmptyText
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.ui.components.JBTextField
+import com.intellij.util.ui.FormBuilder
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.NamedColorUtil
+import com.intellij.util.ui.UIUtil
+import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.rpc.ConnState
+import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.RpcException
+import dev.helm.jetbrains.rpc.call
+import dev.helm.jetbrains.settings.HelmAppScope
+import dev.helm.jetbrains.toolwindow.AgentActions.Action
+import dev.helm.protocol.AgentIdParams
+import dev.helm.protocol.AgentOrigin
+import dev.helm.protocol.AgentStateResult
+import dev.helm.protocol.AgentSummary
+import dev.helm.protocol.EventKind
+import dev.helm.protocol.InjectDelivery
+import dev.helm.protocol.InjectParams
+import dev.helm.protocol.InjectResult
+import dev.helm.protocol.TakeOverParams
+import dev.helm.protocol.TakeOverResult
+import dev.helm.protocol.WorktreeRemoveParams
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import java.awt.BorderLayout
+import java.awt.CardLayout
+import java.awt.FlowLayout
+import java.awt.datatransfer.StringSelection
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * The selected agent: header (title, cwd, branch/worktree), live output, a slot for approval cards (Task 5),
+ * the message box and the per-agent action buttons ([AgentActions.available]).
+ *
+ * RPCs run on [HelmAppScope] (so an End session or Take over in flight isn't cancelled when the tool window
+ * closes); the UI is only touched on the EDT, and not after [dispose].
+ */
+internal class AgentDetailPanel(
+    private val project: Project,
+    private val scope: CoroutineScope,
+    /** Selects another agent in the list (the new agent after Take over). */
+    private val selectAgent: (String) -> Unit,
+) : Disposable {
+    private val connection = service<HelmConnection>()
+    private val selected = MutableStateFlow<String?>(null)
+    private val output = OutputView().also { Disposer.register(this, it) }
+
+    /** Agents with an action in flight: their buttons are disabled until it ends. */
+    private val busy = mutableSetOf<String>()
+    private var summary: AgentSummary? = null
+    private var connected = false
+    private var disposed = false
+    private var eventsJob: Job? = null
+    private var generation = 0
+
+    private val title = JBLabel().apply { font = JBFont.label().asBold() }
+    private val subtitle = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
+    private val follow = ActionLink("") { followId?.let(selectAgent) }.apply { isVisible = false }
+    private var followId: String? = null
+
+    /** The agent shown, if any (for the approval cards in [approvalSlot]). */
+    val selectedAgent: StateFlow<String?> = selected.asStateFlow()
+
+    /** Approval cards for the shown agent go here (Task 5). Hidden while empty. */
+    val approvalSlot: JPanel = JPanel().apply {
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        isVisible = false
+    }
+
+    private val message = JBTextField().apply {
+        emptyText.text = HelmBundle.message("detail.message.placeholder")
+        addActionListener { send() }
+    }
+    private val hint = JBLabel().apply { border = JBUI.Borders.empty(2, 0) }
+
+    private val sendButton = JButton(HelmBundle.message("action.send")).apply { addActionListener { send() } }
+    private val buttons: Map<Action, JButton> = linkedMapOf(
+        Action.Stop to JButton().apply { addActionListener { stop() } },
+        Action.Done to button("action.done", "action.done.tooltip") { done() },
+        Action.EndSession to button("action.endSession", "action.endSession.tooltip") { endSession() },
+        Action.TakeOver to button("action.takeOver", "action.takeOver.tooltip") { takeOver() },
+        Action.RemoveWorktree to button("action.removeWorktree", "action.removeWorktree.tooltip") { removeWorktree() },
+    )
+
+    private val cards = CardLayout()
+    val component: JComponent = JPanel(cards).apply {
+        add(JBPanelWithEmptyText().withEmptyText(HelmBundle.message("detail.empty")), EMPTY)
+        add(agentPanel(), AGENT)
+    }
+
+    init {
+        cards.show(component, EMPTY)
+        scope.launch {
+            combine(selected, connection.agents, connection.state) { id, agents, state -> Triple(id, id?.let { agents[it] }, state) }
+                .conflate()
+                .collect { (id, a, state) ->
+                    withContext(Dispatchers.EDT) { if (!disposed && id == selected.value) render(a, state) }
+                    delay(THROTTLE)
+                }
+        }
+    }
+
+    private fun agentPanel(): JComponent {
+        val header = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = JBUI.Borders.empty(6, 8)
+            add(title)
+            add(subtitle)
+            add(follow)
+        }
+        val messageRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+            add(message, BorderLayout.CENTER)
+            add(sendButton, BorderLayout.EAST)
+        }
+        val buttonRow = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            buttons.values.forEach { add(it) }
+        }
+        val bottom = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = JBUI.Borders.empty(4, 8, 6, 8)
+            listOf(approvalSlot, messageRow, hint, buttonRow).forEach {
+                it.alignmentX = JComponent.LEFT_ALIGNMENT
+                add(it)
+            }
+        }
+        return JPanel(BorderLayout()).apply {
+            add(header, BorderLayout.NORTH)
+            add(output.component, BorderLayout.CENTER)
+            add(bottom, BorderLayout.SOUTH)
+        }
+    }
+
+    /** Shows [agentId]'s output from its first event, or the empty state. EDT. */
+    fun show(agentId: String?) {
+        if (agentId == selected.value) return
+        selected.value = agentId
+        eventsJob?.cancel()
+        val gen = ++generation
+        output.clear()
+        hint.text = ""
+        followId = null
+        follow.isVisible = false
+        message.text = ""
+        summary = null
+        if (agentId == null) {
+            cards.show(component, EMPTY)
+            return
+        }
+        render(connection.agents.value[agentId], connection.state.value)
+        cards.show(component, AGENT)
+        eventsJob = scope.launch { followEvents(agentId, gen) }
+    }
+
+    /** Folds the agent's events into an [OutputModel] off the EDT; the view takes a snapshot at most every 100 ms. */
+    private suspend fun followEvents(agentId: String, gen: Int) = coroutineScope {
+        val model = OutputModel()
+        val dirty = Channel<Unit>(Channel.CONFLATED)
+        launch {
+            connection.events(agentId).collect { ev ->
+                synchronized(model) { model.apply(ev) }
+                dirty.trySend(Unit)
+                if (ev.kind == EventKind.SessionEnded) {
+                    (ev.payload as? JsonObject).str("takenOverBy")?.let { newId ->
+                        withContext(Dispatchers.EDT) { if (gen == generation) showFollow(newId) }
+                    }
+                }
+            }
+        }
+        for (ignored in dirty) {
+            val (lines, dropped) = synchronized(model) { model.lines to model.dropped }
+            withContext(Dispatchers.EDT) { if (gen == generation && !disposed) output.show(lines, dropped) }
+            delay(REDRAW)
+        }
+    }
+
+    private fun showFollow(newId: String) {
+        followId = newId
+        val name = connection.agents.value[newId]?.let(::displayTitle) ?: newId
+        follow.text = HelmBundle.message("detail.followTakeOver", name)
+        follow.isVisible = true
+    }
+
+    private fun render(a: AgentSummary?, state: ConnState) {
+        summary = a
+        connected = state is ConnState.Connected
+        if (a == null) {
+            buttons.values.forEach { it.isVisible = false }
+            sendButton.isEnabled = false
+            message.isEnabled = false
+            return
+        }
+        title.text = displayTitle(a)
+        subtitle.text = listOfNotNull(
+            a.cwd.ifEmpty { null },
+            a.branch?.let { HelmBundle.message("detail.branch", it) },
+            a.worktreePath?.let { HelmBundle.message("detail.worktree", it) },
+        ).joinToString("  ·  ")
+        val available = AgentActions.available(a)
+        val enabled = connected && a.agentId !in busy
+        for ((action, b) in buttons) {
+            b.isVisible = action in available
+            b.isEnabled = enabled
+        }
+        buttons.getValue(Action.Stop).apply {
+            text = AgentActions.stopLabel(a)
+            toolTipText = HelmBundle.message(if (a.origin == AgentOrigin.Helm) "action.stop.kill.tooltip" else "action.stop.soft.tooltip")
+        }
+        val canSend = connected && Action.Send in available
+        message.isEnabled = canSend
+        sendButton.isEnabled = canSend && a.agentId !in busy
+    }
+
+    private fun refresh() = render(summary, connection.state.value)
+
+    // --- Actions. Each starts on the EDT (a click) and runs its RPC on the application scope. ---
+
+    private fun send() {
+        val a = summary ?: return
+        val text = message.text.trim()
+        if (text.isEmpty() || !sendButton.isEnabled) return
+        perform(a, "action.send", { connection.call<InjectParams, InjectResult>("agent.inject", InjectParams(a.agentId, text)) }) { r ->
+            if (selected.value == a.agentId) {
+                if (message.text.trim() == text) message.text = ""
+                info(if (r.delivered == InjectDelivery.Queued) HelmBundle.message("detail.queued") else "")
+            }
+        }
+    }
+
+    private fun stop() {
+        val a = summary ?: return
+        val label = if (a.origin == AgentOrigin.Helm) "action.stop.kill" else "action.stop.soft"
+        perform(a, label, { connection.call<AgentIdParams, AgentStateResult>("agent.stop", AgentIdParams(a.agentId)) }) {
+            if (a.origin == AgentOrigin.Terminal && selected.value == a.agentId) info(HelmBundle.message("detail.softStopped"))
+        }
+    }
+
+    private fun done() {
+        val a = summary ?: return
+        perform(a, "action.done", { connection.call<AgentIdParams, AgentStateResult>("agent.finish", AgentIdParams(a.agentId)) }) {}
+    }
+
+    private fun endSession() {
+        val a = summary ?: return
+        val ok = MessageDialogBuilder.okCancel(HelmBundle.message("dialog.endSession.title"), HelmBundle.message("dialog.endSession.message"))
+            .yesText(HelmBundle.message("dialog.endSession.ok"))
+            .ask(project)
+        if (!ok) return
+        perform(a, "action.endSession", {
+            connection.call<AgentIdParams, AgentStateResult>("agent.endSession", AgentIdParams(a.agentId), timeout = END_TIMEOUT)
+        }) {}
+    }
+
+    private fun takeOver() {
+        val a = summary ?: return
+        val dialog = TakeOverDialog(project)
+        if (!dialog.showAndGet()) return
+        val text = dialog.message.ifBlank { null }
+        perform(
+            a,
+            "action.takeOver",
+            { connection.call<TakeOverParams, TakeOverResult>("agent.takeOver", TakeOverParams(a.agentId, text), timeout = TAKE_OVER_TIMEOUT) },
+            onError = { e ->
+                val command = (e as? RpcException)?.let(AgentActions::resumeCommand)
+                if (e is RpcException && e.code == AgentActions.TAKEOVER_FAILED && !project.isDisposed) {
+                    showTakeOverFailed(e.message ?: "", command)
+                    true
+                } else {
+                    false
+                }
+            },
+        ) { r -> if (!disposed) selectAgent(r.newAgentId) }
+    }
+
+    private fun removeWorktree() {
+        removeWorktree(summary ?: return, force = false)
+    }
+
+    private fun removeWorktree(a: AgentSummary, force: Boolean) {
+        val path = a.worktreePath ?: return
+        if (!force) {
+            val ok = MessageDialogBuilder.okCancel(
+                HelmBundle.message("dialog.removeWorktree.title"),
+                HelmBundle.message("dialog.removeWorktree.message", path),
+            ).yesText(HelmBundle.message("dialog.removeWorktree.ok")).ask(project)
+            if (!ok) return
+        }
+        perform(
+            a,
+            "action.removeWorktree",
+            { connection.call<WorktreeRemoveParams, JsonObject>("worktree.remove", WorktreeRemoveParams(a.agentId, force)) },
+            onError = { e ->
+                val files = (e as? RpcException)?.let(AgentActions::changedFiles)
+                if (files != null && !force && !project.isDisposed) {
+                    if (confirmDirty(path, files)) removeWorktree(a, force = true)
+                    true
+                } else {
+                    false
+                }
+            },
+        ) {}
+    }
+
+    private fun confirmDirty(path: String, files: List<String>): Boolean {
+        val shown = files.take(MAX_FILES).joinToString("\n") +
+            if (files.size > MAX_FILES) "\n" + HelmBundle.message("dialog.removeWorktree.dirty.more", (files.size - MAX_FILES).toString()) else ""
+        return MessageDialogBuilder.okCancel(
+            HelmBundle.message("dialog.removeWorktree.title"),
+            HelmBundle.message("dialog.removeWorktree.dirty", path, shown),
+        ).yesText(HelmBundle.message("dialog.removeWorktree.force")).asWarning().ask(project)
+    }
+
+    private fun showTakeOverFailed(reason: String, command: String?) {
+        val title = HelmBundle.message("dialog.takeOver.failed.title")
+        if (command == null) {
+            Messages.showErrorDialog(project, HelmBundle.message("dialog.takeOver.failed.message", reason), title)
+            return
+        }
+        val choice = Messages.showDialog(
+            project,
+            HelmBundle.message("dialog.takeOver.failed.resume", reason, command),
+            title,
+            arrayOf(HelmBundle.message("dialog.takeOver.failed.copy"), HelmBundle.message("dialog.takeOver.failed.close")),
+            0,
+            Messages.getErrorIcon(),
+        )
+        if (choice == 0) CopyPasteManager.getInstance().setContents(StringSelection(command))
+    }
+
+    /**
+     * Runs [call] on the application scope with [a]'s buttons disabled, then [onSuccess] or the error handling on
+     * the EDT. [onError] returns true when it handled the error; otherwise it is shown under the message box (or as
+     * a notification when another agent is shown by then).
+     */
+    private fun <R> perform(
+        a: AgentSummary,
+        labelKey: String,
+        call: suspend () -> R,
+        onError: (Throwable) -> Boolean = { false },
+        onSuccess: (R) -> Unit,
+    ) {
+        if (!busy.add(a.agentId)) return
+        info("")
+        refresh()
+        service<HelmAppScope>().cs.launch {
+            val result = try {
+                Result.success(call())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LOG.info("$labelKey on ${a.agentId} failed: ${e.message}")
+                Result.failure(e)
+            }
+            withContext(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
+                busy -= a.agentId
+                if (disposed || project.isDisposed) return@withContext
+                result.onSuccess(onSuccess).onFailure { e -> if (!onError(e)) showError(a, labelKey, e) }
+                refresh()
+            }
+        }
+    }
+
+    private fun showError(a: AgentSummary, labelKey: String, e: Throwable) {
+        val label = HelmBundle.message(labelKey).removeSuffix("…")
+        val text = HelmBundle.message("detail.failed", label, AgentActions.describe(e))
+        if (selected.value == a.agentId) {
+            hint.foreground = NamedColorUtil.getErrorForeground()
+            hint.text = text
+        } else {
+            NotificationGroupManager.getInstance().getNotificationGroup("Helm")
+                .createNotification(displayTitle(a), text, NotificationType.WARNING)
+                .notify(project)
+        }
+    }
+
+    private fun info(text: String) {
+        hint.foreground = UIUtil.getContextHelpForeground()
+        hint.text = text
+    }
+
+    private fun button(textKey: String, tooltipKey: String, onClick: () -> Unit) = JButton(HelmBundle.message(textKey)).apply {
+        toolTipText = HelmBundle.message(tooltipKey)
+        addActionListener { onClick() }
+    }
+
+    override fun dispose() {
+        disposed = true
+        eventsJob?.cancel()
+    }
+
+    private class TakeOverDialog(project: Project) : DialogWrapper(project) {
+        private val area = JBTextArea(3, 40).apply { lineWrap = true; wrapStyleWord = true }
+        val message: String get() = area.text.trim()
+
+        init {
+            title = HelmBundle.message("dialog.takeOver.title")
+            setOKButtonText(HelmBundle.message("dialog.takeOver.ok"))
+            init()
+        }
+
+        override fun createCenterPanel(): JComponent = FormBuilder.createFormBuilder()
+            .addComponent(JBLabel(HelmBundle.message("dialog.takeOver.message")))
+            .addVerticalGap(JBUI.scale(8))
+            .addLabeledComponent(HelmBundle.message("dialog.takeOver.label"), JBScrollPane(area), true)
+            .panel
+
+        override fun getPreferredFocusedComponent(): JComponent = area
+    }
+
+    private companion object {
+        val LOG = logger<AgentDetailPanel>()
+        const val EMPTY = "empty"
+        const val AGENT = "agent"
+        const val MAX_FILES = 20
+        val THROTTLE = 250.milliseconds
+        val REDRAW = 100.milliseconds
+
+        /** `agent.endSession` waits up to 2 × 5 s; Take over that plus the new agent's start. */
+        val END_TIMEOUT = 30.seconds
+        val TAKE_OVER_TIMEOUT = 60.seconds
+    }
+}

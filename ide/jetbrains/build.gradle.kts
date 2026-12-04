@@ -1,5 +1,6 @@
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.kotlin.gradle.dsl.JvmDefaultMode
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
@@ -24,6 +25,10 @@ kotlin {
         // 251 bundles the Kotlin 2.1 stdlib, which the plugin uses at runtime.
         apiVersion = KotlinVersion.KOTLIN_2_1
         languageVersion = KotlinVersion.KOTLIN_2_1
+        // Platform interfaces (ToolWindowFactory, StatusBarWidget…) have JVM default methods. Without this, every
+        // implementing class gets bridges that call them, including @Internal ones (getIcon, getAnchor, manage),
+        // which verifyPlugin reports as internal API usage.
+        jvmDefault = JvmDefaultMode.NO_COMPATIBILITY
     }
 }
 
