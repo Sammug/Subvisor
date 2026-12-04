@@ -84,11 +84,87 @@ mod rpc_types {
     #[test]
     fn terminal_states() {
         use AgentState::*;
-        for s in [Completed, Failed, Killed] {
+        for s in [Completed, Failed, Killed, Ended] {
             assert!(s.is_terminal(), "{s:?}");
         }
-        for s in [Created, Running, AwaitingApproval, Paused] {
+        for s in [Created, Running, AwaitingApproval, Paused, Idle] {
             assert!(!s.is_terminal(), "{s:?}");
         }
     }
+
+    #[test]
+    fn agent_state_wire_names() {
+        assert_eq!(
+            serde_json::to_string(&AgentState::Idle).unwrap(),
+            "\"idle\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentState::Ended).unwrap(),
+            "\"ended\""
+        );
+    }
+
+    #[test]
+    fn dispatch_params_defaults() {
+        let p: DispatchParams = serde_json::from_str(r#"{"prompt":"p","cwd":"/x"}"#).unwrap();
+        assert!(!p.worktree);
+        assert!(!p.finish_after_first_result);
+        assert_eq!(p.context, None);
+        assert_eq!(p.resume_session_id, None);
+    }
+
+    #[test]
+    fn hello_params_approvals_default_false() {
+        let p: helm_protocol::HelloParams =
+            serde_json::from_str(r#"{"client":"c","protocol":1}"#).unwrap();
+        assert!(!p.approvals);
+    }
+
+    #[test]
+    fn new_event_kind_wire_names() {
+        use helm_protocol::EventKind::*;
+        for (k, n) in [
+            (ApprovalRequested, "approval.requested"),
+            (ApprovalResolved, "approval.resolved"),
+            (MessageUser, "message.user"),
+            (MessageInjected, "message.injected"),
+            (TurnCompleted, "turn.completed"),
+            (SessionEnded, "session.ended"),
+        ] {
+            assert_eq!(serde_json::to_value(k).unwrap(), json!(n));
+        }
+    }
+
+    #[test]
+    fn error_codes_and_methods() {
+        use helm_protocol::rpc::{codes, methods};
+        assert_eq!(codes::APPROVAL_NOT_FOUND, -32007);
+        assert_eq!(codes::NOT_A_REPO, -32013);
+        assert_eq!(methods::AGENT_TAKE_OVER, "agent.takeOver");
+        assert_eq!(methods::HOOK_REPORT, "hook.report");
+    }
+}
+
+/// Golden fixtures for non-event payloads and results.
+#[test]
+fn agents_list_result_fixture_round_trips() {
+    use helm_protocol::rpc::AgentsListResult;
+    let raw: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(protocol_dir().join("fixtures/agents.list.result.json")).unwrap(),
+    )
+    .unwrap();
+    let v: AgentsListResult = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&v).unwrap(), raw);
+}
+
+#[test]
+fn approval_requested_payload_fixture_round_trips() {
+    use helm_protocol::ApprovalRequestedPayload;
+    let raw: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(protocol_dir().join("fixtures/payload.approval.requested.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let v: ApprovalRequestedPayload = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&v).unwrap(), raw);
 }

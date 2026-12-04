@@ -267,6 +267,10 @@ async fn m0_exit_dispatch_watch_kill_persisted() {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: false,
+            resume_session_id: None,
         })
         .await
         .unwrap();
@@ -379,6 +383,10 @@ async fn sighup_shuts_down_gracefully_and_kills_agents() {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: false,
+            resume_session_id: None,
         })
         .await
         .unwrap()

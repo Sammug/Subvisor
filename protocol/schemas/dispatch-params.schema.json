@@ -3,8 +3,23 @@
   "title": "DispatchParams",
   "type": "object",
   "properties": {
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DispatchContext"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "cwd": {
       "type": "string"
+    },
+    "finishAfterFirstResult": {
+      "type": "boolean",
+      "default": false
     },
     "model": {
       "type": [
@@ -19,10 +34,104 @@
     "provider": {
       "type": "string",
       "default": "claude-code"
+    },
+    "resumeSessionId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "worktree": {
+      "type": "boolean",
+      "default": false
     }
   },
   "required": [
     "prompt",
     "cwd"
-  ]
+  ],
+  "$defs": {
+    "Diagnostic": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "severity",
+        "line",
+        "message"
+      ]
+    },
+    "DispatchContext": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "diagnostics": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          }
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Selection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      }
+    },
+    "Selection": {
+      "type": "object",
+      "properties": {
+        "endLine": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startLine": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "startLine",
+        "endLine",
+        "text"
+      ]
+    }
+  }
 }

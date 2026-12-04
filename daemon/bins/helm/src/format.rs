@@ -78,6 +78,26 @@ fn summarize(e: &Event) -> String {
                 None => state.to_owned(),
             }
         }
+        EventKind::MessageUser | EventKind::MessageInjected => truncate(
+            &str_field(p, "text")
+                .unwrap_or_default()
+                .replace('\n', "\\n"),
+            80,
+        ),
+        EventKind::ApprovalRequested => {
+            let tool = str_field(p, "toolName").unwrap_or_default();
+            match str_field(p, "filePath") {
+                Some(f) => format!("{tool} {}", truncate(f, 60)),
+                None => tool.to_owned(),
+            }
+        }
+        EventKind::ApprovalResolved => format!(
+            "{} by {}",
+            str_field(p, "decision").unwrap_or_default(),
+            str_field(p, "by").unwrap_or_default()
+        ),
+        EventKind::TurnCompleted => str_field(p, "subtype").unwrap_or_default().to_owned(),
+        EventKind::SessionEnded => str_field(p, "reason").unwrap_or_default().to_owned(),
         EventKind::Error => str_field(p, "message").unwrap_or_default().to_owned(),
         EventKind::Usage => e
             .usage

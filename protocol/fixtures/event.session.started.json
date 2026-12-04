@@ -12,6 +12,7 @@
     "model": "claude-opus-5-5",
     "cwd": "/repo",
     "tools": ["Read", "Grep"],
-    "cliVersion": "2.1.332"
+    "cliVersion": "2.1.332",
+    "origin": "helm"
   }
 }

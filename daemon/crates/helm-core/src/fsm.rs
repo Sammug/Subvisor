@@ -6,12 +6,15 @@ use helm_protocol::AgentState::{self, *};
 pub fn can_transition(from: AgentState, to: AgentState) -> bool {
     matches!(
         (from, to),
-        (Created, Running | Failed | Killed)
+        // Created -> Idle: a terminal session's first event may be `Stop`.
+        (Created, Running | Idle | Failed | Killed)
             | (
                 Running,
-                AwaitingApproval | Paused | Completed | Failed | Killed
+                AwaitingApproval | Paused | Idle | Completed | Failed | Killed | Ended
             )
-            | (AwaitingApproval | Paused, Running | Failed | Killed)
+            | (AwaitingApproval, Running | Idle | Failed | Killed | Ended)
+            | (Paused, Running | Failed | Killed)
+            | (Idle, Running | Completed | Failed | Killed | Ended)
     )
 }
 
@@ -19,7 +22,7 @@ pub fn can_transition(from: AgentState, to: AgentState) -> bool {
 mod tests {
     use super::*;
 
-    const ALL: [AgentState; 7] = [
+    const ALL: [AgentState; 9] = [
         Created,
         Running,
         AwaitingApproval,
@@ -27,6 +30,8 @@ mod tests {
         Completed,
         Failed,
         Killed,
+        Idle,
+        Ended,
     ];
 
     #[test]
@@ -46,6 +51,16 @@ mod tests {
             (Paused, Running),
             (Paused, Failed),
             (Paused, Killed),
+            (Running, Idle),
+            (Idle, Running),
+            (Idle, Completed),
+            (Idle, Failed),
+            (Idle, Killed),
+            (Idle, Ended),
+            (AwaitingApproval, Idle),
+            (Running, Ended),
+            (AwaitingApproval, Ended),
+            (Created, Idle),
         ];
         for from in ALL {
             for to in ALL {
@@ -59,5 +74,9 @@ mod tests {
         assert!(!can_transition(Completed, Running));
         assert!(!can_transition(Killed, Killed));
         assert!(!can_transition(Created, Paused));
+        assert!(!can_transition(Idle, AwaitingApproval));
+        for to in ALL {
+            assert!(!can_transition(Ended, to), "Ended -> {to:?}");
+        }
     }
 }

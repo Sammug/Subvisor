@@ -133,6 +133,10 @@ async fn run(
             provider,
             model,
             cwd: cwd.to_string_lossy().into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: false,
+            resume_session_id: None,
         })
         .await?;
     let id = res.agent_id;

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Approval",
+  "type": "object",
+  "properties": {
+    "agentId": {
+      "type": "string"
+    },
+    "approvalId": {
+      "type": "string"
+    },
+    "filePath": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "origin": {
+      "$ref": "#/$defs/AgentOrigin"
+    },
+    "requestedAt": {
+      "description": "RFC 3339 UTC timestamp.",
+      "type": "string"
+    },
+    "toolInput": true,
+    "toolName": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "approvalId",
+    "agentId",
+    "toolName",
+    "toolInput",
+    "origin",
+    "requestedAt"
+  ],
+  "$defs": {
+    "AgentOrigin": {
+      "description": "Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.",
+      "type": "string",
+      "enum": [
+        "helm",
+        "terminal"
+      ]
+    }
+  }
+}

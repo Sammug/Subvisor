@@ -3,6 +3,10 @@
   "title": "HelloParams",
   "type": "object",
   "properties": {
+    "approvals": {
+      "type": "boolean",
+      "default": false
+    },
     "client": {
       "type": "string"
     },

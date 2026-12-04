@@ -18,6 +18,18 @@
         "null"
       ]
     },
+    "origin": {
+      "$ref": "#/$defs/AgentOrigin",
+      "default": "helm"
+    },
+    "pid": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "sessionId": {
       "type": "string"
     },
@@ -26,11 +38,27 @@
       "items": {
         "type": "string"
       }
+    },
+    "transcriptPath": {
+      "type": [
+        "string",
+        "null"
+      ]
     }
   },
   "required": [
     "sessionId",
     "cwd",
     "tools"
-  ]
+  ],
+  "$defs": {
+    "AgentOrigin": {
+      "description": "Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.",
+      "type": "string",
+      "enum": [
+        "helm",
+        "terminal"
+      ]
+    }
+  }
 }

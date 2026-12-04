@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WorktreeRemoveParams",
+  "description": "Result is the empty object `{}`.",
+  "type": "object",
+  "properties": {
+    "agentId": {
+      "type": "string"
+    },
+    "force": {
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "agentId"
+  ]
+}

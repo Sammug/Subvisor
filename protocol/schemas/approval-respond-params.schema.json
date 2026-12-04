@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalRespondParams",
+  "description": "`decision` must be `allow` or `deny`; `none` is rejected with `INVALID_PARAMS`.\nThe result is the empty object `{}`.",
+  "type": "object",
+  "properties": {
+    "approvalId": {
+      "type": "string"
+    },
+    "decision": {
+      "$ref": "#/$defs/ApprovalDecision"
+    },
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "approvalId",
+    "decision"
+  ],
+  "$defs": {
+    "ApprovalDecision": {
+      "description": "`None` means no decision was returned to Claude Code.",
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "none"
+      ]
+    }
+  }
+}

@@ -102,6 +102,10 @@ fn params(provider: &str, cwd: String) -> DispatchParams {
         provider: provider.into(),
         model: None,
         cwd,
+        context: None,
+        worktree: false,
+        finish_after_first_result: false,
+        resume_session_id: None,
     }
 }
 

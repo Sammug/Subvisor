@@ -1,0 +1,7 @@
+{
+  "approvalId": "ap_1",
+  "toolName": "Edit",
+  "toolInput": { "file_path": "/repo/a.rs", "old_string": "a", "new_string": "b" },
+  "filePath": "/repo/a.rs",
+  "origin": "terminal"
+}

@@ -1,0 +1,32 @@
+{
+  "agents": [
+    {
+      "agentId": "ag_7f3",
+      "origin": "helm",
+      "state": "idle",
+      "title": "Fix flaky test",
+      "cwd": "/repo",
+      "repoRoot": "/repo",
+      "branch": "main",
+      "worktreePath": "/repo/.helm/worktrees/ag_7f3",
+      "sessionId": "0193a5e0-7c1e-7b2a-9d4f-3a6b8c1d2e4f",
+      "hasPid": true,
+      "pendingApprovals": 1,
+      "queuedMessages": 0,
+      "lastActivity": "2026-11-26T09:14:00Z",
+      "usage": { "inTok": 10, "outTok": 20, "cacheTok": 0, "usd": 0.5 }
+    },
+    {
+      "agentId": "ag_8a1",
+      "origin": "terminal",
+      "state": "running",
+      "title": "Terminal session",
+      "cwd": "/repo",
+      "hasPid": false,
+      "pendingApprovals": 0,
+      "queuedMessages": 2,
+      "lastActivity": "2026-11-26T09:15:00Z"
+    }
+  ],
+  "lastSeq": 42
+}

@@ -91,6 +91,9 @@ impl Mapper {
             cwd: str_of("cwd").unwrap_or_else(|| self.cwd.clone()),
             tools,
             cli_version: str_of("claude_code_version").or_else(|| self.cli_version.clone()),
+            origin: Default::default(),
+            pid: None,
+            transcript_path: None,
         };
         vec![(EventKind::SessionStarted, to_value(&payload), None)]
     }
@@ -259,7 +262,7 @@ mod tests {
         assert_eq!(out[0].0, EventKind::SessionStarted);
         assert_eq!(
             out[0].1,
-            json!({"sessionId":"s1","model":"m","cwd":"/w","tools":["Read","Bash"],"cliVersion":"2.1.332"})
+            json!({"sessionId":"s1","model":"m","cwd":"/w","tools":["Read","Bash"],"cliVersion":"2.1.332","origin":"helm"})
         );
         // Falls back to the --version value when init lacks it.
         let out = one(

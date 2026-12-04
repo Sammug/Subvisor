@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalDecision",
+  "description": "`None` means no decision was returned to Claude Code.",
+  "type": "string",
+  "enum": [
+    "allow",
+    "deny",
+    "none"
+  ]
+}

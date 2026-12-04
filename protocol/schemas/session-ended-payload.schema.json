@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionEndedPayload",
+  "type": "object",
+  "properties": {
+    "reason": {
+      "type": "string"
+    },
+    "takenOverBy": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "reason"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentIdParams",
+  "description": "Params for `agent.stop`, `agent.endSession` and `agent.finish`.",
+  "type": "object",
+  "properties": {
+    "agentId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "agentId"
+  ]
+}

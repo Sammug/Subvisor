@@ -126,6 +126,7 @@ impl Client {
                 HelloParams {
                     client: "helm-cli".into(),
                     protocol: PROTOCOL_VERSION,
+                    approvals: false,
                 },
             )
             .await?;

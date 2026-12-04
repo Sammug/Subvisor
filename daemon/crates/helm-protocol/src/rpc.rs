@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::AgentState;
+use crate::{AgentOrigin, AgentState, ApprovalDecision, Usage};
 
 /// JSON-RPC request id: number or string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -90,6 +90,13 @@ pub mod codes {
     pub const PROTOCOL_MISMATCH: i32 = -32004;
     pub const HELLO_REQUIRED: i32 = -32005;
     pub const INVALID_CWD: i32 = -32006;
+    pub const APPROVAL_NOT_FOUND: i32 = -32007;
+    pub const APPROVAL_RESOLVED: i32 = -32008;
+    pub const NOT_SUPPORTED_FOR_ORIGIN: i32 = -32009;
+    pub const NO_PROCESS: i32 = -32010;
+    pub const TAKEOVER_FAILED: i32 = -32011;
+    pub const WORKTREE_ERROR: i32 = -32012;
+    pub const NOT_A_REPO: i32 = -32013;
 }
 
 /// Method names.
@@ -99,6 +106,18 @@ pub mod methods {
     pub const AGENT_KILL: &str = "agent.kill";
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     pub const EVENT: &str = "event";
+    pub const AGENTS_LIST: &str = "agents.list";
+    pub const AGENT_INJECT: &str = "agent.inject";
+    pub const AGENT_STOP: &str = "agent.stop";
+    pub const AGENT_END_SESSION: &str = "agent.endSession";
+    pub const AGENT_FINISH: &str = "agent.finish";
+    pub const AGENT_TAKE_OVER: &str = "agent.takeOver";
+    pub const APPROVAL_RESPOND: &str = "approval.respond";
+    pub const APPROVALS_LIST: &str = "approvals.list";
+    pub const WORKTREE_REMOVE: &str = "worktree.remove";
+    pub const HOOK_REPORT: &str = "hook.report";
+    pub const SETTINGS_GET: &str = "settings.get";
+    pub const SETTINGS_SET: &str = "settings.set";
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -106,6 +125,8 @@ pub mod methods {
 pub struct HelloParams {
     pub client: String,
     pub protocol: u32,
+    #[serde(default)]
+    pub approvals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -128,6 +149,43 @@ pub struct DispatchParams {
     #[serde(default)]
     pub model: Option<String>,
     pub cwd: String,
+    #[serde(default)]
+    pub context: Option<DispatchContext>,
+    #[serde(default)]
+    pub worktree: bool,
+    #[serde(default)]
+    pub finish_after_first_result: bool,
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchContext {
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub selection: Option<Selection>,
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Selection {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostic {
+    pub severity: String,
+    pub line: u32,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -157,4 +215,149 @@ pub struct SubscribeParams {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSummary {
+    pub agent_id: String,
+    pub origin: AgentOrigin,
+    pub state: AgentState,
+    pub title: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub has_pid: bool,
+    pub pending_approvals: u32,
+    pub queued_messages: u32,
+    /// RFC 3339 UTC timestamp.
+    pub last_activity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsListResult {
+    pub agents: Vec<AgentSummary>,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Approval {
+    pub approval_id: String,
+    pub agent_id: String,
+    pub tool_name: String,
+    pub tool_input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub origin: AgentOrigin,
+    /// RFC 3339 UTC timestamp.
+    pub requested_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalsListResult {
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum InjectDelivery {
+    Now,
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectParams {
+    pub agent_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectResult {
+    pub delivered: InjectDelivery,
+}
+
+/// Params for `agent.stop`, `agent.endSession` and `agent.finish`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentIdParams {
+    pub agent_id: String,
+}
+
+/// Result of `agent.stop`, `agent.endSession` and `agent.finish`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStateResult {
+    pub state: AgentState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeOverParams {
+    pub agent_id: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeOverResult {
+    pub new_agent_id: String,
+}
+
+/// `decision` must be `allow` or `deny`; `none` is rejected with `INVALID_PARAMS`.
+/// The result is the empty object `{}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRespondParams {
+    pub approval_id: String,
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Result is the empty object `{}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveParams {
+    pub agent_id: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HookReportParams {
+    pub event: String,
+    pub payload: Value,
+    #[serde(default)]
+    pub helm_agent_id: Option<String>,
+    #[serde(default)]
+    pub claude_pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HookReportResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+}
+
+/// Params and result of `settings.set`; result of `settings.get` (which takes `{}`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub terminal_approval_timeout_secs: u32,
 }

@@ -2,14 +2,28 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AgentState",
   "description": "Agent lifecycle state (PLAN.md §3.2).",
-  "type": "string",
-  "enum": [
-    "created",
-    "running",
-    "awaitingApproval",
-    "paused",
-    "completed",
-    "failed",
-    "killed"
+  "oneOf": [
+    {
+      "type": "string",
+      "enum": [
+        "created",
+        "running",
+        "awaitingApproval",
+        "paused",
+        "completed",
+        "failed",
+        "killed"
+      ]
+    },
+    {
+      "description": "Waiting for the next user message (conversation turn finished).",
+      "type": "string",
+      "const": "idle"
+    },
+    {
+      "description": "The session was closed (terminal session exited or was taken over).",
+      "type": "string",
+      "const": "ended"
+    }
   ]
 }
