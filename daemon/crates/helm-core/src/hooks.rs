@@ -182,6 +182,10 @@ async fn terminal_hook(
         model: (p.event == "SessionStart")
             .then(|| str_field(payload, "model").map(str::to_string))
             .flatten(),
+        // `compact` (and `clear`) fire inside a running process, whose cwd may
+        // have moved; `startup`/`resume` start one in the session's directory.
+        starts_session: p.event == "SessionStart"
+            && str_field(payload, "source").is_none_or(|s| s == "startup" || s == "resume"),
     };
     let agent_id = sup.terminal_session(session_id, info).await?;
     match p.event.as_str() {

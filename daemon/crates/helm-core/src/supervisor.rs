@@ -108,8 +108,14 @@ pub enum SupervisorError {
     NoProcess(String),
     #[error("claude process {0} did not exit after SIGINT and SIGTERM")]
     ProcessDidNotExit(u32),
-    #[error("take over failed: {0}")]
-    TakeoverFailed(String),
+    #[error("take over failed: {message}")]
+    TakeoverFailed {
+        message: String,
+        /// The terminal session's id and directory, so a client can offer
+        /// `claude --resume <sessionId>` there instead.
+        session_id: Option<String>,
+        cwd: Option<String>,
+    },
     #[error("not a git repository: {0}")]
     NotARepo(String),
     #[error("worktree error: {message}")]
@@ -142,7 +148,7 @@ impl SupervisorError {
             Self::InvalidParams(_) => codes::INVALID_PARAMS,
             Self::NotSupportedForOrigin(_) => codes::NOT_SUPPORTED_FOR_ORIGIN,
             Self::NoProcess(_) => codes::NO_PROCESS,
-            Self::TakeoverFailed(_) => codes::TAKEOVER_FAILED,
+            Self::TakeoverFailed { .. } => codes::TAKEOVER_FAILED,
             Self::NotARepo(_) => codes::NOT_A_REPO,
             Self::Worktree { .. } => codes::WORKTREE_ERROR,
             Self::InboxFull
@@ -161,7 +167,30 @@ impl SupervisorError {
             Self::Worktree { changed_files, .. } if !changed_files.is_empty() => {
                 Some(serde_json::json!({ "changedFiles": changed_files }))
             }
+            Self::TakeoverFailed {
+                session_id, cwd, ..
+            } if session_id.is_some() || cwd.is_some() => {
+                let mut data = serde_json::Map::new();
+                if let Some(id) = session_id {
+                    data.insert("sessionId".into(), Value::String(id.clone()));
+                }
+                if let Some(cwd) = cwd {
+                    data.insert("cwd".into(), Value::String(cwd.clone()));
+                }
+                Some(Value::Object(data))
+            }
             _ => None,
+        }
+    }
+}
+
+impl SupervisorError {
+    /// `TakeoverFailed` with `message` (the session's facts are added later).
+    fn takeover_failed(message: impl Into<String>) -> Self {
+        Self::TakeoverFailed {
+            message: message.into(),
+            session_id: None,
+            cwd: None,
         }
     }
 }
@@ -299,6 +328,12 @@ struct TerminalSession {
     stop_requested: bool,
     /// End session (or Take over) is in progress: no second one, no new messages.
     ending: bool,
+    /// The session's own directory: the `cwd` of the hook that registered it,
+    /// or of a later `SessionStart` (a process starting it). Unlike the
+    /// agent's `cwd` (the latest hook's, which follows a Bash `cd`), Take over
+    /// resumes here: `--resume` needs the session's project directory
+    /// (ADR-0003 #5b).
+    session_cwd: String,
 }
 
 /// What [`Supervisor::begin_end`] reserved for ending a terminal session.
@@ -321,6 +356,10 @@ pub(crate) struct TerminalInfo {
     pub(crate) pid: Option<u32>,
     /// From `SessionStart`.
     pub(crate) model: Option<String>,
+    /// A `SessionStart` from a process starting (or resuming) the session:
+    /// its `cwd` is the session's directory, and it is never a late hook of
+    /// a process that already ended.
+    pub(crate) starts_session: bool,
 }
 
 /// Counts a connected client that can answer approvals while it is alive.
@@ -1458,13 +1497,28 @@ impl Supervisor {
     /// The agent id of terminal session `session_id`, registering it first if
     /// it is unknown or ended (`state created`, then `session.started`). A
     /// re-registered session keeps its agent id, so its history continues.
-    /// A known session takes this hook's pid and cwd. `None` while shutting down.
+    /// A known session takes this hook's pid and cwd (its session directory
+    /// only from `SessionStart`). `None` while shutting down, and for a late
+    /// hook of an ended session's old process (no pid, or the pid it ended
+    /// with, and not `SessionStart`).
     pub(crate) async fn terminal_session(
         &self,
         session_id: &str,
         info: TerminalInfo,
     ) -> Option<String> {
         let agent_id = format!("{TERMINAL_AGENT_PREFIX}{session_id}");
+        // A hook still in flight from the process of a session that ended in
+        // this daemon run (e.g. a `PostToolUse` or `Stop` racing End session or
+        // Take over) must not bring it back as a ghost. A resumed session runs
+        // in a new process (a new pid), or announces itself with `SessionStart`.
+        let ghost = |e: &AgentEntry| {
+            e.state.is_terminal()
+                && !info.starts_session
+                && (info.pid.is_none() || info.pid == e.pid)
+        };
+        if self.lock().get(&agent_id).is_some_and(ghost) {
+            return None;
+        }
         // Best effort, and off the async runtime; only needed when registering.
         let known = self
             .lock()
@@ -1491,12 +1545,22 @@ impl Supervisor {
                 // A hook that could not identify it clears a possibly stale pid.
                 e.pid = info.pid;
                 if !info.cwd.is_empty() {
+                    // A session registered from a hook without `cwd` takes the first one seen.
+                    if let Some(t) = e.terminal.as_mut()
+                        && (info.starts_session || t.session_cwd.is_empty())
+                    {
+                        t.session_cwd.clone_from(&info.cwd);
+                    }
                     e.cwd = info.cwd;
                 }
                 if e.model.is_none() {
                     e.model = info.model;
                 }
                 return Some(agent_id);
+            }
+            // Checked again under the lock: it may have ended meanwhile.
+            if agents.get(&agent_id).is_some_and(ghost) {
+                return None;
             }
             if self.shutting_down.load(Ordering::SeqCst) {
                 return None;
@@ -1531,7 +1595,10 @@ impl Supervisor {
                     awaiting: 0,
                     dispatcher_approvals: false,
                     pid: info.pid,
-                    terminal: Some(TerminalSession::default()),
+                    terminal: Some(TerminalSession {
+                        session_cwd: info.cwd.clone(),
+                        ..TerminalSession::default()
+                    }),
                 },
             );
             SessionStartedPayload {
@@ -1873,7 +1940,7 @@ impl Supervisor {
             ended: e.cancel.clone(),
             queued: t.queue.clone(),
             session_id: e.session_id.clone(),
-            cwd: e.cwd.clone(),
+            cwd: t.session_cwd.clone(),
             model: e.model.clone(),
         })
     }
@@ -1981,9 +2048,36 @@ impl Supervisor {
     ) -> Result<String, SupervisorError> {
         let sup = Arc::clone(self);
         let id = agent_id.to_string();
-        tokio::spawn(async move { sup.take_over_inner(&id, message, approvals_capable).await })
-            .await
-            .unwrap_or_else(|e| Err(SupervisorError::TakeoverFailed(e.to_string())))
+        let r =
+            tokio::spawn(async move { sup.take_over_inner(&id, message, approvals_capable).await })
+                .await
+                .unwrap_or_else(|e| Err(SupervisorError::takeover_failed(e.to_string())));
+        r.map_err(|e| match e {
+            SupervisorError::TakeoverFailed { message, .. } => {
+                let (session_id, cwd) = self.resume_target(agent_id);
+                SupervisorError::TakeoverFailed {
+                    message,
+                    session_id,
+                    cwd,
+                }
+            }
+            other => other,
+        })
+    }
+
+    /// A terminal session's id and own directory (see
+    /// [`TerminalSession::session_cwd`]), as far as they are known.
+    fn resume_target(&self, agent_id: &str) -> (Option<String>, Option<String>) {
+        let agents = self.lock();
+        let Some(e) = agents.get(agent_id) else {
+            return (None, None);
+        };
+        let cwd = e
+            .terminal
+            .as_ref()
+            .map(|t| t.session_cwd.clone())
+            .filter(|c| !c.is_empty());
+        (e.session_id.clone(), cwd)
     }
 
     async fn take_over_inner(
@@ -1992,7 +2086,7 @@ impl Supervisor {
         message: Option<String>,
         approvals_capable: bool,
     ) -> Result<String, SupervisorError> {
-        let failed = |e: SupervisorError| SupervisorError::TakeoverFailed(e.to_string());
+        let failed = |e: SupervisorError| SupervisorError::takeover_failed(e.to_string());
         let ending = self.begin_end(agent_id).map_err(|e| match e {
             SupervisorError::AgentNotFound(_) | SupervisorError::NotSupportedForOrigin(_) => e,
             other => failed(other),
@@ -2002,7 +2096,7 @@ impl Supervisor {
                 .session_id
                 .clone()
                 .filter(|s| valid_session_id(s))
-                .ok_or_else(|| SupervisorError::TakeoverFailed("no valid session id".into()))?;
+                .ok_or_else(|| SupervisorError::takeover_failed("no valid session id"))?;
             if !self.adapters.contains_key(TERMINAL_PROVIDER) {
                 return Err(failed(SupervisorError::UnknownProvider(
                     TERMINAL_PROVIDER.into(),

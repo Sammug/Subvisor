@@ -1450,6 +1450,11 @@ async fn take_over_without_process_fails_untouched() {
     let err = sup.take_over(AGENT, Some("go".into())).await.unwrap_err();
     assert_eq!(err.rpc_code(), codes::TAKEOVER_FAILED);
     assert!(err.to_string().contains("process"), "{err}");
+    // Enough for the client to offer `claude --resume <id>` in that directory.
+    assert_eq!(
+        err.data(),
+        Some(json!({"sessionId": SID, "cwd": cwd.display().to_string()}))
+    );
     assert_eq!(sup.state(AGENT), Some(AgentState::Running));
     assert_eq!(events(&bus, AGENT).await.len(), before);
     assert_eq!(sup.list().len(), 1);
@@ -1697,11 +1702,14 @@ async fn terminal_reregistration_keeps_repo_root() {
     assert_eq!(sup.list()[0].repo_root.as_deref(), Some(cwd.as_str()));
     hook(&sup, "SessionEnd", json!({"reason": "prompt_input_exit"})).await;
     assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
-    // The same session resumes: registered afresh, repoRoot resolved again.
-    hook(
+    // The same session resumes (in a new process): registered afresh,
+    // repoRoot resolved again.
+    hook_as(
         &sup,
         "UserPromptSubmit",
         json!({"prompt": "again", "cwd": cwd}),
+        Some(5151),
+        None,
     )
     .await;
     let a = sup
@@ -1710,4 +1718,140 @@ async fn terminal_reregistration_keeps_repo_root() {
         .find(|a| a.agent_id == AGENT)
         .unwrap();
     assert_eq!(a.repo_root.as_deref(), Some(cwd.as_str()));
+}
+
+/// Take over resumes in the session's own directory (where it was
+/// registered), not the latest hook's `cwd`, which follows a Bash `cd`:
+/// `--resume` needs the session's project directory (ADR-0003 #5b).
+#[cfg(unix)]
+#[tokio::test]
+async fn take_over_resumes_in_session_cwd() {
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let sub = cwd.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let (sup, _bus) = fake_claude_sup(&cwd, &[]).await;
+    let bin = claude_named_sleep(&cwd.join("term"));
+    let (pid, reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+    // `cd sub` in a Bash call: later hooks report the new directory.
+    hook_as(
+        &sup,
+        "PostToolUse",
+        bash_call("tu_1"),
+        Some(pid),
+        Some(&sub),
+    )
+    .await;
+    // The latest cwd is still what the session shows.
+    assert_eq!(sup.list()[0].cwd, sub.display().to_string());
+
+    let new_id = sup.take_over(AGENT, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), reaped)
+        .await
+        .expect("terminal process still running")
+        .unwrap();
+    let new = sup
+        .list()
+        .into_iter()
+        .find(|a| a.agent_id == new_id)
+        .unwrap();
+    assert_eq!(new.cwd, cwd.display().to_string());
+    sup.finish(&new_id).await.unwrap();
+}
+
+/// A `SessionStart` (a process starting the session) sets the session's
+/// directory; other hooks only move the displayed cwd. Seen through the
+/// `TAKEOVER_FAILED` data (the directories do not exist).
+#[tokio::test]
+async fn session_start_sets_session_cwd() {
+    let (sup, _bus) = setup().await;
+    hook(
+        &sup,
+        "PreToolUse",
+        json!({"tool_name": "Read", "tool_input": {}, "cwd": "/a"}),
+    )
+    .await;
+    hook(
+        &sup,
+        "PostToolUse",
+        json!({"tool_name": "Read", "tool_input": {}, "cwd": "/a/b"}),
+    )
+    .await;
+    let err = sup.take_over(AGENT, None).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::TAKEOVER_FAILED);
+    assert_eq!(err.data(), Some(json!({"sessionId": SID, "cwd": "/a"})));
+    hook(
+        &sup,
+        "SessionStart",
+        json!({"source": "resume", "cwd": "/c"}),
+    )
+    .await;
+    hook(
+        &sup,
+        "SessionStart",
+        json!({"source": "compact", "cwd": "/c/d"}),
+    )
+    .await;
+    let err = sup.take_over(AGENT, None).await.unwrap_err();
+    assert_eq!(err.data(), Some(json!({"sessionId": SID, "cwd": "/c"})));
+    assert_eq!(sup.list()[0].cwd, "/c/d");
+}
+
+/// After a session ended, a hook still in flight from its old process (no
+/// pid, or the pid it ended with) does not bring it back as a ghost.
+#[tokio::test]
+async fn ended_session_ignores_ghost_hooks() {
+    let (sup, bus) = setup().await;
+    running_session(&sup).await; // pid 4242
+    hook(&sup, "SessionEnd", json!({"reason": "other"})).await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    let before = events(&bus, AGENT).await.len();
+    hook_as(&sup, "PostToolUse", bash_call("tu_1"), Some(4242), None).await;
+    hook_as(&sup, "Stop", stop(false), Some(4242), None).await;
+    hook_as(&sup, "PreToolUse", bash_call("tu_2"), None, None).await;
+    hook_as(&sup, "Stop", stop(false), None, None).await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    assert_eq!(events(&bus, AGENT).await.len(), before);
+}
+
+/// A genuinely resumed session (a new `claude` process, or a `SessionStart`)
+/// is registered again.
+#[tokio::test]
+async fn ended_session_resumed_reregisters() {
+    let (sup, _bus) = setup().await;
+    running_session(&sup).await; // pid 4242
+    hook(&sup, "SessionEnd", json!({"reason": "other"})).await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "again"}),
+        Some(5151),
+        None,
+    )
+    .await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    assert_eq!(sup.terminal_pid(AGENT), Some(5151));
+
+    hook(&sup, "SessionEnd", json!({"reason": "other"})).await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    // `SessionStart` is never in flight from the old process; even without a
+    // pid (it could not be identified) it registers the session again.
+    hook_as(
+        &sup,
+        "SessionStart",
+        json!({"source": "resume"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Created));
 }
