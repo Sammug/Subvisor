@@ -93,4 +93,6 @@ if (androidStudio.exists()) {
 
 tasks.test {
     systemProperty("helm.protocolDir", protocolDir.asFile.absolutePath)
+    // Re-run when a golden fixture changes.
+    inputs.dir(protocolDir.dir("fixtures")).withPathSensitivity(PathSensitivity.RELATIVE)
 }

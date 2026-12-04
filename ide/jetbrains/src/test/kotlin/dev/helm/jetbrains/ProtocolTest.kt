@@ -6,14 +6,23 @@ import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.AgentsListResult
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalRequestedPayload
+import dev.helm.protocol.ApprovalResolvedPayload
 import dev.helm.protocol.ApprovalsListResult
 import dev.helm.protocol.Diagnostic
 import dev.helm.protocol.DispatchContext
 import dev.helm.protocol.DispatchParams
 import dev.helm.protocol.Event
+import dev.helm.protocol.ErrorPayload
 import dev.helm.protocol.EventKind
+import dev.helm.protocol.MessagePayload
 import dev.helm.protocol.Selection
+import dev.helm.protocol.SessionEndedPayload
 import dev.helm.protocol.SessionStartedPayload
+import dev.helm.protocol.StatePayload
+import dev.helm.protocol.TextDeltaPayload
+import dev.helm.protocol.ToolCallPayload
+import dev.helm.protocol.ToolResultPayload
+import dev.helm.protocol.TurnCompletedPayload
 import dev.helm.protocol.Usage
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonElement
@@ -38,19 +47,50 @@ class ProtocolTest {
         else -> null
     }
 
+    /** Typed payload per event kind (same mapping as the Rust test). Kinds without one fail the test. */
+    private fun payloadSerializerFor(kind: EventKind): KSerializer<*>? = when (kind) {
+        EventKind.SessionStarted -> SessionStartedPayload.serializer()
+        EventKind.MessageDelta, EventKind.ReasoningDelta -> TextDeltaPayload.serializer()
+        EventKind.ToolCallRequested -> ToolCallPayload.serializer()
+        EventKind.ToolCallCompleted -> ToolResultPayload.serializer()
+        EventKind.State -> StatePayload.serializer()
+        EventKind.Error -> ErrorPayload.serializer()
+        EventKind.ApprovalRequested -> ApprovalRequestedPayload.serializer()
+        EventKind.ApprovalResolved -> ApprovalResolvedPayload.serializer()
+        EventKind.MessageUser, EventKind.MessageInjected -> MessagePayload.serializer()
+        EventKind.TurnCompleted -> TurnCompletedPayload.serializer()
+        EventKind.SessionEnded -> SessionEndedPayload.serializer()
+        else -> null
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun assertRoundTrips(what: String, serializer: KSerializer<*>, raw: JsonElement) {
+        serializer as KSerializer<Any>
+        val decoded = try {
+            HelmJson.json.decodeFromJsonElement(serializer, raw)
+        } catch (e: Exception) {
+            return fail("$what does not decode: ${e.message}")
+        }
+        // JsonObject equality is map equality, so key order is ignored.
+        assertEquals("$what did not round-trip", raw, HelmJson.json.encodeToJsonElement(serializer, decoded))
+    }
+
     @Test
     fun fixturesRoundTrip() {
         val files = fixtures.listFiles { f -> f.name.endsWith(".json") }.orEmpty().sortedBy { it.name }
         assertTrue("no fixtures in $fixtures", files.isNotEmpty())
         for (file in files) {
-            @Suppress("UNCHECKED_CAST")
-            val serializer = serializerFor(file.name) as KSerializer<Any>?
+            val serializer = serializerFor(file.name)
                 ?: return fail("${file.name}: no generated type mapped to this fixture")
             val raw = HelmJson.json.parseToJsonElement(file.readText())
-            val decoded = HelmJson.json.decodeFromJsonElement(serializer, raw)
-            val reencoded = HelmJson.json.encodeToJsonElement(serializer, decoded)
-            // JsonObject equality is map equality, so key order is ignored.
-            assertEquals("${file.name} did not round-trip", raw, reencoded)
+            assertRoundTrips(file.name, serializer, raw)
+            if (serializer == Event.serializer()) {
+                val event = HelmJson.json.decodeFromJsonElement(Event.serializer(), raw)
+                val payloadSerializer = payloadSerializerFor(event.kind)
+                    ?: return fail("${file.name}: no typed payload mapped for ${event.kind}")
+                val payload = event.payload ?: return fail("${file.name}: event has no payload")
+                assertRoundTrips("${file.name} payload", payloadSerializer, payload)
+            }
         }
     }
 

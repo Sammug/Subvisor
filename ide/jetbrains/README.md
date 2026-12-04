@@ -49,4 +49,6 @@ The platform ships kotlinx-serialization-json, and plugins can see it, so the pl
 
 The build declares `kotlinx-serialization-json:1.7.3` as `compileOnly`, for two reasons. First, the serialization compiler plugin needs a versioned jar to check, and `util-8.jar` has no manifest, which fails compilation. Second, 1.7.3 is the oldest runtime the plugin will meet. On 253 the verifier reports deprecated `GeneratedSerializer.DefaultImpls.typeParametersSerializers` calls. They come from compiling against 1.7.3, and they still resolve in 1.8.1, which keeps `DefaultImpls` for binary compatibility.
 
+**Forward risk.** On 253 and later, the plugin reaches kotlinx-serialization only because the platform doesn't enforce the module's `internal` visibility for embedded modules. If a later IDE enforces it, the plugin will fail to load `Json`. The fix then is either to declare `<dependencies><module name="intellij.libraries.kotlinx.serialization.json"/></dependencies>` in `plugin.xml`, or to bundle a copy (`implementation` instead of `compileOnly`). Re-check `runIde` and `verifyPlugin` whenever a new IDE major is added to the supported range.
+
 The Kotlin stdlib and kotlinx-coroutines are never bundled either (`kotlin.stdlib.default.dependency=false`).

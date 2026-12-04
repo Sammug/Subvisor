@@ -85,9 +85,45 @@ fn event_fixtures_round_trip() {
             raw,
             "{name} did not round-trip"
         );
+        payload_round_trips(&name, event.kind, &event.payload);
         count += 1;
     }
     assert!(count > 0, "no event fixtures found in {}", dir.display());
+}
+
+/// Decodes an event payload into its typed struct (per `kind`) and checks it
+/// re-encodes losslessly. A kind without a typed payload fails, so every event
+/// fixture exercises the payload type clients decode.
+fn payload_round_trips(name: &str, kind: helm_protocol::EventKind, payload: &serde_json::Value) {
+    use helm_protocol::EventKind as K;
+    use helm_protocol::payloads::*;
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+
+    fn check<T: DeserializeOwned + Serialize>(name: &str, payload: &serde_json::Value) {
+        let typed: T = serde_json::from_value(payload.clone())
+            .unwrap_or_else(|e| panic!("{name}: payload does not decode: {e}"));
+        assert_eq!(
+            &serde_json::to_value(&typed).unwrap(),
+            payload,
+            "{name}: payload did not round-trip"
+        );
+    }
+
+    match kind {
+        K::SessionStarted => check::<SessionStartedPayload>(name, payload),
+        K::MessageDelta | K::ReasoningDelta => check::<TextDeltaPayload>(name, payload),
+        K::ToolCallRequested => check::<ToolCallPayload>(name, payload),
+        K::ToolCallCompleted => check::<ToolResultPayload>(name, payload),
+        K::State => check::<StatePayload>(name, payload),
+        K::Error => check::<ErrorPayload>(name, payload),
+        K::ApprovalRequested => check::<ApprovalRequestedPayload>(name, payload),
+        K::ApprovalResolved => check::<ApprovalResolvedPayload>(name, payload),
+        K::MessageUser | K::MessageInjected => check::<MessagePayload>(name, payload),
+        K::TurnCompleted => check::<TurnCompletedPayload>(name, payload),
+        K::SessionEnded => check::<SessionEndedPayload>(name, payload),
+        other => panic!("{name}: no typed payload mapped for {other:?}"),
+    }
 }
 
 mod rpc_types {
