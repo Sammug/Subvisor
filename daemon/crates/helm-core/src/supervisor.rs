@@ -393,6 +393,9 @@ pub struct Supervisor {
     config: SupervisorConfig,
     /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
     shutting_down: AtomicBool,
+    /// Test hook: fail `dispatch` right after its worktree was created.
+    #[cfg(test)]
+    fail_after_worktree: AtomicBool,
     /// Held while a state change is decided and published (see module docs).
     transitions: tokio::sync::Mutex<()>,
     /// Connected clients whose `session.hello` said `approvals: true`.
@@ -483,6 +486,8 @@ impl Supervisor {
             me: me.clone(),
             #[cfg(test)]
             conclude_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fail_after_worktree: AtomicBool::new(false),
         })
     }
 
@@ -677,6 +682,10 @@ impl Supervisor {
             return Err(SupervisorError::InvalidCwd(p.cwd));
         }
 
+        // Checked again under the registry lock below; this one avoids creating a worktree.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SupervisorError::ShuttingDown);
+        }
         let agent_id = format!("ag_{}", Uuid::now_v7().simple());
         let git = {
             let (cwd, id, worktree) = (cwd.clone(), agent_id.clone(), p.worktree);
@@ -688,7 +697,7 @@ impl Supervisor {
         let task_id = format!("tk_{}", Uuid::now_v7().simple());
         let cancel = CancellationToken::new();
         let (inbox_tx, inbox) = mpsc::channel(INBOX_CAPACITY);
-        {
+        let registered: Result<(), SupervisorError> = async {
             // Holding `transitions` until `created` is persisted means a racing
             // kill (e.g. shutdown) cannot record `killed` before it.
             let _t = self.transitions.lock().await;
@@ -713,9 +722,9 @@ impl Supervisor {
                         origin: AgentOrigin::Helm,
                         title: title_of(&p.prompt),
                         cwd: cwd.to_string_lossy().into_owned(),
-                        repo_root: git.repo_root,
-                        branch: git.branch,
-                        worktree_path: git.worktree_path,
+                        repo_root: git.repo_root.clone(),
+                        branch: git.branch.clone(),
+                        worktree_path: git.worktree_path.clone(),
                         session_id: None,
                         last_activity: Utc::now(),
                         usage: None,
@@ -732,6 +741,10 @@ impl Supervisor {
                     },
                 );
             }
+            #[cfg(test)]
+            if git.worktree_path.is_some() && self.fail_after_worktree.load(Ordering::SeqCst) {
+                return Err(SupervisorError::Internal("injected failure".into()));
+            }
             self.publish_state(&agent_id, AgentState::Created, None)
                 .await?;
             self.publish(
@@ -742,6 +755,23 @@ impl Supervisor {
                 }),
             )
             .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = registered {
+            // Nothing can clean the worktree up through `worktree.remove` now.
+            if let (Some(root), Some(wt)) = (&git.repo_root, &git.worktree_path) {
+                if let Some(en) = self.lock().get_mut(&agent_id) {
+                    en.worktree_path = None;
+                }
+                let (root, wt, id) = (PathBuf::from(root), PathBuf::from(wt), agent_id.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = helm_worktree::remove(&root, &wt, true);
+                    helm_worktree::delete_branch(&root, &id)
+                })
+                .await;
+            }
+            return Err(e);
         }
 
         let sink = Arc::new(BusSink {
@@ -1380,7 +1410,10 @@ impl Supervisor {
     ) -> Option<String> {
         let agent_id = format!("{TERMINAL_AGENT_PREFIX}{session_id}");
         // Best effort, and off the async runtime; only needed when registering.
-        let known = self.lock().contains_key(&agent_id);
+        let known = self
+            .lock()
+            .get(&agent_id)
+            .is_some_and(|e| !e.state.is_terminal());
         let repo_root = if known || info.cwd.is_empty() {
             None
         } else {
@@ -2085,6 +2118,54 @@ mod tests {
             .agent_id;
         tokio::time::sleep(Duration::from_millis(20)).await;
         (sup, bus, id)
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_removes_its_worktree_and_branch() {
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a"), "a").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "i"]);
+
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let sup = Supervisor::new(
+            bus,
+            vec![Arc::new(WaitAdapter)],
+            SupervisorConfig::default(),
+        );
+        sup.fail_after_worktree.store(true, Ordering::SeqCst);
+        let err = sup
+            .dispatch(DispatchParams {
+                prompt: "p".into(),
+                provider: "wait".into(),
+                model: None,
+                cwd: root.to_string_lossy().into_owned(),
+                context: None,
+                worktree: true,
+                finish_after_first_result: false,
+                resume_session_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SupervisorError::Internal(_)));
+        let wts = root.join(".helm/worktrees");
+        assert!(!wts.exists() || std::fs::read_dir(&wts).unwrap().next().is_none());
+        assert_eq!(git(&root, &["branch", "--list", "helm/*"]).trim(), "");
+        assert_eq!(git(&root, &["worktree", "list"]).lines().count(), 1);
     }
 
     async fn waiting_agent() -> (Arc<Supervisor>, Arc<EventBus>, String) {

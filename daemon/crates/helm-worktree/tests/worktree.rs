@@ -89,3 +89,44 @@ fn remove_keeps_branch() {
         "helm/ag_1"
     );
 }
+
+#[test]
+fn add_rejects_unsafe_agent_ids() {
+    let (_d, root) = temp_repo();
+    for bad in ["../x", "", "a/b", "a b", "-x;y"] {
+        assert!(add(&root, bad).is_err(), "{bad:?}");
+    }
+    assert!(!root.join(".helm").exists() || !root.join("x").exists());
+}
+
+#[test]
+fn add_from_a_linked_worktree_excludes_in_common_dir_once() {
+    let (_d, root) = temp_repo();
+    let wt1 = add(&root, "ag_1").unwrap();
+    // `repo` is itself a linked worktree.
+    let wt2 = add(&wt1, "ag_2").unwrap();
+    assert_eq!(wt2, wt1.join(".helm/worktrees/ag_2"));
+    assert!(wt2.join("a.txt").exists());
+    let ex = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert_eq!(ex.lines().filter(|l| l.trim() == ".helm/").count(), 1);
+}
+
+#[test]
+fn exclude_without_trailing_newline_is_extended_on_a_new_line() {
+    let (_d, root) = temp_repo();
+    let ex = root.join(".git/info/exclude");
+    std::fs::create_dir_all(ex.parent().unwrap()).unwrap();
+    std::fs::write(&ex, "*.log").unwrap();
+    add(&root, "ag_1").unwrap();
+    let s = std::fs::read_to_string(&ex).unwrap();
+    assert_eq!(s.lines().collect::<Vec<_>>(), vec!["*.log", ".helm/"]);
+}
+
+#[test]
+fn delete_branch_removes_it() {
+    let (_d, root) = temp_repo();
+    let wt = add(&root, "ag_1").unwrap();
+    remove(&root, &wt, true).unwrap();
+    helm_worktree::delete_branch(&root, "ag_1").unwrap();
+    assert_eq!(git(&root, &["branch", "--list", "helm/ag_1"]), "");
+}

@@ -1674,3 +1674,40 @@ async fn take_over_waits_for_exit_after_session_end() {
         .unwrap();
     sup.finish(&new_id).await.unwrap();
 }
+
+#[tokio::test]
+async fn terminal_reregistration_keeps_repo_root() {
+    let d = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(d.path())
+        .args(["init", "-q"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let cwd = d.path().canonicalize().unwrap().display().to_string();
+    let (sup, _bus) = setup().await;
+    hook(
+        &sup,
+        "SessionStart",
+        json!({"source": "startup", "cwd": cwd}),
+    )
+    .await;
+    assert_eq!(sup.list()[0].repo_root.as_deref(), Some(cwd.as_str()));
+    hook(&sup, "SessionEnd", json!({"reason": "prompt_input_exit"})).await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    // The same session resumes: registered afresh, repoRoot resolved again.
+    hook(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "again", "cwd": cwd}),
+    )
+    .await;
+    let a = sup
+        .list()
+        .into_iter()
+        .find(|a| a.agent_id == AGENT)
+        .unwrap();
+    assert_eq!(a.repo_root.as_deref(), Some(cwd.as_str()));
+}

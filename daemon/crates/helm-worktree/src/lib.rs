@@ -83,8 +83,28 @@ fn ensure_excluded(repo: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+fn validate_id(agent_id: &str) -> Result<(), WorktreeError> {
+    if agent_id.is_empty()
+        || !agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(WorktreeError::Git(format!("invalid agent id {agent_id:?}")));
+    }
+    Ok(())
+}
+
+/// Delete the branch `helm/<agent_id>` (e.g. after a failed dispatch).
+pub fn delete_branch(repo: &Path, agent_id: &str) -> Result<(), WorktreeError> {
+    validate_id(agent_id)?;
+    let mut cmd = git(repo);
+    cmd.args(["branch", "-D", &format!("helm/{agent_id}")]);
+    run(cmd).map(|_| ())
+}
+
 /// Create `<repo>/.helm/worktrees/<agent_id>` on a new branch `helm/<agent_id>`.
 pub fn add(repo: &Path, agent_id: &str) -> Result<PathBuf, WorktreeError> {
+    validate_id(agent_id)?;
     ensure_excluded(repo)?;
     let path = repo.join(".helm").join("worktrees").join(agent_id);
     let mut cmd = git(repo);

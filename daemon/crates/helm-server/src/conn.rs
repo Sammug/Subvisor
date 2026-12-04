@@ -471,7 +471,6 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
             let agent_state = state.supervisor.stop(&p.agent_id).await.map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
-        // Terminal sessions only; waits up to twice the end-session grace (2 × 5 s).
         methods::WORKTREE_REMOVE => {
             let p: WorktreeRemoveParams = parse_params(req.params)?;
             state
@@ -481,6 +480,7 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
                 .map_err(sup_err)?;
             to_result(&serde_json::json!({}))
         }
+        // Terminal sessions only; waits up to twice the end-session grace (2 × 5 s).
         methods::AGENT_END_SESSION => {
             let p: AgentIdParams = parse_params(req.params)?;
             let agent_state = state
