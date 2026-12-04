@@ -64,7 +64,7 @@ There is no CLI approve command this round (my call).
 
 **G6. Stop.**
 - **Helm-run agents:** the existing kill (SIGINT, then SIGKILL to the process group).
-- **Terminal sessions:** interrupt the current turn, the same as pressing Ctrl-C once in that terminal.
+- **Terminal sessions:** a soft stop. Helm refuses the agent's next tool call and tells it to end its turn now. A tool call that's already running finishes first. A separate **End session** action closes the terminal session entirely (ADR-0003 #5, #5c).
 
 **G7. Take over a terminal session.** After a confirmation dialog, Helm ends the terminal session and continues the same conversation as a Helm-run agent (Claude Code resume by session id) in the same directory, optionally with a message. From then on it has full control. The terminal shows that the session ended.
 
@@ -143,7 +143,7 @@ There is no CLI approve command this round (my call).
 - For Helm-run agents, the daemon ignores the observation events, because the stream already carries them. It uses only `PermissionRequest` and `Stop`.
 - A hook event without `HELM_AGENT_ID` belongs to a terminal session. Its agent id is derived from Claude Code's `session_id`.
 
-**Process id of a terminal session.** This is needed for Stop and Take over. `helm hook` walks up its parent processes to the nearest process named `claude` and reports that pid on `SessionStart` and later events. The spike confirms this works, and that `claude agents --json` is a usable cross-check. If no pid is found, Stop and Take over are disabled for that session, with a tooltip explaining why.
+**Process id of a terminal session.** This is needed for Stop and Take over. The hook's direct parent process is `claude` (ADR-0003 #6), so `helm hook` reports its parent pid, after checking that the process name is `claude`, on `SessionStart` and later events. If no pid is found, Stop and Take over are disabled for that session, with a tooltip explaining why.
 
 **Installation.**
 - `helm hooks install` writes the plugin into `~/.helm/claude-plugin/`, with the absolute `helm` path filled in. It registers that directory as a local marketplace and installs the plugin, using Claude Code's own plugin commands (exact commands confirmed in the spike).
@@ -208,7 +208,7 @@ Today a Helm-run agent is one prompt and one result. To accept messages, the ada
 
 **Who counts as "connected".** Only a client that declared `approvals: true` in `session.hello` counts. The plugin declares it. `helm run` and `helm tail` don't, so they never make a terminal session wait.
 
-**Approval path for Helm-run agents, in order of preference.** The spike picks the first one that works, and the result goes into ADR-0003. The UI and protocol are identical whichever path is used.
+**Approval path for Helm-run agents.** The spike confirmed option 1 (ADR-0003 #1, #2). Options 2 and 3 are not built. They are kept here as a record.
 1. **`PermissionRequest` hook,** from the per-launch `--plugin-dir`, in headless `-p` mode.
 2. **`--permission-prompts host`:** Claude Code sends permission requests over the stream-json control channel, and the adapter feeds them to the same approval broker. The flag exists in 2.1.332, but its message format is unverified.
 3. **`--permission-prompt-tool`,** pointing at a permission tool served by `helmd` over MCP.
@@ -234,11 +234,17 @@ Approving never makes the plugin write the file. Claude Code applies its own edi
 - **If the spike shows that a `Stop` block doesn't continue the turn** (item 3), messaging terminal sessions becomes *Take over* only. The message box on a terminal row then offers "Take over and send".
 - **Loop guard:** the daemon blocks at most once per `Stop` with a non-empty queue. If Claude Code reports `stop_hook_active: true` (or equivalent, per the spike) and the queue is empty, the hook returns no decision.
 
-**Stop (terminal).** The daemon sends SIGINT to the recorded `claude` pid, once only. The session goes to `idle` on the next `Stop` hook. If the session is already idle, Stop is disabled.
+**Stop (terminal).** The daemon sets a stop flag on the session. The next `PreToolUse` hook gets `permissionDecision: "deny"` with a reason telling Claude to end its turn now. The flag is cleared on the next `Stop` hook, and the session goes to `idle`. If the session is already idle, Stop is disabled.
+
+**End session (terminal).** After a confirmation, the daemon sends SIGINT to the recorded `claude` pid. This ends the session gracefully: `SessionEnd`, then exit. If the process is still alive after 5 s, it sends SIGTERM.
+
+**Racing the terminal prompt** (ADR-0003 #2b). While Helm waits, the terminal shows its own prompt. If the developer answers there, the approval card closes as "answered in terminal". That's detected from a `PostToolUse` or `PermissionDenied` of the same session with matching tool name and input, from the next `PreToolUse` or `Stop`, or from the hook connection closing.
+
+**Correlation.** `PermissionRequest` carries no `tool_use_id`. It is matched to the latest `PreToolUse` of that session with an equal `tool_name` and `tool_input`.
 
 **Take over.**
 1. Confirm dialog: "This ends the session in your terminal and continues it in Helm."
-2. The daemon sends SIGINT and waits up to 3 s for an idle or `SessionEnd`, then sends SIGTERM and waits for `SessionEnd` or process exit (up to 5 s).
+2. The daemon ends the session as in *End session*, waiting for `SessionEnd` or process exit (up to 5 s after SIGINT, then SIGTERM and up to 5 s more).
 3. It starts a Helm-run agent with `--resume <session_id>` in the session's cwd, with the optional message as its first input.
 4. The terminal session row is marked `ended (taken over)` and links to the new agent.
 5. If the session can't be ended, the take-over is aborted with an error and the terminal session is left as is.
@@ -251,7 +257,8 @@ All additions are generated into Kotlin and TS. Existing methods are unchanged e
 - `agents.list → [AgentSummary]`: a snapshot of every known agent, both origins, with state, title, cwd, branch/worktree, pid presence, pending approval count and usage.
 - `task.dispatch`: gains `context` (file, selection range and text, diagnostics `[{severity, line, message}]`, branch), `worktree: bool` and `finish_after_first_result: bool`.
 - `agent.inject {agentId, text} → {delivered: "now" | "queued"}`.
-- `agent.stop {agentId}`: the interrupt for terminal sessions. For Helm-run agents it is an alias of `agent.kill`.
+- `agent.stop {agentId}`: the soft stop for terminal sessions. For Helm-run agents it is an alias of `agent.kill`.
+- `agent.endSession {agentId}`: terminal sessions only.
 - `agent.finish {agentId}`: Helm-run agents only.
 - `agent.takeOver {agentId, message?} → {newAgentId}`.
 - `approval.respond {approvalId, decision, message?}`.
@@ -336,6 +343,12 @@ All additions are generated into Kotlin and TS. Existing methods are unchanged e
 ```
 
 ### 5.9 Spike first (verify before building on it)
+
+**Done 2026-12-04.** The results are in `docs/adr/0003-claude-code-hooks-and-control.md`. Two changes followed:
+- terminal Stop became a soft stop plus *End session*
+- `helmd` must remove `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID` from the environment of the agents it spawns
+
+The original list is kept below.
 
 These interfaces come from summarized docs and are unverified on Claude Code 2.1.332. One short task verifies them against the real CLI, records the results in `docs/adr/0003-claude-code-hooks-and-control.md`, and adjusts §5.2 to §5.5 if needed, before the dependent work starts. Running the real `claude` needs the developer's consent, as in M0.
 
