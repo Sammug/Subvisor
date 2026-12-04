@@ -1,0 +1,448 @@
+package dev.helm.jetbrains.rpc
+
+import com.intellij.ide.plugins.PluginManagerCore
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.extensions.PluginId
+import dev.helm.protocol.AgentOrigin
+import dev.helm.protocol.AgentState
+import dev.helm.protocol.AgentSummary
+import dev.helm.protocol.AgentsListResult
+import dev.helm.protocol.Approval
+import dev.helm.protocol.ApprovalRequestedPayload
+import dev.helm.protocol.ApprovalsListResult
+import dev.helm.protocol.DaemonInfo
+import dev.helm.protocol.Event
+import dev.helm.protocol.EventKind
+import dev.helm.protocol.HelloParams
+import dev.helm.protocol.HelloResult
+import dev.helm.protocol.SessionStartedPayload
+import dev.helm.protocol.Settings
+import dev.helm.protocol.StatePayload
+import dev.helm.protocol.SubscribeParams
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.serializer
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/** The plugin's connection to `helmd`, as shown in the status bar. */
+sealed interface ConnState {
+    /** No daemon: no discovery file, or its process is gone. Polled every 2 s. */
+    data object Stopped : ConnState
+
+    /** A daemon is advertised; connecting, syncing, or waiting to retry. */
+    data object Connecting : ConnState
+
+    /** Synced and following live events. [info] has its token blanked: the token is never kept. */
+    data class Connected(val info: DaemonInfo, val approvalsAvailable: Boolean) : ConnState
+}
+
+/**
+ * The plugin's single connection to `helmd`. Everything else renders [state], [agents] and [approvals], and
+ * talks to the daemon through [call] (or [events] for one agent's output).
+ *
+ * On every connect: `session.hello {approvals: true}`, `settings.get`, `agents.list`, `approvals.list`, then
+ * `events.subscribe {afterSeq}`; events are folded into [agents] and [approvals] from then on. A lost connection
+ * is retried with backoff 1 s, doubling, capped at 30 s; with no daemon the discovery file is polled every 2 s.
+ *
+ * Agents the daemon no longer lists (a restarted daemon lists only its own run's agents) are kept after a
+ * reconnect, and the subscription starts after the last event this service folded, so they catch up on what
+ * happened meanwhile (e.g. `state: failed`, "daemon restarted"). Approvals are dropped when the connection is.
+ */
+@Service(Service.Level.APP)
+class HelmConnection internal constructor(
+    private val scope: CoroutineScope,
+    private val discovery: DaemonDiscovery,
+) {
+    /** Used by the platform. */
+    constructor(scope: CoroutineScope) : this(scope, Discovery)
+
+    private val _state = MutableStateFlow<ConnState>(ConnState.Stopped)
+    private val _agents = MutableStateFlow<Map<String, AgentSummary>>(emptyMap())
+    private val _approvals = MutableStateFlow<Map<String, Approval>>(emptyMap())
+
+    val state: StateFlow<ConnState> = _state.asStateFlow()
+
+    /** Agents by id, in the order first seen. */
+    val agents: StateFlow<Map<String, AgentSummary>> = _agents.asStateFlow()
+
+    /** Pending approvals by approval id. `toolInput` is the unredacted one from `approvals.list` when known. */
+    val approvals: StateFlow<Map<String, Approval>> = _approvals.asStateFlow()
+
+    @Volatile
+    private var live: RpcClient? = null
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    /** Guards the fold state below and every update of [_agents] and [_approvals]. */
+    private val fold = Mutex()
+
+    /** Highest seq folded on the main connection; kept across reconnects. */
+    private var seenSeq: Long? = null
+
+    /** The current connection's snapshot, or null between connections. */
+    private var sync: Sync? = null
+
+    /** Agents created from events alone; `agents.list` fills in their title, cwd, origin, branch… */
+    private val incomplete = mutableSetOf<String>()
+
+    private class Sync(
+        val listed: Set<String>,
+        val snapshotSeq: Long,
+        val refreshAgents: Channel<Unit>,
+        val refreshApprovals: Channel<Unit>,
+    )
+
+    init {
+        scope.launch { run() }
+    }
+
+    /** Retry now: re-read the discovery file, or end the current backoff wait. */
+    fun connectNow() {
+        wake.trySend(Unit)
+    }
+
+    /**
+     * Calls [method] on the live connection.
+     *
+     * @throws NotConnected not connected (or the connection was lost meanwhile).
+     * @throws RpcException the daemon returned an error.
+     * @throws RpcTimeout no response within [timeout].
+     */
+    suspend fun <P, R> call(
+        method: String,
+        params: P,
+        ps: KSerializer<P>,
+        rs: KSerializer<R>,
+        timeout: Duration = RpcClient.DEFAULT_TIMEOUT,
+    ): R = (live ?: throw NotConnected()).request(method, params, ps, rs, timeout)
+
+    /**
+     * One agent's events, from its first one, then live; on its own connection, opened when collected and closed
+     * when the collector is cancelled. Survives reconnects: it resubscribes after the last seq it emitted, so
+     * seqs strictly increase and nothing is emitted twice.
+     */
+    fun events(agentId: String): Flow<Event> = channelFlow {
+        var after = 0L
+        while (true) {
+            val connected = state.filterIsInstance<ConnState.Connected>().first()
+            // The token isn't kept: read it again, and only use it for the daemon we are connected to.
+            val info = withContext(Dispatchers.IO) { discovery.read() }
+                ?.takeIf { it.pid == connected.info.pid && it.port == connected.info.port }
+            if (info != null) {
+                val client = RpcClient(info, this)
+                try {
+                    coroutineScope {
+                        val forward = launch(start = CoroutineStart.UNDISPATCHED) {
+                            client.events.collect { ev ->
+                                if (ev.seq > after) {
+                                    send(ev)
+                                    after = ev.seq
+                                }
+                            }
+                        }
+                        client.request<HelloParams, HelloResult>("session.hello", hello(approvals = false))
+                        client.request<SubscribeParams, JsonObject>(
+                            "events.subscribe",
+                            SubscribeParams(agentId = agentId, afterSeq = after),
+                        )
+                        client.closed.await()
+                        forward.cancelAndJoin()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LOG.debug("events($agentId): connection ended", e)
+                } finally {
+                    client.close()
+                }
+            }
+            delay(EVENTS_RETRY)
+        }
+    }
+
+    private suspend fun run() {
+        var backoff = INITIAL_BACKOFF
+        var retryAfterDelay = false
+        while (true) {
+            val info = withContext(Dispatchers.IO) { discovery.read() }?.takeIf { pidAlive(it.pid) }
+            if (info == null) {
+                setStopped()
+                backoff = INITIAL_BACKOFF
+                retryAfterDelay = false
+                sleepOrWake(POLL_INTERVAL)
+                continue
+            }
+            _state.value = ConnState.Connecting
+            if (retryAfterDelay) {
+                val woken = sleepOrWake(backoff)
+                backoff = if (woken) INITIAL_BACKOFF else minOf(backoff * 2, MAX_BACKOFF)
+                retryAfterDelay = false
+                continue // the daemon may have stopped or moved meanwhile
+            }
+            if (session(info)) backoff = INITIAL_BACKOFF
+            retryAfterDelay = true
+        }
+    }
+
+    /** Runs one connection until it ends. Returns whether it got as far as [ConnState.Connected]. */
+    private suspend fun session(info: DaemonInfo): Boolean {
+        val client = RpcClient(info, scope)
+        var reached = false
+        try {
+            coroutineScope {
+                client.request<HelloParams, HelloResult>("session.hello", hello(approvals = true))
+                val settings = client.request<JsonObject, Settings>("settings.get", EMPTY)
+                val list = client.request<JsonObject, AgentsListResult>("agents.list", EMPTY)
+                val pending = client.request<JsonObject, ApprovalsListResult>("approvals.list", EMPTY)
+                val s = Sync(
+                    listed = list.agents.map { it.agentId }.toSet(),
+                    snapshotSeq = list.lastSeq,
+                    refreshAgents = Channel(Channel.CONFLATED),
+                    refreshApprovals = Channel(Channel.CONFLATED),
+                )
+                val afterSeq = fold.withLock { applySnapshot(list, pending, s) }
+
+                launch { for (ignored in s.refreshAgents) refresh { completeAgents(client) } }
+                launch { for (ignored in s.refreshApprovals) refresh { upgradeApprovals(client) } }
+                // Collecting before subscribing: the client's event flow doesn't replay.
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.events.collect { ev -> fold.withLock { apply(ev) } }
+                }
+                client.request<SubscribeParams, JsonObject>("events.subscribe", SubscribeParams(afterSeq = afterSeq))
+
+                live = client
+                _state.value = ConnState.Connected(info.copy(token = ""), settings.approvalsAvailable == true)
+                reached = true
+                LOG.info("connected to helmd on port ${info.port}")
+                val cause = client.closed.await()
+                LOG.info("connection to helmd on port ${info.port} ended", cause)
+                coroutineContext.job.cancel()
+            }
+        } catch (e: CancellationException) {
+            // Ours (the connection ended) unless the service itself is being cancelled.
+            currentCoroutineContext().job.let { if (it.isCancelled) throw e }
+        } catch (e: Exception) {
+            LOG.info("cannot sync with helmd on port ${info.port}: ${e.message}")
+        } finally {
+            live = null
+            client.close()
+            withContext(NonCancellable) {
+                fold.withLock {
+                    sync = null
+                    _approvals.value = emptyMap()
+                    recountApprovals()
+                }
+            }
+        }
+        return reached
+    }
+
+    private suspend fun refresh(block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LOG.debug("refresh failed", e)
+        }
+    }
+
+    /** Takes the snapshot; returns the seq to subscribe after. Called with [fold] held. */
+    private fun applySnapshot(list: AgentsListResult, pending: ApprovalsListResult, s: Sync): Long {
+        val prev = seenSeq
+        // Same event log (seqs only grow): replay from the last folded event so kept agents catch up.
+        val catchUp = prev != null && prev <= list.lastSeq
+        val listed = list.agents.associateBy { it.agentId }
+        val kept = if (catchUp) _agents.value.filterKeys { it !in listed } else emptyMap()
+        incomplete.retainAll(kept.keys)
+        _approvals.value = pending.approvals.associateBy { it.approvalId }
+        _agents.value = kept + listed
+        recountApprovals()
+        sync = s
+        val after = if (catchUp) prev else list.lastSeq
+        seenSeq = after
+        return after
+    }
+
+    /** Folds one event. Called with [fold] held. */
+    private fun apply(ev: Event) {
+        val s = sync ?: return
+        seenSeq = maxOf(seenSeq ?: 0, ev.seq)
+        if (ev.seq <= s.snapshotSeq) {
+            // Catch-up for kept agents only: the snapshot already covers listed agents and all approvals.
+            if (ev.agentId in s.listed || ev.agentId !in _agents.value) return
+            if (ev.kind == EventKind.ApprovalResolved) removeApproval(ev)
+        } else {
+            when (ev.kind) {
+                EventKind.ApprovalRequested -> addApproval(ev, s)
+                EventKind.ApprovalResolved -> removeApproval(ev)
+                else -> {}
+            }
+        }
+        updateAgent(ev, s)
+    }
+
+    private fun updateAgent(ev: Event, s: Sync) {
+        val known = _agents.value[ev.agentId]
+        var a = known ?: placeholder(ev).also {
+            incomplete += ev.agentId
+            s.refreshAgents.trySend(Unit)
+        }
+        when (ev.kind) {
+            EventKind.SessionStarted -> decode(ev, SessionStartedPayload.serializer())?.let {
+                a = a.copy(
+                    sessionId = it.sessionId,
+                    cwd = it.cwd,
+                    origin = it.origin ?: a.origin,
+                    hasPid = a.hasPid || it.pid != null,
+                )
+            }
+            EventKind.State -> decode(ev, StatePayload.serializer())?.let { a = a.copy(state = it.state) }
+            else -> {}
+        }
+        a = a.copy(lastActivity = ev.ts, pendingApprovals = pendingFor(ev.agentId))
+        _agents.update { it + (ev.agentId to a) }
+    }
+
+    private fun placeholder(ev: Event) = AgentSummary(
+        agentId = ev.agentId,
+        cwd = "",
+        hasPid = false,
+        lastActivity = ev.ts,
+        origin = if (ev.agentId.startsWith(TERMINAL_PREFIX)) AgentOrigin.Terminal else AgentOrigin.Helm,
+        pendingApprovals = 0,
+        queuedMessages = 0,
+        state = AgentState.Created,
+        title = "",
+    )
+
+    private fun addApproval(ev: Event, s: Sync) {
+        // Events stored by older daemons may not decode (no agentId/requestedAt): approvals.list re-syncs.
+        val p = decode(ev, ApprovalRequestedPayload.serializer()) ?: return
+        if (p.approvalId in _approvals.value) return // listed already, with the unredacted input
+        _approvals.update {
+            it + (p.approvalId to Approval(p.agentId, p.approvalId, p.filePath, p.origin, p.requestedAt, p.toolInput, p.toolName))
+        }
+        // The event's toolInput is redacted; approvals.list has the real one.
+        s.refreshApprovals.trySend(Unit)
+    }
+
+    private fun removeApproval(ev: Event) {
+        val id = (ev.payload as? JsonObject)?.get("approvalId")?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+            ?: return
+        _approvals.update { it - id }
+    }
+
+    private fun pendingFor(agentId: String): Long = _approvals.value.values.count { it.agentId == agentId }.toLong()
+
+    /** Sets every agent's `pendingApprovals` from [approvals]. Called with [fold] held. */
+    private fun recountApprovals() {
+        _agents.update { m -> m.mapValues { (id, a) -> pendingFor(id).let { n -> if (a.pendingApprovals == n) a else a.copy(pendingApprovals = n) } } }
+    }
+
+    /** Fills in the fields of agents known only from events. Their state comes from events, never from the list. */
+    private suspend fun completeAgents(client: RpcClient) {
+        val list = client.request<JsonObject, AgentsListResult>("agents.list", EMPTY)
+        fold.withLock {
+            for (listed in list.agents) {
+                if (listed.agentId !in incomplete) continue
+                val a = _agents.value[listed.agentId] ?: continue
+                _agents.update {
+                    it + (a.agentId to listed.copy(
+                        state = a.state,
+                        lastActivity = a.lastActivity,
+                        pendingApprovals = a.pendingApprovals,
+                        sessionId = a.sessionId ?: listed.sessionId,
+                        hasPid = a.hasPid || listed.hasPid,
+                    ))
+                }
+                incomplete -= listed.agentId
+            }
+        }
+    }
+
+    /** Replaces approvals built from (redacted) events with the listed ones. Never re-adds a resolved approval. */
+    private suspend fun upgradeApprovals(client: RpcClient) {
+        val list = client.request<JsonObject, ApprovalsListResult>("approvals.list", EMPTY)
+        fold.withLock {
+            _approvals.update { m -> m + list.approvals.filter { it.approvalId in m }.associateBy { it.approvalId } }
+        }
+    }
+
+    private suspend fun setStopped() {
+        // Agents are kept (with their last known state) so open views survive a daemon restart.
+        _state.value = ConnState.Stopped
+        fold.withLock {
+            _approvals.value = emptyMap()
+            recountApprovals()
+        }
+    }
+
+    /** Waits [d]; returns true when [connectNow] cut the wait short. */
+    private suspend fun sleepOrWake(d: Duration): Boolean = withTimeoutOrNull(d) { wake.receive() } != null
+
+    private fun <T> decode(ev: Event, s: KSerializer<T>): T? {
+        val payload = ev.payload ?: return null
+        return try {
+            HelmJson.json.decodeFromJsonElement(s, payload)
+        } catch (_: IllegalArgumentException) {
+            LOG.debug("skipping ${ev.kind} payload that does not decode (seq ${ev.seq})")
+            null
+        }
+    }
+
+    private fun hello(approvals: Boolean) = HelloParams(approvals = approvals, client = CLIENT, protocol = PROTOCOL)
+
+    companion object {
+        private val LOG = logger<HelmConnection>()
+        private val INITIAL_BACKOFF = 1.seconds
+        private val MAX_BACKOFF = 30.seconds
+        private val POLL_INTERVAL = 2.seconds
+        private val EVENTS_RETRY = 1.seconds
+        private const val PROTOCOL = 1L
+        private const val TERMINAL_PREFIX = "term_"
+        private val EMPTY = JsonObject(emptyMap())
+
+        private val CLIENT: String by lazy {
+            val version = runCatching { PluginManagerCore.getPlugin(PluginId.getId("dev.helm.jetbrains"))?.version }
+                .getOrNull() ?: "dev"
+            "helm-jetbrains/$version"
+        }
+
+        private fun pidAlive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+    }
+}
+
+/** [HelmConnection.call] with serializers inferred from the type arguments. */
+suspend inline fun <reified P, reified R> HelmConnection.call(
+    method: String,
+    params: P,
+    timeout: Duration = RpcClient.DEFAULT_TIMEOUT,
+): R = call(method, params, serializer<P>(), serializer<R>(), timeout)
