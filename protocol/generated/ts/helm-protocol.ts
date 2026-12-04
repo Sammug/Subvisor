@@ -100,12 +100,22 @@ export interface UsageObject {
     [property: string]: unknown;
 }
 
+/**
+ * Carries exactly the fields of `Approval` (what `approvals.list`
+ * returns), so a client builds the same card from either. Unlike the listed
+ * approval, `toolInput` is redacted here.
+ */
 export interface ApprovalRequestedPayload {
+    agentId:    string;
     approvalId: string;
     filePath?:  null | string;
     origin:     AgentOrigin;
-    toolInput:  unknown;
-    toolName:   string;
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    requestedAt: string;
+    toolInput:   unknown;
+    toolName:    string;
     [property: string]: unknown;
 }
 

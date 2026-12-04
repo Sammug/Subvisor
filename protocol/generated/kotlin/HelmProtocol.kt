@@ -189,13 +189,27 @@ data class UsageClass (
     val usd: Double
 )
 
+/**
+ * Carries exactly the fields of `Approval` (what `approvals.list`
+ * returns), so a client builds the same card from either. Unlike the listed
+ * approval, `toolInput` is redacted here.
+ */
 @Serializable
 data class ApprovalRequestedPayload (
+    @SerialName("agentId")
+    val agentID: String,
+
     @SerialName("approvalId")
     val approvalID: String,
 
     val filePath: String? = null,
     val origin: AgentOrigin,
+
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    val requestedAt: String,
+
     val toolInput: JsonElement?,
     val toolName: String
 )

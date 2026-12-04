@@ -1,8 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ApprovalRequestedPayload",
+  "description": "Carries exactly the fields of `Approval` (what `approvals.list`\nreturns), so a client builds the same card from either. Unlike the listed\napproval, `toolInput` is redacted here.",
   "type": "object",
   "properties": {
+    "agentId": {
+      "type": "string"
+    },
     "approvalId": {
       "type": "string"
     },
@@ -15,6 +19,10 @@
     "origin": {
       "$ref": "#/$defs/AgentOrigin"
     },
+    "requestedAt": {
+      "description": "RFC 3339 UTC timestamp.",
+      "type": "string"
+    },
     "toolInput": true,
     "toolName": {
       "type": "string"
@@ -22,9 +30,11 @@
   },
   "required": [
     "approvalId",
+    "agentId",
     "toolName",
     "toolInput",
-    "origin"
+    "origin",
+    "requestedAt"
   ],
   "$defs": {
     "AgentOrigin": {

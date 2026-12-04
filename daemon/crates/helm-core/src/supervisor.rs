@@ -151,11 +151,9 @@ impl SupervisorError {
             Self::TakeoverFailed { .. } => codes::TAKEOVER_FAILED,
             Self::NotARepo(_) => codes::NOT_A_REPO,
             Self::Worktree { .. } => codes::WORKTREE_ERROR,
-            Self::InboxFull
-            | Self::ShuttingDown
-            | Self::ProcessDidNotExit(_)
-            | Self::Internal(_)
-            | Self::Store(_) => codes::INTERNAL_ERROR,
+            Self::InboxFull => codes::INBOX_FULL,
+            Self::ProcessDidNotExit(_) => codes::PROCESS_DID_NOT_EXIT,
+            Self::ShuttingDown | Self::Internal(_) | Self::Store(_) => codes::INTERNAL_ERROR,
         }
     }
 }

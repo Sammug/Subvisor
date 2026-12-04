@@ -140,6 +140,8 @@ mod rpc_types {
         use helm_protocol::rpc::{codes, methods};
         assert_eq!(codes::APPROVAL_NOT_FOUND, -32007);
         assert_eq!(codes::NOT_A_REPO, -32013);
+        assert_eq!(codes::PROCESS_DID_NOT_EXIT, -32014);
+        assert_eq!(codes::INBOX_FULL, -32015);
         assert_eq!(methods::AGENT_TAKE_OVER, "agent.takeOver");
         assert_eq!(methods::HOOK_REPORT, "hook.report");
     }

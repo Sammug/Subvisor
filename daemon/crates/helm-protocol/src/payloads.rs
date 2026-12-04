@@ -74,15 +74,21 @@ pub struct ErrorPayload {
     pub code: Option<String>,
 }
 
+/// Carries exactly the fields of `Approval` (what `approvals.list`
+/// returns), so a client builds the same card from either. Unlike the listed
+/// approval, `toolInput` is redacted here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequestedPayload {
     pub approval_id: String,
+    pub agent_id: String,
     pub tool_name: String,
     pub tool_input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
     pub origin: AgentOrigin,
+    /// RFC 3339 UTC timestamp.
+    pub requested_at: String,
 }
 
 /// `None` means no decision was returned to Claude Code.

@@ -739,3 +739,29 @@ async fn duplicate_permission_hooks_share_one_approval() {
     assert_eq!(sup.state(&id), Some(AgentState::Running));
     sup.kill(&id).await.unwrap();
 }
+
+/// `approval.requested` carries exactly the fields of the `Approval` that
+/// `approvals.list` returns (with `toolInput` redacted), so a client builds the
+/// same card from either.
+#[tokio::test]
+async fn approval_requested_payload_matches_listed_approval() {
+    let (sup, bus) = setup().await;
+    let id = running_agent(&sup, &bus).await;
+    let hook = spawn_hook(&sup, &id, ctx());
+    let ap = pending_id(&sup).await;
+    let listed = serde_json::to_value(&sup.approvals().pending()[0]).unwrap();
+    sup.approvals()
+        .respond(&ap, ApprovalDecision::Allow, None)
+        .unwrap();
+    finish_hook(hook).await;
+    let requested = events(&bus, &id)
+        .await
+        .into_iter()
+        .find(|e| e.kind == EventKind::ApprovalRequested)
+        .unwrap()
+        .payload;
+    assert_eq!(requested, listed);
+    assert_eq!(requested["agentId"], json!(id));
+    assert!(requested["requestedAt"].is_string(), "{requested}");
+    sup.kill(&id).await.unwrap();
+}

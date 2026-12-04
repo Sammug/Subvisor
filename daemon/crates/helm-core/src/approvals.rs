@@ -407,10 +407,12 @@ impl ApprovalBroker {
         redact(&mut redacted);
         let requested = ApprovalRequestedPayload {
             approval_id: id.clone(),
+            agent_id: req.agent_id.clone(),
             tool_name: req.tool_name.clone(),
             tool_input: redacted,
             file_path: file_path.clone(),
             origin: req.origin,
+            requested_at: requested_at.clone(),
         };
         let approval = Approval {
             approval_id: id.clone(),

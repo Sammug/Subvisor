@@ -1855,3 +1855,19 @@ async fn ended_session_resumed_reregisters() {
     .await;
     assert_eq!(sup.state(AGENT), Some(AgentState::Created));
 }
+
+/// A full message queue and a process that would not exit have their own codes.
+#[tokio::test]
+async fn inbox_full_and_process_did_not_exit_codes() {
+    let (sup, _bus) = setup().await;
+    running_session(&sup).await;
+    for i in 0..64 {
+        sup.inject(AGENT, &format!("m{i}")).await.unwrap();
+    }
+    let e = sup.inject(AGENT, "one too many").await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::INBOX_FULL);
+    assert_eq!(
+        SupervisorError::ProcessDidNotExit(1).rpc_code(),
+        codes::PROCESS_DID_NOT_EXIT
+    );
+}
