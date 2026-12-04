@@ -51,8 +51,11 @@ object ContextCollector {
      * Collects the context for [file] (or [problem]'s file, or [editor]'s). The selection is taken from [editor] only
      * when it shows that file. Diagnostics come from the file's current highlighting (only open files have any), plus
      * [problem] itself. Lines are 1-based. Call in a read action, off the EDT.
+     *
+     * `file` is relative to [cwd], the `task.dispatch` cwd (absolute when outside it). For a worktree agent the
+     * daemon runs the agent at the same place inside its worktree, so the relative path names the worktree's copy.
      */
-    fun collect(project: Project, editor: Editor?, file: VirtualFile?, problem: Problem?): DispatchContext {
+    fun collect(project: Project, editor: Editor?, file: VirtualFile?, problem: Problem?, cwd: String?): DispatchContext {
         ApplicationManager.getApplication().assertReadAccessAllowed()
         val liveEditor = editor?.takeIf { !it.isDisposed }
         val editorFile = liveEditor?.let { FileDocumentManager.getInstance().getFile(it.document) }
@@ -65,7 +68,7 @@ object ContextCollector {
         return DispatchContext(
             branch = HelmGitInfo.branch(project, target),
             diagnostics = limit(diagnostics),
-            file = target?.let { relativePath(project.basePath, it.path) },
+            file = target?.let { relativePath(cwd, it.path) },
             selection = selection,
         )
     }

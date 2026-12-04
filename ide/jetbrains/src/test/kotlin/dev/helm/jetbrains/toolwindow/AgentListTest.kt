@@ -68,6 +68,43 @@ class AgentListTest {
         assertEquals(listOf("tmp"), visibleAgents(listOf(tmp), emptyList(), false, emptySet()).map { it.agentId })
     }
 
+    /**
+     * A worktree agent of a project in a subdirectory of its repository runs under `<repo>/.helm/worktrees/…`, outside
+     * the project directory: it belongs to the project when its `repoRoot` is the project's repository root.
+     */
+    @Test
+    fun worktree_agent_of_a_subdirectory_project_is_listed_by_repo_root() {
+        val wt = agent("wt", AgentState.Running, cwd = "/work/.helm/worktrees/wt/app", repoRoot = "/work")
+        val other = agent("other", AgentState.Running, cwd = "/other/.helm/worktrees/x/app", repoRoot = "/other")
+        val base = listOf("/work/app")
+        assertEquals(emptyList<String>(), visibleAgents(listOf(wt, other), base, false, emptySet()).map { it.agentId })
+        assertEquals(listOf("wt"), visibleAgents(listOf(wt, other), base, false, emptySet(), repoRoots = listOf("/work")).map { it.agentId })
+        // Same path, spelled differently (trailing separator, `..`).
+        assertEquals(listOf("wt"), visibleAgents(listOf(wt), base, false, emptySet(), repoRoots = listOf("/work/app/..")).map { it.agentId })
+        assertTrue(inThisProject(wt, base, listOf("/work")))
+        assertFalse(inThisProject(other, base, listOf("/work")))
+    }
+
+    /** An agent asking for approval, or one picked by Review / Send to Helm, is listed whatever the project filter. */
+    @Test
+    fun agents_with_approvals_and_selected_agents_ignore_the_filter() {
+        val asking = agent("asking", AgentState.AwaitingApproval, cwd = "/other", pending = 1)
+        val picked = agent("picked", AgentState.Completed, cwd = "/other")
+        val out = agent("out", AgentState.Running, cwd = "/other")
+        val base = listOf("/work/app")
+        assertEquals(listOf("asking"), visibleAgents(listOf(asking, picked, out), base, false, emptySet()).map { it.agentId })
+        assertEquals(
+            listOf("asking", "picked"),
+            visibleAgents(listOf(asking, picked, out), base, false, emptySet(), pinned = setOf("picked")).map { it.agentId },
+        )
+        // Picked again after "Clear finished" hid it: listed.
+        assertEquals(
+            listOf("picked"),
+            visibleAgents(listOf(picked), base, false, hidden = setOf("picked"), pinned = setOf("picked")).map { it.agentId },
+        )
+        assertFalse(inThisProject(asking, base, emptyList()))
+    }
+
     @Test
     fun empty_texts() {
         val running = dev.helm.jetbrains.rpc.ConnState.Connected(dev.helm.protocol.DaemonInfo(1, 1, "", "0"), true)

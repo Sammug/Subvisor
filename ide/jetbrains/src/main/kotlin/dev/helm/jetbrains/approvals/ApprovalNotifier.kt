@@ -19,6 +19,7 @@ import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.wm.IdeFocusManager
 import com.intellij.openapi.wm.ToolWindowManager
 import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.dispatch.HelmGitInfo
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
@@ -26,7 +27,7 @@ import dev.helm.jetbrains.toolwindow.HelmToolWindowHost
 import dev.helm.jetbrains.toolwindow.displayTitle
 import dev.helm.jetbrains.toolwindow.realPath
 import dev.helm.jetbrains.toolwindow.showAgent
-import dev.helm.jetbrains.toolwindow.visibleAgents
+import dev.helm.jetbrains.toolwindow.inThisProject
 import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
@@ -100,7 +101,7 @@ class ApprovalNotifier(scope: CoroutineScope) {
     private inner class IdeBalloons : BalloonPlatform<Project, Notification> {
         override suspend fun projects(agent: AgentSummary?): Pair<List<Project>, Set<Project>> = withContext(Dispatchers.IO) {
             val open = ProjectManager.getInstance().openProjects.filter { !it.isDisposed }
-            open to open.filter { p -> listedIn(agent, listOfNotNull(p.basePath, p.basePath?.let(::realPath)).distinct()) }.toSet()
+            open to open.filter { p -> listedIn(agent, p) }.toSet()
         }
 
         override fun isOpen(project: Project) = !project.isDisposed && project.isOpen
@@ -131,10 +132,16 @@ class ApprovalNotifier(scope: CoroutineScope) {
         override fun isExpired(balloon: Notification) = balloon.isExpired
     }
 
-    /** Listed in a project's tool window with these base paths. Agents whose directory isn't known yet: nowhere. */
-    private fun listedIn(agent: AgentSummary?, bases: List<String>): Boolean {
+    /**
+     * Listed by [project]'s tool window because of the project filter (not because it asks for approval, which every
+     * window lists). Agents whose directory isn't known yet: nowhere. I/O: off the EDT.
+     */
+    private fun listedIn(agent: AgentSummary?, project: Project): Boolean {
         if (agent == null || (agent.cwd.isEmpty() && agent.repoRoot == null)) return false
-        return visibleAgents(listOf(agent), bases, HelmSettings.getInstance().showAllProjects, emptySet()).isNotEmpty()
+        if (HelmSettings.getInstance().showAllProjects) return true
+        val bases = listOfNotNull(project.basePath, project.basePath?.let(::realPath)).distinct()
+        val root = HelmGitInfo.repoRoot(project)
+        return inThisProject(agent, bases, listOfNotNull(root, root?.let(::realPath)))
     }
 
     private fun approve(project: Project, a: Approval) {

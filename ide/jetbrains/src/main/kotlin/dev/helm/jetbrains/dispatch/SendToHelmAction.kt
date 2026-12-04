@@ -89,7 +89,7 @@ private fun sendToHelm(project: Project, editor: Editor?, file: VirtualFile?, pr
         }
         val base = project.basePath ?: return@launch
 
-        val context = readAction { if (project.isDisposed) null else ContextCollector.collect(project, editor, file, problem) }
+        val context = readAction { if (project.isDisposed) null else ContextCollector.collect(project, editor, file, problem, cwd = base) }
             ?: return@launch
         val roots = withContext(Dispatchers.IO) {
             HelmGitInfo.repoRoot(project)?.let { setOfNotNull(it, realPath(it)) }.orEmpty()

@@ -26,6 +26,8 @@
                                  id="dev.helm.jetbrains.settings" bundle="messages.HelmBundle" key="settings.display"/>
         <postStartupActivity implementation="dev.helm.jetbrains.daemon.HelmStartupActivity"/>
         <postStartupActivity implementation="dev.helm.jetbrains.approvals.HelmApprovalsStartup"/>
+        <!-- Agents' worktrees (<repo>/.helm/worktrees) are copies of the repository: not indexed. -->
+        <directoryIndexExcludePolicy implementation="dev.helm.jetbrains.worktrees.HelmWorktreesExcludePolicy"/>
         <toolWindow id="Helm" anchor="bottom" icon="AllIcons.Toolwindows.ToolWindowMessages" doNotActivateOnStart="true"
                     factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
     </extensions>

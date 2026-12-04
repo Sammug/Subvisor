@@ -17,12 +17,23 @@ class ContextCollectorTest : BasePlatformTestCase() {
     private val text = "one\ntwo\nthree\nfour\nfive\n"
 
     /** In a read action on a pooled thread, as the action does. */
-    private fun collect(problem: FileProblem? = null): DispatchContext {
+    private fun collect(problem: FileProblem? = null, cwd: String? = project.basePath): DispatchContext {
         val editor = myFixture.editor
         val file = myFixture.file.virtualFile
         return ApplicationManager.getApplication().executeOnPooledThread<DispatchContext> {
-            runReadAction { ContextCollector.collect(project, editor, file, problem) }
+            runReadAction { ContextCollector.collect(project, editor, file, problem, cwd) }
         }.get(30, TimeUnit.SECONDS)
+    }
+
+    /** `file` is relative to the dispatch `cwd`, which the daemon maps into a worktree agent's worktree. */
+    fun test_file_is_relative_to_the_dispatch_cwd() {
+        myFixture.configureByText("Notes.txt", text)
+        val path = myFixture.file.virtualFile.path
+        val dir = path.substringBeforeLast('/')
+
+        assertEquals("Notes.txt", collect(cwd = dir).file)
+        assertEquals(dir.substringAfterLast('/') + "/Notes.txt", collect(cwd = dir.substringBeforeLast('/').ifEmpty { "/" }).file)
+        assertEquals("outside the cwd: absolute", path, collect(cwd = "/elsewhere").file)
     }
 
     private fun lineStart(line: Int) = myFixture.editor.document.getLineStartOffset(line)
@@ -82,7 +93,7 @@ class ContextCollectorTest : BasePlatformTestCase() {
         val file = myFixture.file.virtualFile
         val problem = FakeProblem(project, file, line = 2, text = "Unresolved reference: foo")
 
-        val ctx = runReadAction { ContextCollector.collect(project, null, null, problem) }
+        val ctx = runReadAction { ContextCollector.collect(project, null, null, problem, project.basePath) }
 
         assertTrue(ctx.file!!.endsWith("Notes.txt"))
         assertEquals(listOf(Diagnostic(line = 3, message = "Unresolved reference: foo", severity = "error")), ctx.diagnostics)
@@ -108,7 +119,7 @@ class ContextCollectorTest : BasePlatformTestCase() {
     }
 
     fun test_no_file_no_editor() {
-        val ctx = runReadAction { ContextCollector.collect(project, null, null, null) }
+        val ctx = runReadAction { ContextCollector.collect(project, null, null, null, project.basePath) }
         assertNull(ctx.file)
         assertNull(ctx.selection)
         assertEquals(emptyList<Diagnostic>(), ctx.diagnostics)

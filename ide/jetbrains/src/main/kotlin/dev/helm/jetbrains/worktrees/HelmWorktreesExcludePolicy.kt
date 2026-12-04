@@ -1,0 +1,25 @@
+package dev.helm.jetbrains.worktrees
+
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.guessProjectDir
+import com.intellij.openapi.roots.impl.DirectoryIndexExcludePolicy
+import com.intellij.openapi.vfs.VirtualFile
+
+/**
+ * Excludes `<repo>/.helm` (agents' git worktrees, `<repo>/.helm/worktrees/<agentId>`) from the project's index: each
+ * worktree is a full copy of the repository, so indexing it would double the indexes and the search results. The
+ * repository is the nearest directory with a `.git` entry at or above the project directory; outside a repository
+ * nothing is excluded. Registered as `com.intellij.directoryIndexExcludePolicy` (plugin.xml).
+ *
+ * Reads the VFS only (no git, no project model), as the index asks for it while it is being built.
+ */
+class HelmWorktreesExcludePolicy(private val project: Project) : DirectoryIndexExcludePolicy {
+    override fun getExcludeUrlsForProject(): Array<String> {
+        val dir = project.guessProjectDir() ?: return emptyArray()
+        return listOfNotNull(helmDirUrl(dir)).toTypedArray()
+    }
+}
+
+/** The URL of `<repo>/.helm` for the git repository holding [dir], or null outside one. */
+internal fun helmDirUrl(dir: VirtualFile): String? =
+    generateSequence(dir) { it.parent }.firstOrNull { it.isDirectory && it.findChild(".git") != null }?.let { it.url + "/.helm" }
