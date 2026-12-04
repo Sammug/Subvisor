@@ -43,6 +43,47 @@ Notes:
 - Safety default: Claude Code runs with `--permission-prompts none`, so actions that need approval are denied until Helm approvals land.
 - Shutdown: `helmd` handles Ctrl-C, SIGTERM and SIGHUP (closing its terminal) the same way: it kills running agents, records them as `killed`, and removes `~/.helm/daemon.json`. If it dies uncleanly (for example SIGKILL), the next start marks any agent left unfinished as `failed` with reason "daemon restarted" so `helm tail` terminates.
 
+## Terminal sessions
+
+Helm can also follow and govern Claude Code sessions you start yourself in a terminal. `helm hooks install` registers a small Claude Code plugin (through `claude plugin marketplace add` and `claude plugin install`; Helm never edits Claude settings files) whose hooks call `helm hook`.
+
+```sh
+helm hooks install     # register the plugin
+helm hooks status      # installed, helm path valid, blocked by managed policy? (--json for tools)
+helm hooks uninstall   # remove it
+```
+
+- Restart running Claude Code sessions after installing; only new sessions load the plugin.
+- Claude Code asks you to trust a folder the first time. Accept that prompt, or hooks never fire there.
+- With Claude Code's `auto` permission mode, fewer actions need approval, so fewer reach Helm.
+- Approvals go to the IDE first. If nobody answers within 30 s, the normal terminal prompt appears. Answering in the terminal closes the IDE card.
+- Stop is a soft stop: it takes effect at the next tool call. End session ends the terminal session. Take over ends it and resumes the conversation as a Helm-run agent.
+- If the daemon is down, hooks fail open: Claude Code carries on as if Helm were not installed.
+- `blockedByPolicy` in `helm hooks status` reports managed settings (`disableAllHooks`, `allowManagedHooksOnly`, `strictPluginOnlyCustomization`) that stop plugin hooks.
+
+## RPC methods
+
+JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`).
+
+| Method | Purpose |
+|---|---|
+| `session.hello` | Handshake: client name, protocol version, whether it answers approvals. |
+| `task.dispatch` | Start a Helm-run agent (optionally in its own git worktree, or resuming a session). |
+| `agents.list` | List known agents and their state. |
+| `agent.kill` | Kill an agent. |
+| `agent.inject` | Queue a message for an agent (delivered at the end of its turn for terminal sessions). |
+| `agent.stop` | Soft stop at the next tool call. |
+| `agent.endSession` | End a terminal session. |
+| `agent.finish` | Close a Helm-run agent's conversation. |
+| `agent.takeOver` | End a terminal session and resume it as a Helm-run agent. |
+| `events.subscribe` | Stream events, replaying from a sequence number. |
+| `event` | Notification carrying one event. |
+| `approvals.list` | List pending approvals. |
+| `approval.respond` | Answer an approval; the first answer wins. |
+| `worktree.remove` | Remove an agent's worktree. |
+| `hook.report` | Used by `helm hook` to report a Claude Code hook event. |
+| `settings.get` / `settings.set` | Read or change daemon settings. |
+
 ## Platform support
 
 macOS and Linux are supported. Windows is experimental and not tested in CI: pass `helmd --claude-bin <path-to-claude.exe>`.

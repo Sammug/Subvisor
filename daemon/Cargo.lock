@@ -717,6 +717,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "helm-adapters",
  "helm-client",
  "helm-protocol",
  "serde_json",

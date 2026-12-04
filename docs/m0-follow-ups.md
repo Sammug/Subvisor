@@ -1,14 +1,11 @@
 # M0 follow-ups
 
-Known issues left after M0 (the walking skeleton). None blocks colleagues from using Helm. Each one was found during review and deliberately deferred. Ordered by what to do first.
+Known issues left after M0 (items fixed during M1a were removed) (the walking skeleton). None blocks colleagues from using Helm. Each one was found during review and deliberately deferred. Ordered by what to do first.
 
 ## Do first
 
-- **Flaky-prone test:** `cancel_kills_process_group` uses a fixture that ends with a `result` line, so the post-result deadline (500 ms) can beat the cancel on a slow CI runner. Switch it to `no_result.jsonl`.
 - **Unbounded wait:** if Claude Code closes stdout without a `result` line but keeps running, `child.wait()` has no bound. `helm kill` and daemon shutdown still recover it.
 - **`helm run` output order:** the trailing newline goes to stdout *after* the final state line goes to stderr, so the two are glued together in a terminal. Write the newline before any stderr line once text has been streamed.
-- **Supervisor timeout path:** a kill timeout aborts the *outer* agent task. That can drop an in-flight terminal publish, and the inner adapter isn't awaited. Abort only the inner task, and keep a clonable `AbortHandle` in the entry so later kills can abort if the first kill's future is dropped.
-- **Shutdown racing dispatch:** an agent is registered as `created` before that event is persisted, so a `killed` event can land before `created`. A `shutting_down` flag should reject new dispatches.
 - **Post-lock liveness probe:** a stale `daemon.json` whose port is now used by an unrelated process makes helmd refuse to start. The lock is authoritative, so drop the probe or check pid liveness.
 
 ## Docs
@@ -32,7 +29,6 @@ Known issues left after M0 (the walking skeleton). None blocks colleagues from u
   - No `rerun-if-changed` on migrations.
   - A pre-existing 0644 db keeps 0644 sidecars until the post-migrate chmod.
 - **Server:**
-  - `agent.kill` and `task.dispatch` are awaited inside the connection's reader loop (up to about 13 s).
   - A replacing `events.subscribe` can still deliver already-queued old notifications after its response.
   - Serialization failures send `params: null`.
 - **Client and CLI:**

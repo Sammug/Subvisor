@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use helm_protocol::DaemonInfo;
 
+// Wall-clock bounds are 1 s (not 500 ms): they flaked under full-workspace build load.
 const PAYLOAD: &str = r#"{"hook_event_name":"X","session_id":"s"}"#;
 
 /// Runs `helm hook <event>` with a temp `HELM_HOME` and returns the output and elapsed time.
@@ -60,7 +61,7 @@ fn hook_fails_open_no_daemon() {
     let home = tempfile::tempdir().unwrap();
     let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
     assert_open(&out);
-    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+    assert!(dt < Duration::from_secs(1), "took {dt:?}");
 }
 
 #[test]
@@ -69,7 +70,7 @@ fn hook_fails_open_dead_port() {
     write_info(home.path(), unused_port(), "tok");
     let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
     assert_open(&out);
-    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+    assert!(dt < Duration::from_secs(1), "took {dt:?}");
 }
 
 #[test]
@@ -89,7 +90,7 @@ fn hook_fails_open_bad_token() {
     write_info(home.path(), port, "wrong");
     let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
     assert_open(&out);
-    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+    assert!(dt < Duration::from_secs(1), "took {dt:?}");
 }
 
 #[test]

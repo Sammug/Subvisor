@@ -2,6 +2,7 @@
 
 mod format;
 mod hook;
+mod hooks_cmd;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -55,10 +56,35 @@ enum Command {
     },
     /// Kill an agent.
     Kill { agent: String },
-    /// Hook entrypoint invoked by CLI agents (e.g. Claude Code hooks).
-    Hook {
-        /// Hook event name, e.g. PermissionRequest.
-        event: String,
+    /// Manage Helm's Claude Code hooks for terminal sessions.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// Register the Helm plugin with Claude Code.
+    Install {
+        /// Path to the `claude` binary.
+        #[arg(long)]
+        claude_bin: Option<PathBuf>,
+    },
+    /// Remove the Helm plugin from Claude Code.
+    Uninstall {
+        /// Path to the `claude` binary.
+        #[arg(long)]
+        claude_bin: Option<PathBuf>,
+    },
+    /// Report whether the hooks are installed and working.
+    Status {
+        /// Path to the `claude` binary.
+        #[arg(long)]
+        claude_bin: Option<PathBuf>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -75,7 +101,19 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Start => return unimplemented_cmd("start"),
         Command::Stop => return unimplemented_cmd("stop"),
-        Command::Hook { event } => return hook::run(&home, &event).await,
+        Command::Hooks { action } => {
+            return match action {
+                HooksAction::Install { claude_bin } => {
+                    hooks_cmd::install(&home, claude_bin.as_deref())
+                }
+                HooksAction::Uninstall { claude_bin } => {
+                    hooks_cmd::uninstall(claude_bin.as_deref())
+                }
+                HooksAction::Status { claude_bin, json } => {
+                    hooks_cmd::status(&home, claude_bin.as_deref(), json)
+                }
+            };
+        }
         Command::Run {
             prompt,
             provider,
