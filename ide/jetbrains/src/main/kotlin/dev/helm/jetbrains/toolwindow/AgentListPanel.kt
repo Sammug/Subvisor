@@ -103,12 +103,12 @@ internal class AgentListPanel(
         scope.launch {
             while (true) {
                 delay(TICK)
-                hooks.refreshIfStale()
                 tick.value++
             }
         }
         scope.launch {
-            hooks.refreshIfStale()
+            // `helm hooks status` runs `claude`: app-wide and rate-limited, never on the tick (see HooksManager).
+            hooks.refreshIfStale(HooksManager.SHOWN_MAX_AGE)
             hooks.cached.collect { tick.value++ }
         }
         scope.launch(Dispatchers.IO) {

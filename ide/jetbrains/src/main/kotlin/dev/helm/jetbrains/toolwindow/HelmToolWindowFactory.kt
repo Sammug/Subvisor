@@ -16,11 +16,13 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.content.ContentFactory
 import com.intellij.util.ui.JBUI
 import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.hooks.HooksManager
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import java.awt.BorderLayout
@@ -61,6 +63,13 @@ internal fun showAgent(project: Project, agentId: String) {
     val window = ToolWindowManager.getInstance(project).getToolWindow(HelmToolWindowFactory.ID) ?: return
     // The content is created on first activation; select once it exists.
     window.activate { project.service<HelmToolWindowHost>().panel?.select(agentId) }
+}
+
+/** Refreshes the terminal-hooks status (for the list's "Connect…" hint) when the Helm tool window is shown. */
+internal class HelmToolWindowShownListener : ToolWindowManagerListener {
+    override fun toolWindowShown(toolWindow: ToolWindow) {
+        if (toolWindow.id == HelmToolWindowFactory.ID) service<HooksManager>().refreshIfStale(HooksManager.SHOWN_MAX_AGE)
+    }
 }
 
 /** Project-level coroutine scope (injected by the platform); the tool window's scope is a child of it. */

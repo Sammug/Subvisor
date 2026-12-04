@@ -3,7 +3,9 @@ package dev.helm.jetbrains.hooks
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -30,6 +32,37 @@ class HooksManagerTest {
 
     private fun manager(helmd: String, onPath: File? = null, timeout: Duration = 20.seconds) =
         HooksManager(scope, helmdSetting = { helmd }, findOnPath = { onPath }, timeout = timeout)
+
+    /** A fake `helm` that logs each call's subcommand to [log] and reports installed hooks. */
+    private fun countingHelm(log: File): File = fakeHelm(
+        """echo "${'$'}2" >> '${log.path}'; [ "${'$'}2" = status ] && echo '{"helmPathOk":true,"installed":true}'; exit 0""",
+    )
+
+    /** `helm hooks status` runs `claude plugin list`: a menu opening now and then doesn't run it more than every 5 min. */
+    @Test
+    fun menu_refresh_runs_helm_at_most_once_per_max_age() = runBlocking {
+        val log = File(tmp.root, "calls.log")
+        val m = manager(countingHelm(log).path)
+        repeat(4) {
+            m.refreshIfStale() // the menu's update()
+            delay(1100)
+        }
+        assertEquals(listOf("status"), log.readLines())
+        assertTrue(m.cached.value!!.installed)
+        m.refreshIfStale(Duration.ZERO) // e.g. the tool window shown, with a shorter max age
+        withTimeout(5.seconds) { while (log.readLines().size < 2) delay(50) }
+    }
+
+    /** Install refreshes the status itself; a menu opening right after doesn't run `helm` again. */
+    @Test
+    fun install_counts_as_a_refresh() = runBlocking {
+        val log = File(tmp.root, "calls.log")
+        val m = manager(countingHelm(log).path)
+        assertTrue(m.install().isSuccess)
+        m.refreshIfStale()
+        delay(500)
+        assertEquals(listOf("install", "status"), log.readLines())
+    }
 
     @Test
     fun parses_status_json() = runBlocking {

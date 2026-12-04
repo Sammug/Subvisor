@@ -32,6 +32,11 @@
                     factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
     </extensions>
 
+    <projectListeners>
+        <listener class="dev.helm.jetbrains.toolwindow.HelmToolWindowShownListener"
+                  topic="com.intellij.openapi.wm.ex.ToolWindowManagerListener"/>
+    </projectListeners>
+
     <applicationListeners>
         <listener class="dev.helm.jetbrains.approvals.ApprovalProjectListener"
                   topic="com.intellij.openapi.project.ProjectManagerListener"/>

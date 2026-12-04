@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /** Output of `helm hooks status --json`. */
@@ -42,6 +43,10 @@ fun manualCommands(output: String): String =
  * Connects or disconnects terminal Claude Code sessions by running `helm hooks install|uninstall|status`.
  * Processes run on `Dispatchers.IO`, never on the EDT. The last status is cached in [cached] so menu `update()`
  * methods never block; [refreshIfStale] refreshes it asynchronously.
+ *
+ * `helm hooks status` runs `claude plugin list`, so it is refreshed sparingly and once for the whole application:
+ * when the Helm tool window is shown ([SHOWN_MAX_AGE]), when the Helm menu opens ([MENU_MAX_AGE]), and after
+ * install/uninstall (always). Never on a timer.
  */
 @Service(Service.Level.APP)
 class HooksManager internal constructor(
@@ -71,6 +76,7 @@ class HooksManager internal constructor(
 
     /** `helm hooks status --json`, or null when `helm` is missing or its output can't be read. */
     suspend fun status(): HooksStatus? {
+        lastRefresh = System.nanoTime()
         val r = run(listOf("status", "--json"), STATUS_TIMEOUT) ?: return setCached(null)
         if (r.exitCode != 0) return setCached(null)
         val parsed = try {
@@ -111,8 +117,11 @@ class HooksManager internal constructor(
         return result
     }
 
-    /** Refreshes [cached] in the background unless that was done within [maxAge]. Cheap; safe from `update()`. */
-    fun refreshIfStale(maxAge: Duration = 3.seconds) {
+    /**
+     * Refreshes [cached] in the background unless a refresh is running or one started within [maxAge]. Cheap; safe
+     * from `update()`.
+     */
+    fun refreshIfStale(maxAge: Duration = MENU_MAX_AGE) {
         val now = System.nanoTime()
         if (refreshing || (lastRefresh != 0L && now - lastRefresh < maxAge.inWholeNanoseconds)) return
         refreshing = true
@@ -159,5 +168,11 @@ class HooksManager internal constructor(
         private val LOG = logger<HooksManager>()
         internal val INSTALL_TIMEOUT = 60.seconds
         private val STATUS_TIMEOUT = 20.seconds
+
+        /** Max age of [cached] when the Helm menu opens. */
+        val MENU_MAX_AGE = 5.minutes
+
+        /** Max age of [cached] when the Helm tool window is shown (also its first creation). */
+        val SHOWN_MAX_AGE = 30.seconds
     }
 }
