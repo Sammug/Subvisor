@@ -46,9 +46,10 @@ sealed interface CardStatus {
 
 /**
  * A card. [inputReady]: the approval's raw input has arrived from `approvals.list` (or the gate expired); until then
- * the card shows the redacted event copy and cannot be approved (it can be rejected).
+ * the card shows the redacted event copy and cannot be approved (it can be rejected). [inputMasked]: the gate
+ * expired but the input shown is still the redacted copy.
  */
-data class CardModel(val approval: Approval, val status: CardStatus, val inputReady: Boolean = true) {
+data class CardModel(val approval: Approval, val status: CardStatus, val inputReady: Boolean = true, val inputMasked: Boolean = false) {
     val actionable: Boolean get() = status == CardStatus.Pending || status is CardStatus.Failed
     val canApprove: Boolean get() = actionable && inputReady
 }
@@ -107,9 +108,10 @@ class ApprovalCards internal constructor(
     val cards: StateFlow<List<CardModel>> = combine(approvals, local, redacted, gateExpired) { pending, overrides, _, _ ->
         val shown = pending.values.mapNotNull { a ->
             val ready = inputReady(a.approvalId)
+            val masked = ready && a.approvalId in redacted.value
             when (val o = overrides[a.approvalId]) {
-                null -> CardModel(a, CardStatus.Pending, ready)
-                is Local.Shown -> CardModel(a, o.status, ready)
+                null -> CardModel(a, CardStatus.Pending, ready, masked)
+                is Local.Shown -> CardModel(a, o.status, ready, masked)
                 Local.Dismissed -> null
             }
         }

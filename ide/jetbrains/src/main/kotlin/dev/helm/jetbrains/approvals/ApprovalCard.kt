@@ -113,6 +113,10 @@ internal class ApprovalCard(
     }
     private val rawPane = JBScrollPane(raw).apply { isVisible = false }
     private val status = JBLabel()
+    internal val maskedNote = JBLabel(HelmBundle.message("approval.card.maskedInput")).apply {
+        foreground = UIUtil.getContextHelpForeground()
+        isVisible = false
+    }
 
     private val viewDiff = JButton(HelmBundle.message("approval.card.viewDiff")).apply {
         isVisible = false
@@ -129,7 +133,7 @@ internal class ApprovalCard(
         val text = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             isOpaque = false
-            listOf(title, target, detail, reason, rawPane).forEach {
+            listOf(title, target, detail, maskedNote, reason, rawPane).forEach {
                 it.alignmentX = JComponent.LEFT_ALIGNMENT
                 add(it)
             }
@@ -157,6 +161,7 @@ internal class ApprovalCard(
         target.toolTipText = t.target.takeIf { it.isNotEmpty() }
         detail.text = t.detail.orEmpty()
         detail.isVisible = !t.detail.isNullOrEmpty()
+        maskedNote.isVisible = m.inputMasked
         renderStatus()
         if (reload) refreshPreview()
     }

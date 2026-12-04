@@ -243,10 +243,17 @@ class ApprovalCardTest {
     fun approve_allowed_after_input_gate(): Unit = runBlocking {
         // approvals.list never upgrades it (e.g. the refresh failed): Approve is allowed after the gate.
         val approvals = MutableStateFlow(mapOf("ap_1" to approval("ap_1")))
-        val cards = ApprovalCards(scope, approvals, MutableStateFlow(setOf("ap_1")), inputGate = 200.milliseconds) {}
-        assertEquals(false, awaitCards(cards) { it.size == 1 }.single().inputReady)
-        awaitCards(cards) { it.singleOrNull()?.inputReady == true }
-        assertEquals(RespondOutcome.Sent, cards.respond("ap_1", ApprovalDecision.Allow))
+        val redacted = MutableStateFlow(setOf("ap_1"))
+        val gated = ApprovalCards(scope, approvals, redacted, inputGate = 200.milliseconds) {}
+        val before = awaitCards(gated) { it.size == 1 }.single()
+        assertEquals(false, before.inputReady)
+        assertEquals("not shown as masked until the gate passes", false, before.inputMasked)
+        // After the gate, Approve is possible, and the card says it is showing the masked copy.
+        awaitCards(gated) { it.singleOrNull()?.let { c -> c.inputReady && c.inputMasked } == true }
+        // The raw input arrives: no longer masked.
+        redacted.value = emptySet()
+        awaitCards(gated) { it.singleOrNull()?.let { c -> c.inputReady && !c.inputMasked } == true }
+        assertEquals(RespondOutcome.Sent, gated.respond("ap_1", ApprovalDecision.Allow))
     }
 
     @Test

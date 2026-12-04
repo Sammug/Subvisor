@@ -72,6 +72,14 @@ class ApprovalCardUiTest : BasePlatformTestCase() {
         assertFalse(card.reject.isEnabled)
     }
 
+    fun testMaskedInputNote() {
+        val card = card(CardModel(approval, CardStatus.Pending, inputReady = true, inputMasked = true))
+        assertTrue(card.maskedNote.isVisible)
+        assertEquals("Showing masked input — the full input hasn't arrived", card.maskedNote.text)
+        card.update(CardModel(approval, CardStatus.Pending), "Agent", null)
+        assertFalse(card.maskedNote.isVisible)
+    }
+
     fun testApproveDisabledUntilRawInput() {
         val card = card(CardModel(approval, CardStatus.Pending, inputReady = false))
         assertFalse(card.approve.isEnabled)

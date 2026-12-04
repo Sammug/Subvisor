@@ -25,6 +25,11 @@
                     factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
     </extensions>
 
+    <applicationListeners>
+        <listener class="dev.helm.jetbrains.approvals.ApprovalProjectListener"
+                  topic="com.intellij.openapi.project.ProjectManagerListener"/>
+    </applicationListeners>
+
     <actions>
         <group id="Helm.Menu" popup="true">
             <action id="Helm.Start" class="dev.helm.jetbrains.ui.StartHelmAction"/>

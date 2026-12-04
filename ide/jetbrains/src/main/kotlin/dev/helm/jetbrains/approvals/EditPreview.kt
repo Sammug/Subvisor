@@ -41,9 +41,9 @@ object EditPreview {
     fun proposed(toolName: String, input: JsonObject, current: String?): PreviewResult {
         if (toolName !in TOOLS) return PreviewResult.Raw("")
         val path = input.str("file_path") ?: return PreviewResult.Raw("")
-        val before = current?.replace("\r\n", "\n")
+        val before = current?.let(::lf)
         val after = when (toolName) {
-            "Write" -> input.str("content") ?: return PreviewResult.Raw("")
+            "Write" -> input.str("content")?.let(::lf) ?: return PreviewResult.Raw("")
             "Edit" -> applyEdit(before, input).let { it as? Applied.Ok ?: return it.raw() }.text
             else -> {
                 val edits = input["edits"] as? JsonArray ?: return PreviewResult.Raw("")
@@ -74,8 +74,8 @@ object EditPreview {
 
     /** [edit] applied to [text] (null: no file). */
     private fun applyEdit(text: String?, edit: JsonObject): Applied {
-        val old = edit.str("old_string") ?: return Applied.Malformed
-        val new = edit.str("new_string") ?: return Applied.Malformed
+        val old = edit.str("old_string")?.let(::lf) ?: return Applied.Malformed
+        val new = edit.str("new_string")?.let(::lf) ?: return Applied.Malformed
         // An empty old_string creates the file (Claude Code refuses it on a file with content).
         if (old.isEmpty()) return if (text.isNullOrEmpty()) Applied.Ok(new) else Applied.Failed(NOT_FOUND)
         val first = text?.indexOf(old) ?: -1
@@ -84,6 +84,9 @@ object EditPreview {
         if (text.indexOf(old, first + old.length) >= 0) return Applied.Failed(NOT_UNIQUE)
         return Applied.Ok(text.replaceRange(first, first + old.length, new))
     }
+
+    /** `\r\n` as `\n`, the same for the file and the edits' text. */
+    private fun lf(s: String) = s.replace("\r\n", "\n")
 
     private const val NOT_FOUND = "approval.preview.notFound"
     private const val NOT_UNIQUE = "approval.preview.notUnique"

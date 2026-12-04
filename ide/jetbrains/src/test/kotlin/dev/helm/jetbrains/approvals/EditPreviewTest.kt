@@ -49,6 +49,8 @@ class EditPreviewTest {
         // old_string comes with \n line breaks; the file on disk may have \r\n.
         val r = EditPreview.proposed("Edit", edit("a\nb", "a\nc"), "a\r\nb\r\n")
         assertEquals(Diff("a\nb\n", "a\nc\n", "/repo/A.kt"), r)
+        // old_string / new_string with \r\n too.
+        assertEquals(Diff("a\nb\n", "a\nc\n", "/repo/A.kt"), EditPreview.proposed("Edit", edit("a\r\nb", "a\r\nc"), "a\r\nb\r\n"))
     }
 
     @Test

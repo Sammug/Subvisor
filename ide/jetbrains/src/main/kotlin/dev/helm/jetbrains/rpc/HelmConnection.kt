@@ -252,7 +252,8 @@ class HelmConnection internal constructor(
                 val afterSeq = fold.withLock { applySnapshot(list, pending, s) }
 
                 launch { for (ignored in s.refreshAgents) refresh { completeAgents(client) } }
-                launch { for (ignored in s.refreshApprovals) refresh { upgradeApprovals(client) } }
+                // A failed upgrade is retried (the redacted copy would otherwise stay until the next approval event).
+                launch { for (ignored in s.refreshApprovals) retryWithBackoff(UPGRADE_RETRIES) { upgradeApprovals(client) } }
                 // Collecting before subscribing: the client's event flow doesn't replay.
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     client.events.collect { ev ->
@@ -460,6 +461,7 @@ class HelmConnection internal constructor(
         private val POLL_INTERVAL = 2.seconds
         private val EVENTS_RETRY = 1.seconds
         private const val LIVE_EVENTS_BUFFER = 256
+        private val UPGRADE_RETRIES = listOf(1.seconds, 2.seconds, 4.seconds)
         private const val PROTOCOL = 1L
         private const val TERMINAL_PREFIX = "term_"
         private val EMPTY = JsonObject(emptyMap())
