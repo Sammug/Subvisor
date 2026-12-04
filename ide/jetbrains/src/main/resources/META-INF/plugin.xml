@@ -12,4 +12,27 @@
     <depends optional="true" config-file="helm-git.xml">Git4Idea</depends>
 
     <resource-bundle>messages.HelmBundle</resource-bundle>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <notificationGroup id="Helm" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group"/>
+        <statusBarWidgetFactory id="dev.helm.jetbrains.status" implementation="dev.helm.jetbrains.ui.HelmStatusBarWidgetFactory"/>
+        <applicationConfigurable parentId="tools" instance="dev.helm.jetbrains.settings.HelmConfigurable"
+                                 id="dev.helm.jetbrains.settings" bundle="messages.HelmBundle" key="settings.display"/>
+        <postStartupActivity implementation="dev.helm.jetbrains.daemon.HelmStartupActivity"/>
+    </extensions>
+
+    <actions>
+        <group id="Helm.Menu" text="Helm" popup="true">
+            <action id="Helm.Start" class="dev.helm.jetbrains.ui.StartHelmAction" text="Start Helm"/>
+            <action id="Helm.Stop" class="dev.helm.jetbrains.ui.StopHelmAction" text="Stop Helm"/>
+            <action id="Helm.Open" class="dev.helm.jetbrains.ui.OpenHelmAction" text="Open Helm"/>
+            <separator/>
+            <!-- Wired in Task 7. -->
+            <action id="Helm.ConnectTerminal" class="dev.helm.jetbrains.ui.ConnectTerminalSessionsAction"
+                    text="Connect terminal sessions…"/>
+            <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"
+                    text="Disconnect terminal sessions"/>
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </group>
+    </actions>
 </idea-plugin>
