@@ -142,7 +142,7 @@ internal class AgentListPanel(
 
     /**
      * Selects [agentId] now, or as soon as it shows up (a new agent from Take over is listed a moment later). It is
-     * listed from now on whatever the project filter, also if "Clear finished" hid it.
+     * listed from now on whatever the project filter, until a later "Clear Finished" (un-hidden if one hid it).
      */
     fun select(agentId: String) {
         if (pinned.add(agentId) or hidden.remove(agentId)) tick.value++
@@ -183,6 +183,7 @@ internal class AgentListPanel(
             }
         }
         hidden.retainAll(agents.keys)
+        pinned.retainAll(agents.keys)
         val visible = visibleAgents(agents.values, v.bases, v.showAll, hidden, v.repoRoots, pinned)
         outside = if (v.showAll) emptySet() else visible.filter { !inThisProject(it, v.bases, v.repoRoots) }.map { it.agentId }.toSet()
         if (visible != model.items) {
@@ -313,9 +314,9 @@ internal fun inThisProject(a: AgentSummary, bases: List<String>, repoRoots: List
 }
 
 /**
- * The agents to list, sorted: those [inThisProject] (or all, with [showAll]) that are not [hidden], plus, whatever
- * the filter, every agent with a pending approval (its card must be reachable) and every [pinned] one (picked by
- * *Review*, *Send to Helm…* or Take over).
+ * The agents to list, sorted: those not [hidden] ("Clear Finished") that are [inThisProject] (or all, with
+ * [showAll]), plus, whatever the filter, every agent with a pending approval (its card must be reachable) and every
+ * [pinned] one (picked by *Review*, *Send to Helm…* or Take over; picking one un-hides it).
  */
 internal fun visibleAgents(
     agents: Collection<AgentSummary>,
@@ -326,8 +327,8 @@ internal fun visibleAgents(
     pinned: Set<String> = emptySet(),
 ): List<AgentSummary> = sortAgents(
     agents.filter { a ->
-        a.agentId in pinned ||
-            (a.agentId !in hidden && (showAll || a.pendingApprovals > 0 || inThisProject(a, bases, repoRoots)))
+        a.agentId !in hidden &&
+            (a.agentId in pinned || showAll || a.pendingApprovals > 0 || inThisProject(a, bases, repoRoots))
     },
 )
 

@@ -32,12 +32,12 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 
 - The list shows this project's agents: those whose `cwd` or repository root is under the project directory, or whose repository root is the project's git repository root (as Git4Idea reports it). **Show agents from all projects** (Settings | Tools | Helm) lists every agent.
 - Whatever the filter, an agent with a pending approval is listed, and so is any agent opened from an approval balloon's **Review**, after *Send to Helm…* or after Take over. Rows outside this project are marked "other project".
-- **Clear Finished** hides finished agents in this window only.
+- **Clear Finished** hides finished agents in this window only, also ones picked by Review or *Send to Helm…*; picking a hidden agent again shows it.
 
 ## Worktrees
 
 - *Send to Helm…* with **Isolate in a git worktree** makes the daemon create `<repo>/.helm/worktrees/<agentId>` on a branch `helm/<agentId>` (`.helm/` is added to the repository's `.git/info/exclude`, not to `.gitignore`).
-- The plugin excludes `<repo>/.helm` from indexing (a `directoryIndexExcludePolicy`), so worktrees don't double the indexes and search results. The repository is the nearest directory with `.git` at or above the project directory.
+- The plugin excludes `<repo>/.helm/worktrees` from indexing (a `directoryIndexExcludePolicy`), so worktrees don't double the indexes and search results. Only that directory: `.helm/` is also another tool's name (werf keeps its chart in `.helm/`), so the rest of it stays indexed. The repository is the nearest directory with `.git` at or above the project directory.
 - **Projects in a subdirectory of the repository** (for example the repository root is `~/src/mono` and the Android Studio project is `~/src/mono/app`): the dispatch `cwd` is the project directory, and the daemon runs a worktree agent at the same place inside its worktree (`<repo>/.helm/worktrees/<agentId>/app`). The context's `File:` path is relative to the dispatch `cwd`, so it names the worktree's copy of the file. Such agents are listed through the repository-root match above, since their `cwd` is outside the project directory.
 - Remove a finished agent's worktree with **Remove Worktree…** (its branch is kept).
 

@@ -48,3 +48,4 @@ Known issues left after M0 (items fixed during M1a were removed) (the walking sk
   - The after-normal-exit group-kill test doesn't reach its path.
   - Several coverage gaps are listed in the review notes.
 - **Platforms:** Windows can't find `claude` without `--claude-bin` and is not tested in CI. Job Objects are not used.
+- **`.helm/` name collision (M1b):** worktrees live in `<repo>/.helm/worktrees`, and `helm-worktree` adds `.helm/` to the repository's `.git/info/exclude`. `.helm/` is also werf's chart directory, so in such a repository the chart becomes git-ignored for new files (tracked files are unaffected). The plugin already excludes only `.helm/worktrees` from indexing; the daemon should exclude `.helm/worktrees/` instead of `.helm/` (or move worktrees to a less common name).

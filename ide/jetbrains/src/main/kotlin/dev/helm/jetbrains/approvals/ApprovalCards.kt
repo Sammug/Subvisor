@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** Where a card is in answering its approval. Only [Pending] and [Failed] cards can be answered. */
 sealed interface CardStatus {
@@ -143,7 +144,11 @@ class ApprovalCards internal constructor(
         (shown + brief).sortedWith(compareBy({ requestedAt(it.approval) }, { it.approval.approvalId }))
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    /** Approvals seen pending, so a card can still be shown once [approvals] dropped one (bounded). */
+    /**
+     * Approvals seen pending, so the answer-in-terminal card can still be shown once [approvals] dropped one: only
+     * their card text ([slim]), each forgotten when its `approval.resolved` arrives (bounded, for those that never
+     * get one, e.g. dropped with a lost connection).
+     */
     private val seen = object : LinkedHashMap<String, Approval>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Approval>) = size > MAX_OVERRIDES
     }
@@ -155,7 +160,7 @@ class ApprovalCards internal constructor(
 
     init {
         scope.launch {
-            approvals.collect { m -> synchronized(seen) { seen.putAll(m) } }
+            approvals.collect { m -> synchronized(seen) { for ((id, a) in m) if (id !in seen) seen[id] = slim(a) } }
         }
         scope.launch {
             // Never suspends per event (liveEvents drops the oldest for a slow collector).
@@ -221,12 +226,26 @@ class ApprovalCards internal constructor(
     private fun onResolved(ev: Event) {
         val p = ev.payload as? JsonObject
         val id = p.str("approvalId") ?: return
+        val kept = synchronized(seen) { seen.remove(id) }
         if (p.str("by") != ApprovalResolver.TimedOut.value) return
-        val approval = approvals.value[id] ?: synchronized(seen) { seen[id] } ?: return
+        val approval = kept ?: approvals.value[id]?.let(::slim) ?: return
         if (approval.origin != AgentOrigin.Terminal) return
         synchronized(timedOut) { timedOut[id] = Unit }
         if (local.value[id] == Local.Dismissed) return
         show(approval, CardStatus.AnswerInTerminal, terminalLinger)
+    }
+
+    /** What is remembered of approvals for the answer-in-terminal status (tests). */
+    internal fun retained(): Map<String, Approval> = synchronized(seen) { LinkedHashMap(seen) }
+
+    /** [a] with only what its card text shows ([cardText]): never a `Write`'s content or an edit's strings. */
+    private fun slim(a: Approval): Approval {
+        val input = a.toolInput as? JsonObject ?: return a.copy(toolInput = null)
+        val kept = input.filterKeys { it in CARD_KEYS }.mapValues { (_, v) ->
+            val s = (v as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (s != null && s.length > SLIM_MAX) JsonPrimitive(s.take(SLIM_MAX - 1) + "…") else v
+        }
+        return a.copy(toolInput = JsonObject(kept))
     }
 
     private fun isTimedOut(id: String) = synchronized(timedOut) { id in timedOut }
@@ -274,6 +293,10 @@ class ApprovalCards internal constructor(
         private val DEFAULT_LINGER = 2.seconds
         private const val MAX_OVERRIDES = 1000
         private val DEFAULT_INPUT_GATE = 1.seconds
+
+        /** The `toolInput` keys [cardText] shows. */
+        private val CARD_KEYS = setOf("command", "description", "file_path", "notebook_path")
+        private const val SLIM_MAX = 1000
 
         /** Long enough to be read by someone who looks over after the timeout. */
         private val DEFAULT_TERMINAL_LINGER = 10.seconds

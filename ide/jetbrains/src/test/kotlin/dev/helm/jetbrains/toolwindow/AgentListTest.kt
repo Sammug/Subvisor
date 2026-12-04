@@ -97,9 +97,9 @@ class AgentListTest {
             listOf("asking", "picked"),
             visibleAgents(listOf(asking, picked, out), base, false, emptySet(), pinned = setOf("picked")).map { it.agentId },
         )
-        // Picked again after "Clear finished" hid it: listed.
+        // "Clear Finished" hides a picked agent too (select() un-hides it again, by removing it from `hidden`).
         assertEquals(
-            listOf("picked"),
+            emptyList<String>(),
             visibleAgents(listOf(picked), base, false, hidden = setOf("picked"), pinned = setOf("picked")).map { it.agentId },
         )
         assertFalse(inThisProject(asking, base, emptyList()))

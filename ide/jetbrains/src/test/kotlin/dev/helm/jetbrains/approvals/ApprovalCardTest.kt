@@ -5,6 +5,7 @@ import dev.helm.jetbrains.rpc.NotConnected
 import dev.helm.jetbrains.rpc.RpcException
 import dev.helm.jetbrains.rpc.TestDaemon
 import dev.helm.jetbrains.rpc.call
+import dev.helm.jetbrains.toolwindow.str
 import dev.helm.jetbrains.rpc.request
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.Approval
@@ -191,6 +192,35 @@ class ApprovalCardTest {
         assertEquals("ap_t", shown.single().approval.approvalId)
         assertEquals(RespondOutcome.Ignored, cards.respond("ap_t", ApprovalDecision.Allow))
         awaitCards(cards) { it.isEmpty() }
+    }
+
+    /**
+     * What is remembered of approvals for that status is small (no `Write` content) and forgotten once each is
+     * resolved, whoever resolved it.
+     */
+    @Test
+    fun resolved_approvals_are_not_retained(): Unit = runBlocking {
+        val content = "x".repeat(100_000)
+        val write = approval("ap_w", "Write", buildJsonObject {
+            put("file_path", "/p/A.kt")
+            put("content", content)
+        }).copy(origin = AgentOrigin.Terminal)
+        val approvals = MutableStateFlow(mapOf("ap_w" to write, "ap_h" to approval("ap_h")))
+        val resolved = MutableSharedFlow<Event>(extraBufferCapacity = 16)
+        val cards = ApprovalCards(scope, approvals, linger = 300.milliseconds, resolutions = resolved, terminalLinger = 300.milliseconds) {}
+        awaitCards(cards) { it.size == 2 }
+        withTimeout(5.seconds) { while (cards.retained().size < 2) delay(20) }
+        val kept = cards.retained().getValue("ap_w")
+        assertEquals("/p/A.kt", (kept.toolInput as JsonObject).str("file_path"))
+        assertNull("no file content kept", (kept.toolInput as JsonObject)["content"])
+
+        approvals.value = emptyMap()
+        resolved.emit(resolvedEvent("ap_h", "client"))
+        resolved.emit(resolvedEvent("ap_w", "timedOut"))
+        // The timed-out terminal one still gets its status, from what was kept.
+        val shown = awaitCards(cards) { it.singleOrNull()?.status == CardStatus.AnswerInTerminal }
+        assertEquals("/p/A.kt", cardText(shown.single().approval, "x").target)
+        withTimeout(5.seconds) { while (cards.retained().isNotEmpty()) delay(20) }
     }
 
     /** A late click on it: `APPROVAL_RESOLVED` reads "answer in the terminal", not "Already answered". */

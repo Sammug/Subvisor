@@ -14,12 +14,14 @@ class WorktreesExcludePolicyTest : BasePlatformTestCase() {
         val root = myFixture.tempDirFixture.findOrCreateDir(".")
         val source = myFixture.tempDirFixture.createFile("app/Main.kt", "class Main")
         val copy = myFixture.tempDirFixture.createFile(".helm/worktrees/ag_1/app/Main.kt", "class Main")
+        val chart = myFixture.tempDirFixture.createFile(".helm/templates/deployment.yaml", "kind: Deployment")
         runWriteAction { root.createChildDirectory(this, ".git") }
 
         val policy = project.extensionArea
             .getExtensionPoint<DirectoryIndexExcludePolicy>("com.intellij.directoryIndexExcludePolicy")
             .extensionList.filterIsInstance<HelmWorktreesExcludePolicy>().single()
-        assertEquals(listOf(root.url + "/.helm"), policy.excludeUrlsForProject.toList())
+        // Only the worktrees: `.helm/` may be someone else's directory too (e.g. werf's charts).
+        assertEquals(listOf(root.url + "/.helm/worktrees"), policy.excludeUrlsForProject.toList())
 
         runWriteAction {
             ProjectRootManagerEx.getInstanceEx(project).makeRootsChange(EmptyRunnable.getInstance(), RootsChangeRescanningInfo.TOTAL_RESCAN)
@@ -27,6 +29,7 @@ class WorktreesExcludePolicyTest : BasePlatformTestCase() {
         val index = ProjectFileIndex.getInstance(project)
         assertTrue(index.isExcluded(copy))
         assertFalse(index.isExcluded(source))
+        assertFalse(index.isExcluded(chart))
     }
 
     fun test_nothing_excluded_outside_a_repository() {
