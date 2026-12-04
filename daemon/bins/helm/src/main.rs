@@ -135,7 +135,8 @@ async fn run(
             cwd: cwd.to_string_lossy().into_owned(),
             context: None,
             worktree: false,
-            finish_after_first_result: false,
+            // One prompt, one result: the daemon closes the conversation after it.
+            finish_after_first_result: true,
             resume_session_id: None,
         })
         .await?;

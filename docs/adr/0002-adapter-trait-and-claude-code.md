@@ -9,7 +9,9 @@ Helm drives several kinds of agent backends. Some are plain model APIs where Hel
 
 ## Decision
 
-**The trait.** `helm_adapters::Adapter` has `provider()` and `async run(RunContext) -> Result<(), AdapterError>`. The adapter receives an `EventSink` and emits `session.started`, `message.delta`, `reasoning.delta`, `tool_call.requested`, `tool_call.completed` and `usage`. Cancellation goes through a `CancellationToken`; the adapter returns `Err(Cancelled)` only once the agent has stopped.
+**The trait.** `helm_adapters::Adapter` has `provider()` and `async run(RunContext) -> Result<(), AdapterError>`. The adapter receives an `EventSink` and emits `session.started`, `message.delta`, `reasoning.delta`, `tool_call.requested`, `tool_call.completed`, `usage` and `turn.completed`. Cancellation goes through a `CancellationToken`; the adapter returns `Err(Cancelled)` only once the agent has stopped.
+
+**A run is a conversation** (amended 2026-12-04, M1a). `RunContext.prompt` is the first user message. Later messages arrive on `RunContext.inbox` as `AdapterInput::Message(text)`; `AdapterInput::Finish` (or a closed inbox) means no more messages. With `finish_after_first_result` the adapter behaves as if `Finish` arrived right after the first result (`helm run`). `resume_session_id` continues an existing provider session and `plugin_dir` adds a plugin directory (Helm's hooks). The supervisor derives `running → idle` from `turn.completed` and `idle → running` from a new message; the outcome of the last turn decides `completed` or `failed`.
 
 **Adapters never emit `state`.** The supervisor owns lifecycle state and derives it from the adapter's return value and events.
 
@@ -19,17 +21,23 @@ Helm drives several kinds of agent backends. Some are plain model APIs where Hel
 
 Claude Code is a wrapped adapter.
 
-**Claude Code invocation** (tested against CLI `2.1.332`):
+**Claude Code invocation** (tested against CLI `2.1.332`; amended 2026-12-04 for conversations, ADR-0003 finding 4):
 
 ```
-claude -p --output-format stream-json --verbose --include-partial-messages \
-       --permission-prompts none --session-id <uuid-v4> [--model <m>]
+claude -p --input-format stream-json --output-format stream-json --verbose \
+       --include-partial-messages --permission-prompts none \
+       --session-id <uuid-v4>         # omitted when resuming
+       [--resume <id>] [--model <m>] [--plugin-dir <dir>]
 ```
-The prompt is written to stdin (never argv), then stdin is closed. The working directory is the agent's cwd.
+Every user message (the prompt first) is one stdin line, never argv:
+`{"type":"user","message":{"role":"user","content":<text>}}`. Stdin stays open until `Finish` or cancel; EOF on stdin is the normal end, and the CLI then exits after its last result. The working directory is the agent's cwd.
 
 - `-p`, `--output-format stream-json`, `--verbose`: headless mode with one JSON object per line (stream-json requires `--verbose`).
+- `--input-format stream-json`: user messages arrive as JSON lines on stdin, so one process serves the whole conversation. A message sent mid-turn is queued by the CLI and answered as its own turn.
 - `--include-partial-messages`: emits `stream_event` deltas so output streams token by token.
-- `--session-id`: a fresh UUID so Helm knows the session id up front.
+- `--session-id`: a fresh UUID so Helm knows the session id up front. `--resume <id>` replaces it when continuing a session (take over).
+- `--plugin-dir`: loads Helm's hooks plugin for this launch only (ADR-0003 decision 1).
+- **Environment:** `CLAUDECODE`, every `CLAUDE_CODE_*` variable and `CLAUDE_PID` are removed, and `HELM_AGENT_ID=<agentId>` is set (ADR-0003 decision 5).
 - `--permission-prompts none`: nothing can prompt in a headless run. This stays until Helm-side approvals exist.
 - **No `--bare`:** bare mode skips OAuth/keychain, which breaks company logins.
 - **No bypass flags** (`--dangerously-skip-permissions`, `bypassPermissions`): Helm never silently widens the CLI's permissions.
@@ -40,20 +48,20 @@ The prompt is written to stdin (never argv), then stdin is closed. The working d
 
 | Input | Helm event |
 |---|---|
-| `system/init` | `session.started` (`session_id`, `model`, `cwd`, tool names, `cli_version` from `claude_code_version`, else `--version`) |
+| `system/init` | `session.started` (`session_id`, `model`, `cwd`, tool names, `cli_version` from `claude_code_version`, else `--version`); once per run, although the CLI repeats `init` every turn |
 | `stream_event` `text_delta` | `message.delta` |
 | `stream_event` `thinking_delta` | `reasoning.delta` |
 | `assistant` `tool_use` block | `tool_call.requested` (risk from tool name) |
 | `assistant` text block | ignored (already streamed as deltas) |
 | `user` `tool_result` block | `tool_call.completed` (tool name looked up from the request; output truncated to 2048 chars + `…`) |
-| `result` | `usage` (tokens; `usd` is `0.0`, the CLI's `total_cost_usd` is reported in the payload); outcome `Ok` iff `is_error == false` and `subtype == "success"` |
+| `result` | `usage` (tokens; `usd` is `0.0`, the CLI's `total_cost_usd` is reported in the payload), then `turn.completed {ok, subtype}`; `ok` iff `is_error == false` and `subtype == "success"`. The run's outcome is that of the **last** `result` |
 | other `system` subtypes, `rate_limit_event`, unknown types, non-JSON | ignored (debug log) |
 
 Lines with a non-null `parent_tool_use_id` (subagent traffic) are skipped: M0 shows the main agent only. Risk: `Read|Glob|Grep|LS|TodoWrite` low; `Edit|MultiEdit|Write|NotebookEdit|Bash|PowerShell` high; everything else medium.
 
 **Process handling.** The child runs in its own process group. On cancel Helm sends SIGINT to the group, waits `kill_grace` (default 3 s), then SIGKILL to the group, so grandchildren (tool subprocesses) die too. On Windows it falls back to `Child::kill`. If stdout ends with no `result` line the run fails with `Process { exit_code, stderr_tail }` (covers logged-out or crashed CLI); the last 2 KiB of stderr are kept.
 
-**Bounded wait after `result`.** Once the `result` line has been seen, the CLI gets `kill_grace` to close stdout and exit; if it lingers, the process group is SIGKILLed and the run returns the recorded outcome. After any normal or failed exit Helm also sends a final SIGKILL to the group (ESRCH ignored) so leftover group members never outlive the agent.
+**Bounded wait after `result`** (amended 2026-12-04; replaces the M0 rule "starts at the `result` line"). The bounded wait starts only once stdin is closed **and** every message sent has its `result`: from then the CLI gets `kill_grace` to close stdout and exit; if it lingers, the process group is SIGKILLed and the run returns the recorded outcome. Between turns the CLI is idle by design and is not waited on. If the CLI closes stdout by itself after a `result`, the wait for its exit is bounded by `kill_grace` too. After any normal or failed exit Helm also sends a final SIGKILL to the group (ESRCH ignored) so leftover group members never outlive the agent.
 
 ## Consequences
 

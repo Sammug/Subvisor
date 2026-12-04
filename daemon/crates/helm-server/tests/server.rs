@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use helm_adapters::Adapter;
 use helm_adapters::fake::FakeAdapter;
 use helm_core::bus::EventBus;
-use helm_core::supervisor::Supervisor;
+use helm_core::supervisor::{Supervisor, SupervisorConfig};
 use helm_server::{AppState, bind, router};
 use helm_store::Store;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ async fn start(adapter: FakeAdapter, capacity: usize) -> Server {
     let store = Store::open_memory().await.unwrap();
     let bus = Arc::new(EventBus::new(store, capacity));
     let adapters: Vec<Arc<dyn Adapter>> = vec![Arc::new(adapter)];
-    let supervisor = Supervisor::new(bus.clone(), adapters);
+    let supervisor = Supervisor::new(bus.clone(), adapters, SupervisorConfig::default());
     let (listener, addr) = bind(0).await.unwrap();
     let state = AppState {
         supervisor,
@@ -154,11 +154,12 @@ fn cwd() -> String {
     std::env::temp_dir().to_str().unwrap().to_string()
 }
 
+/// One-shot dispatch (M0 / `helm run` semantics): the agent completes after its first turn.
 async fn dispatch(c: &mut Client) -> String {
     let r = c
         .call(
             "task.dispatch",
-            json!({"prompt": "x", "provider": "fake", "cwd": cwd()}),
+            json!({"prompt": "x", "provider": "fake", "cwd": cwd(), "finishAfterFirstResult": true}),
         )
         .await;
     r["result"]["agentId"].as_str().unwrap().to_string()
@@ -394,4 +395,64 @@ async fn request_during_backpressured_replay_gets_a_response() {
     tokio::time::sleep(Duration::from_millis(500)).await; // client is not reading
     let r = c.call("agent.kill", json!({"agentId": "nope"})).await;
     assert_eq!(r["error"]["code"], -32001, "connection was dropped: {r}");
+}
+
+/// `agents.list`, `agent.inject` and `agent.finish` drive a conversation.
+#[tokio::test]
+async fn conversation_over_rpc() {
+    let s = start(fake(1, Some(1)), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let r = c
+        .call(
+            "task.dispatch",
+            json!({"prompt": "first", "provider": "fake", "cwd": cwd()}),
+        )
+        .await;
+    let agent = r["result"]["agentId"].as_str().unwrap().to_string();
+    let r = c
+        .call("events.subscribe", json!({"agentId": agent, "afterSeq": 0}))
+        .await;
+    assert_eq!(r["result"], json!({}));
+    let wait_idle = async |c: &mut Client| loop {
+        let e = c.next_event().await;
+        if e["kind"] == "state" && e["payload"]["state"] == "idle" {
+            return;
+        }
+    };
+    wait_idle(&mut c).await;
+
+    let r = c.call("agents.list", json!({})).await;
+    let agents = r["result"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1, "{r}");
+    assert_eq!(agents[0]["agentId"], agent);
+    assert_eq!(agents[0]["state"], "idle");
+    assert_eq!(agents[0]["title"], "first");
+    assert_eq!(agents[0]["origin"], "helm");
+    assert!(r["result"]["lastSeq"].as_u64().unwrap() > 0, "{r}");
+
+    let r = c
+        .call("agent.inject", json!({"agentId": agent, "text": "again"}))
+        .await;
+    assert_eq!(r["result"], json!({"delivered": "now"}), "{r}");
+    wait_idle(&mut c).await;
+
+    let r = c.call("agent.finish", json!({"agentId": agent})).await;
+    assert_eq!(r["result"], json!({"state": "completed"}), "{r}");
+    let r = c
+        .call("agent.inject", json!({"agentId": agent, "text": "late"}))
+        .await;
+    assert_eq!(r["error"]["code"], -32002, "{r}");
+}
+
+#[tokio::test]
+async fn agent_stop_kills_helm_agent() {
+    let s = start(fake(10, None), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let agent = dispatch(&mut c).await;
+    let r = c.call("agent.stop", json!({"agentId": agent})).await;
+    assert_eq!(r["result"], json!({"state": "killed"}), "{r}");
+    let r = c.call("agent.finish", json!({"agentId": "nope"})).await;
+    assert_eq!(r["error"]["code"], -32001, "{r}");
 }

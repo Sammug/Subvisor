@@ -10,7 +10,7 @@ use helm_adapters::Adapter;
 use helm_adapters::fake::FakeAdapter;
 use helm_core::RequestCtx;
 use helm_core::bus::EventBus;
-use helm_core::supervisor::Supervisor;
+use helm_core::supervisor::{Supervisor, SupervisorConfig};
 use helm_protocol::RpcError;
 use helm_protocol::rpc::codes;
 use helm_store::Store;
@@ -59,7 +59,7 @@ async fn start() -> u16 {
         interval: Duration::from_millis(5),
         ticks: Some(1),
     })];
-    let supervisor = Supervisor::new(bus.clone(), adapters);
+    let supervisor = Supervisor::new(bus.clone(), adapters, SupervisorConfig::default());
     let (listener, addr) = bind(0).await.unwrap();
     let state = AppState {
         supervisor,

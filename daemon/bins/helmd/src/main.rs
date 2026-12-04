@@ -13,7 +13,7 @@ use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
 use helm_adapters::fake::FakeAdapter;
 use helm_client::discovery;
 use helm_core::bus::EventBus;
-use helm_core::supervisor::Supervisor;
+use helm_core::supervisor::{Supervisor, SupervisorConfig};
 use helm_protocol::{DaemonInfo, EventKind};
 use helm_server::{AppState, bind, router};
 use helm_store::{EventDraft, Store};
@@ -80,7 +80,11 @@ async fn main() -> anyhow::Result<ExitCode> {
     let store = Store::open(&home.join("helm.db"))
         .await
         .context("opening store")?;
-    let bus = Arc::new(EventBus::new(store.clone(), 1024));
+    let bus = Arc::new(
+        EventBus::open(store.clone(), 1024)
+            .await
+            .context("reading event log")?,
+    );
     reconcile(&store, &bus)
         .await
         .context("reconciling unfinished agents")?;
@@ -105,7 +109,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             ticks: None,
         }));
     }
-    let supervisor = Supervisor::new(bus.clone(), adapters);
+    let supervisor = Supervisor::new(bus.clone(), adapters, SupervisorConfig::default());
 
     let (listener, addr) = bind(cli.port).await.context("binding listener")?;
     let mut raw = [0u8; 32];

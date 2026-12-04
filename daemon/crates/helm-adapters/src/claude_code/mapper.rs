@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use helm_protocol::payloads::{
     Risk, SessionStartedPayload, TextDeltaPayload, ToolCallPayload, ToolResultPayload,
+    TurnCompletedPayload,
 };
 use helm_protocol::{EventKind, Usage};
 use serde_json::{Value, json};
@@ -27,6 +28,9 @@ pub struct Mapper {
     cli_version: Option<String>,
     tool_names: HashMap<String, String>,
     outcome: Option<Result<(), String>>,
+    /// `system/init` repeats every conversation turn; `session.started` is sent once.
+    started: bool,
+    results: u64,
 }
 
 impl Mapper {
@@ -36,12 +40,19 @@ impl Mapper {
             cli_version,
             tool_names: HashMap::new(),
             outcome: None,
+            started: false,
+            results: 0,
         }
     }
 
-    /// Set once a `result` line has been seen.
+    /// The outcome of the most recent `result` line, if any.
     pub fn outcome(&self) -> Option<Result<(), String>> {
         self.outcome.clone()
+    }
+
+    /// Number of `result` lines (completed turns) seen so far.
+    pub fn results(&self) -> u64 {
+        self.results
     }
 
     pub fn map_line(&mut self, line: &str) -> Vec<Mapped> {
@@ -72,9 +83,10 @@ impl Mapper {
     }
 
     fn system(&mut self, v: &Value) -> Vec<Mapped> {
-        if v.get("subtype").and_then(Value::as_str) != Some("init") {
+        if v.get("subtype").and_then(Value::as_str) != Some("init") || self.started {
             return Vec::new();
         }
+        self.started = true;
         let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let tools = v
             .get("tools")
@@ -148,7 +160,9 @@ impl Mapper {
     fn result(&mut self, v: &Value) -> Vec<Mapped> {
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let subtype = v.get("subtype").and_then(Value::as_str).unwrap_or("");
-        self.outcome = Some(if !is_error && subtype == "success" {
+        let ok = !is_error && subtype == "success";
+        self.results += 1;
+        self.outcome = Some(if ok {
             Ok(())
         } else {
             let text = v
@@ -175,7 +189,14 @@ impl Mapper {
             "numTurns": v.get("num_turns").cloned().unwrap_or(Value::Null),
             "durationMs": v.get("duration_ms").cloned().unwrap_or(Value::Null),
         });
-        vec![(EventKind::Usage, payload, Some(usage))]
+        let turn = TurnCompletedPayload {
+            ok,
+            subtype: subtype.to_string(),
+        };
+        vec![
+            (EventKind::Usage, payload, Some(usage)),
+            (EventKind::TurnCompleted, to_value(&turn), None),
+        ]
     }
 }
 
@@ -264,7 +285,16 @@ mod tests {
             out[0].1,
             json!({"sessionId":"s1","model":"m","cwd":"/w","tools":["Read","Bash"],"cliVersion":"2.1.332","origin":"helm"})
         );
+        // A conversation re-sends init every turn; only the first is reported.
+        assert!(
+            one(
+                &mut m,
+                json!({"type":"system","subtype":"init","session_id":"s1","tools":[]}),
+            )
+            .is_empty()
+        );
         // Falls back to the --version value when init lacks it.
+        let mut m = Mapper::new("/w".into(), Some("1.0.0".into()));
         let out = one(
             &mut m,
             json!({"type":"system","subtype":"init","session_id":"s1","tools":[]}),
@@ -388,6 +418,27 @@ mod tests {
         assert_eq!(
             out[0].1,
             json!({"reportedCostUsd":0.5,"numTurns":3,"durationMs":99})
+        );
+        assert_eq!(out[1].0, EventKind::TurnCompleted);
+        assert_eq!(out[1].1, json!({"ok": true, "subtype": "success"}));
+        assert!(out[1].2.is_none());
+        assert_eq!(m.outcome(), Some(Ok(())));
+    }
+
+    #[test]
+    fn later_result_replaces_outcome() {
+        let mut m = Mapper::new("/w".into(), None);
+        let out = one(
+            &mut m,
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"it broke","usage":{}}),
+        );
+        assert_eq!(
+            out[1].1,
+            json!({"ok": false, "subtype": "error_during_execution"})
+        );
+        one(
+            &mut m,
+            json!({"type":"result","subtype":"success","is_error":false,"usage":{}}),
         );
         assert_eq!(m.outcome(), Some(Ok(())));
     }

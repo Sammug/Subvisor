@@ -1,26 +1,31 @@
-//! Supervisor: dispatches agents, kills them, and is the single owner of
-//! terminal agent state.
+//! Supervisor: dispatches agents, relays their conversation, kills them, and
+//! is the single owner of agent state.
 //!
-//! Every terminal transition goes through [`Supervisor::finish`], which decides
-//! the winner under the registry lock, so exactly one terminal `state` event is
-//! ever published per agent regardless of how kill and completion race.
+//! Every terminal transition goes through [`Supervisor::conclude`], which
+//! decides the winner under the registry lock, so exactly one terminal `state`
+//! event is ever published per agent regardless of how kill and completion race.
+//! Non-terminal transitions (`running ⇄ idle`) and terminal ones are decided and
+//! published under one async lock (`transitions`), so the log's state order
+//! always matches the order the decisions were made in.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use helm_adapters::{Adapter, AdapterError, EventSink, RunContext};
-use helm_protocol::payloads::{ErrorPayload, StatePayload};
-use helm_protocol::rpc::{DispatchParams, DispatchResult, codes};
-use helm_protocol::{AgentState, EventKind, Usage};
+use chrono::{DateTime, Utc};
+use helm_adapters::{Adapter, AdapterError, AdapterInput, EventSink, RunContext};
+use helm_protocol::payloads::{ErrorPayload, MessagePayload, StatePayload};
+use helm_protocol::rpc::{AgentSummary, DispatchParams, DispatchResult, InjectDelivery, codes};
+use helm_protocol::{AgentOrigin, AgentState, Event, EventKind, Usage};
 use helm_store::{EventDraft, StoreError};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -29,6 +34,30 @@ use crate::bus::EventBus;
 use crate::fsm::can_transition;
 
 const KILL_GRACE: Duration = Duration::from_secs(10);
+/// How long [`Supervisor::finish`] waits for the agent to reach its terminal state.
+const FINISH_WAIT: Duration = Duration::from_secs(10);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Undelivered messages an agent's inbox holds before `inject` is refused.
+const INBOX_CAPACITY: usize = 64;
+const TITLE_CHARS: usize = 80;
+
+/// Daemon-wide settings for Helm-run agents.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// Passed to every adapter as `RunContext::plugin_dir` (Helm's hooks plugin).
+    pub plugin_dir: Option<PathBuf>,
+    /// An agent idle (waiting for a message) this long is finished automatically.
+    pub idle_timeout: Duration,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            plugin_dir: None,
+            idle_timeout: IDLE_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
@@ -38,10 +67,16 @@ pub enum SupervisorError {
     AgentNotFound(String),
     #[error("agent is not running (state: {0:?})")]
     AgentNotRunning(AgentState),
+    #[error("agent is finishing and accepts no more messages")]
+    Finishing,
+    #[error("too many undelivered messages for this agent")]
+    InboxFull,
     #[error("invalid cwd: {0}")]
     InvalidCwd(String),
     #[error("invalid params: {0}")]
     InvalidParams(String),
+    #[error("daemon is shutting down")]
+    ShuttingDown,
     #[error("store error: {0}")]
     Store(#[from] StoreError),
 }
@@ -51,10 +86,10 @@ impl SupervisorError {
         match self {
             Self::UnknownProvider(_) => codes::UNKNOWN_PROVIDER,
             Self::AgentNotFound(_) => codes::AGENT_NOT_FOUND,
-            Self::AgentNotRunning(_) => codes::AGENT_NOT_RUNNING,
+            Self::AgentNotRunning(_) | Self::Finishing => codes::AGENT_NOT_RUNNING,
             Self::InvalidCwd(_) => codes::INVALID_CWD,
             Self::InvalidParams(_) => codes::INVALID_PARAMS,
-            Self::Store(_) => codes::INTERNAL_ERROR,
+            Self::InboxFull | Self::ShuttingDown | Self::Store(_) => codes::INTERNAL_ERROR,
         }
     }
 }
@@ -68,6 +103,25 @@ struct AgentEntry {
     handle: Option<JoinHandle<()>>,
     /// Closed (sender dropped) once the agent task has fully ended.
     done: Option<watch::Receiver<()>>,
+    /// The inner adapter task. A timed-out kill aborts only this, so the agent
+    /// task itself still records the terminal state.
+    adapter_abort: Option<AbortHandle>,
+    origin: AgentOrigin,
+    title: String,
+    cwd: String,
+    session_id: Option<String>,
+    last_activity: DateTime<Utc>,
+    usage: Option<Usage>,
+    /// Sends later messages and `Finish`; `None` once finishing or ended.
+    inbox: Option<mpsc::Sender<AdapterInput>>,
+    /// `Finish` was requested (or the agent is one-shot): no more messages, never idle.
+    finishing: bool,
+    /// `reason` of the terminal state when the agent ends normally (e.g. idle timeout).
+    finish_reason: Option<String>,
+    /// Messages sent whose turn has not completed yet.
+    outstanding: u32,
+    /// Bumped on every `running ⇄ idle` change; a stale idle timer sees a new value.
+    idle_epoch: u64,
 }
 
 struct AbortOnDrop(AbortHandle);
@@ -86,17 +140,45 @@ fn valid_model(m: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'))
 }
 
+/// The first prompt, redacted like every event payload, cut to 80 chars.
+fn title_of(prompt: &str) -> String {
+    let mut v = Value::String(prompt.to_string());
+    crate::redact::redact(&mut v);
+    v.as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(TITLE_CHARS)
+        .collect()
+}
+
+/// Session ids are passed as an argv value too (`--resume <id>`).
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 pub struct Supervisor {
     bus: Arc<EventBus>,
     adapters: HashMap<String, Arc<dyn Adapter>>,
     agents: Mutex<HashMap<String, AgentEntry>>,
     /// How long a kill waits for the adapter to stop before aborting it.
     kill_grace: Duration,
+    config: SupervisorConfig,
+    /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
+    shutting_down: AtomicBool,
+    /// Held while a state change is decided and published (see module docs).
+    transitions: tokio::sync::Mutex<()>,
+    /// For timers spawned from `&self` methods.
+    me: Weak<Supervisor>,
 }
 
-/// Stamps adapter events with the agent's identity and publishes them.
+/// Stamps adapter events with the agent's identity and publishes them,
+/// deriving `running → idle` from `turn.completed`.
 struct BusSink {
-    bus: Arc<EventBus>,
+    sup: Weak<Supervisor>,
     agent_id: String,
     task_id: String,
     provider: String,
@@ -111,41 +193,63 @@ impl EventSink for BusSink {
         payload: Value,
         usage: Option<Usage>,
     ) -> anyhow::Result<()> {
-        self.bus
-            .publish(EventDraft {
-                agent_id: self.agent_id.clone(),
-                task_id: Some(self.task_id.clone()),
-                provider: self.provider.clone(),
-                model: self.model.clone(),
-                kind,
-                payload,
-                usage,
-            })
-            .await?;
+        let Some(sup) = self.sup.upgrade() else {
+            anyhow::bail!("supervisor is gone");
+        };
+        if kind == EventKind::SessionStarted
+            && let Some(sid) = payload.get("sessionId").and_then(Value::as_str)
+            && let Some(e) = sup.lock().get_mut(&self.agent_id)
+        {
+            e.session_id = Some(sid.to_string());
+        }
+        let draft = EventDraft {
+            agent_id: self.agent_id.clone(),
+            task_id: Some(self.task_id.clone()),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            kind,
+            payload,
+            usage,
+        };
+        if kind == EventKind::TurnCompleted {
+            sup.turn_completed(&self.agent_id, draft).await?;
+        } else {
+            let ev = sup.bus.publish(draft).await?;
+            sup.record(&ev);
+        }
         Ok(())
     }
 }
 
 impl Supervisor {
-    pub fn new(bus: Arc<EventBus>, adapters: Vec<Arc<dyn Adapter>>) -> Arc<Supervisor> {
-        Self::with_kill_grace(bus, adapters, KILL_GRACE)
+    pub fn new(
+        bus: Arc<EventBus>,
+        adapters: Vec<Arc<dyn Adapter>>,
+        config: SupervisorConfig,
+    ) -> Arc<Supervisor> {
+        Self::with_kill_grace(bus, adapters, config, KILL_GRACE)
     }
 
     /// Like [`Supervisor::new`] with a custom kill grace (tests use a short one).
     pub fn with_kill_grace(
         bus: Arc<EventBus>,
         adapters: Vec<Arc<dyn Adapter>>,
+        config: SupervisorConfig,
         kill_grace: Duration,
     ) -> Arc<Supervisor> {
         let adapters = adapters
             .into_iter()
             .map(|a| (a.provider().to_string(), a))
             .collect();
-        Arc::new(Supervisor {
+        Arc::new_cyclic(|me| Supervisor {
             bus,
             adapters,
             agents: Mutex::new(HashMap::new()),
             kill_grace,
+            config,
+            shutting_down: AtomicBool::new(false),
+            transitions: tokio::sync::Mutex::new(()),
+            me: me.clone(),
         })
     }
 
@@ -156,6 +260,41 @@ impl Supervisor {
 
     pub fn state(&self, agent_id: &str) -> Option<AgentState> {
         self.lock().get(agent_id).map(|e| e.state)
+    }
+
+    /// `seq` of the newest event. Read it *before* [`Supervisor::list`] so a
+    /// subscription from it replays anything newer than the snapshot.
+    pub fn last_seq(&self) -> u64 {
+        self.bus.last_seq()
+    }
+
+    /// A snapshot of every agent this daemon run knows, oldest first.
+    pub fn list(&self) -> Vec<AgentSummary> {
+        let agents = self.lock();
+        let mut out: Vec<AgentSummary> = agents
+            .iter()
+            .map(|(id, e)| AgentSummary {
+                agent_id: id.clone(),
+                origin: e.origin,
+                state: e.state,
+                title: e.title.clone(),
+                cwd: e.cwd.clone(),
+                repo_root: None,
+                branch: None,
+                worktree_path: None,
+                session_id: e.session_id.clone(),
+                has_pid: false,
+                pending_approvals: 0,
+                queued_messages: 0,
+                last_activity: e
+                    .last_activity
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                usage: e.usage.clone(),
+            })
+            .collect();
+        // Agent ids are UUIDv7, so id order is creation order.
+        out.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        out
     }
 
     pub async fn dispatch(
@@ -174,6 +313,13 @@ impl Supervisor {
                 "invalid model {m:?}: must be non-empty, not start with '-', and use only [A-Za-z0-9._:/@-]"
             )));
         }
+        if let Some(id) = &p.resume_session_id
+            && !valid_session_id(id)
+        {
+            return Err(SupervisorError::InvalidParams(format!(
+                "invalid resumeSessionId {id:?}: must be non-empty, not start with '-', and use only [A-Za-z0-9_-]"
+            )));
+        }
         let cwd = PathBuf::from(&p.cwd);
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(SupervisorError::InvalidCwd(p.cwd));
@@ -182,30 +328,62 @@ impl Supervisor {
         let agent_id = format!("ag_{}", Uuid::now_v7().simple());
         let task_id = format!("tk_{}", Uuid::now_v7().simple());
         let cancel = CancellationToken::new();
-        self.lock().insert(
-            agent_id.clone(),
-            AgentEntry {
-                state: AgentState::Created,
-                task_id: task_id.clone(),
-                provider: p.provider.clone(),
-                model: p.model.clone(),
-                cancel: cancel.clone(),
-                handle: None,
-                done: None,
-            },
-        );
+        let (inbox_tx, inbox) = mpsc::channel(INBOX_CAPACITY);
+        {
+            // Holding `transitions` until `created` is persisted means a racing
+            // kill (e.g. shutdown) cannot record `killed` before it.
+            let _t = self.transitions.lock().await;
+            {
+                let mut agents = self.lock();
+                // Checked under the registry lock that `shutdown` sets it under,
+                // so every agent registered here is seen by `shutdown`.
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err(SupervisorError::ShuttingDown);
+                }
+                agents.insert(
+                    agent_id.clone(),
+                    AgentEntry {
+                        state: AgentState::Created,
+                        task_id: task_id.clone(),
+                        provider: p.provider.clone(),
+                        model: p.model.clone(),
+                        cancel: cancel.clone(),
+                        handle: None,
+                        done: None,
+                        adapter_abort: None,
+                        origin: AgentOrigin::Helm,
+                        title: title_of(&p.prompt),
+                        cwd: p.cwd.clone(),
+                        session_id: None,
+                        last_activity: Utc::now(),
+                        usage: None,
+                        inbox: Some(inbox_tx),
+                        finishing: p.finish_after_first_result,
+                        finish_reason: None,
+                        outstanding: 1,
+                        idle_epoch: 0,
+                    },
+                );
+            }
+            self.publish_state(&agent_id, AgentState::Created, None)
+                .await?;
+            self.publish(
+                &agent_id,
+                EventKind::MessageUser,
+                to_value(&MessagePayload {
+                    text: p.prompt.clone(),
+                }),
+            )
+            .await?;
+        }
 
         let sink = Arc::new(BusSink {
-            bus: self.bus.clone(),
+            sup: Arc::downgrade(self),
             agent_id: agent_id.clone(),
             task_id: task_id.clone(),
             provider: p.provider.clone(),
             model: p.model.clone(),
         });
-
-        self.publish_state(&agent_id, AgentState::Created, None)
-            .await?;
-
         let ctx = RunContext {
             agent_id: agent_id.clone(),
             prompt: p.prompt,
@@ -213,6 +391,10 @@ impl Supervisor {
             cwd,
             sink,
             cancel,
+            inbox,
+            resume_session_id: p.resume_session_id,
+            plugin_dir: self.config.plugin_dir.clone(),
+            finish_after_first_result: p.finish_after_first_result,
         };
 
         // Created -> Running and spawn the task in one critical section, so a
@@ -252,7 +434,10 @@ impl Supervisor {
             ))),
             Ok(()) => {
                 let inner = tokio::spawn(async move { adapter.run(ctx).await });
-                // Aborting this task (kill timeout) must also stop the adapter.
+                if let Some(e) = self.lock().get_mut(agent_id) {
+                    e.adapter_abort = Some(inner.abort_handle());
+                }
+                // Aborting this task (last-resort teardown) must also stop the adapter.
                 let _guard = AbortOnDrop(inner.abort_handle());
                 match inner.await {
                     Ok(r) => r,
@@ -266,11 +451,178 @@ impl Supervisor {
         self.finish_from_result(agent_id, result).await;
     }
 
+    /// Send a user message to a Helm-run agent. Claude Code queues a message
+    /// sent mid-turn and answers it as the next turn, so a running agent
+    /// accepts messages too. `message.user` is persisted before the adapter
+    /// sees the message.
+    pub async fn inject(
+        &self,
+        agent_id: &str,
+        text: &str,
+    ) -> Result<InjectDelivery, SupervisorError> {
+        let _t = self.transitions.lock().await;
+        let permit = {
+            let agents = self.lock();
+            let e = agents
+                .get(agent_id)
+                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
+            if e.state.is_terminal() {
+                return Err(SupervisorError::AgentNotRunning(e.state));
+            }
+            if e.finishing {
+                return Err(SupervisorError::Finishing);
+            }
+            let tx = e
+                .inbox
+                .clone()
+                .ok_or(SupervisorError::AgentNotRunning(e.state))?;
+            tx.try_reserve_owned().map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => SupervisorError::InboxFull,
+                mpsc::error::TrySendError::Closed(_) => SupervisorError::AgentNotRunning(e.state),
+            })?
+        };
+        self.publish(
+            agent_id,
+            EventKind::MessageUser,
+            to_value(&MessagePayload {
+                text: text.to_string(),
+            }),
+        )
+        .await?;
+        // Terminal transitions need `transitions` too, so the agent is still live.
+        let resumed = {
+            let mut agents = self.lock();
+            match agents.get_mut(agent_id) {
+                Some(e) => {
+                    e.outstanding += 1;
+                    let resume = e.state == AgentState::Idle;
+                    if resume {
+                        e.state = AgentState::Running;
+                        e.idle_epoch += 1;
+                    }
+                    resume
+                }
+                None => false,
+            }
+        };
+        permit.send(AdapterInput::Message(text.to_string()));
+        if resumed {
+            self.publish_state(agent_id, AgentState::Running, None)
+                .await?;
+        }
+        Ok(InjectDelivery::Now)
+    }
+
+    /// Close a Helm-run agent's conversation: send `Finish`, then wait up to
+    /// 10 s for its terminal state (`completed` if the last turn succeeded,
+    /// else `failed`). Returns the state reached by then.
+    pub async fn finish(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        self.finish_inner(agent_id, None, None).await
+    }
+
+    /// `only_if_idle_epoch`: act only if the agent is still in that idle spell
+    /// (the idle timer), checked under `transitions` so a racing message wins.
+    async fn finish_inner(
+        &self,
+        agent_id: &str,
+        reason: Option<&str>,
+        only_if_idle_epoch: Option<u64>,
+    ) -> Result<AgentState, SupervisorError> {
+        let done = {
+            let _t = self.transitions.lock().await;
+            let mut agents = self.lock();
+            let e = agents
+                .get_mut(agent_id)
+                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
+            if e.state.is_terminal() {
+                return Err(SupervisorError::AgentNotRunning(e.state));
+            }
+            if let Some(epoch) = only_if_idle_epoch
+                && (e.state != AgentState::Idle || e.idle_epoch != epoch)
+            {
+                return Ok(e.state);
+            }
+            e.finishing = true;
+            if e.finish_reason.is_none() {
+                e.finish_reason = reason.map(str::to_string);
+            }
+            // Dropping the sender closes the inbox, which also means `Finish`
+            // should the queue be full.
+            if let Some(tx) = e.inbox.take() {
+                let _ = tx.try_send(AdapterInput::Finish);
+            }
+            e.done.clone()
+        };
+        if let Some(done) = done {
+            let _ = tokio::time::timeout(FINISH_WAIT, wait_done(done)).await;
+        }
+        Ok(self.state(agent_id).unwrap_or(AgentState::Completed))
+    }
+
+    /// Persist `turn.completed`; the last outstanding turn moves `running → idle`
+    /// (unless the agent is finishing) and starts the idle timer.
+    async fn turn_completed(
+        &self,
+        agent_id: &str,
+        draft: EventDraft,
+    ) -> Result<(), SupervisorError> {
+        let _t = self.transitions.lock().await;
+        let ev = self.bus.publish(draft).await?;
+        self.record(&ev);
+        let idle_epoch = {
+            let mut agents = self.lock();
+            let Some(e) = agents.get_mut(agent_id) else {
+                return Ok(());
+            };
+            e.outstanding = e.outstanding.saturating_sub(1);
+            if e.state == AgentState::Running && e.outstanding == 0 && !e.finishing {
+                e.state = AgentState::Idle;
+                e.idle_epoch += 1;
+                Some(e.idle_epoch)
+            } else {
+                None
+            }
+        };
+        if let Some(epoch) = idle_epoch {
+            self.publish_state(agent_id, AgentState::Idle, None).await?;
+            self.start_idle_timer(agent_id, epoch);
+        }
+        Ok(())
+    }
+
+    fn start_idle_timer(&self, agent_id: &str, epoch: u64) {
+        let me = self.me.clone();
+        let id = agent_id.to_string();
+        let after = self.config.idle_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(sup) = me.upgrade() {
+                let _ = sup
+                    .finish_inner(&id, Some("idle timeout"), Some(epoch))
+                    .await;
+            }
+        });
+    }
+
+    /// Track the agent's latest activity and cumulative usage.
+    fn record(&self, ev: &Event) {
+        if let Some(e) = self.lock().get_mut(&ev.agent_id) {
+            e.last_activity = ev.ts;
+            if let Some(u) = &ev.usage {
+                let t = e.usage.get_or_insert_with(Usage::default);
+                t.in_tok += u.in_tok;
+                t.out_tok += u.out_tok;
+                t.cache_tok += u.cache_tok;
+                t.usd += u.usd;
+            }
+        }
+    }
+
     /// Stop an agent and wait for its teardown. Every caller (not only the
     /// first) waits up to the kill grace (10 s) for the adapter task to end.
     /// The first caller takes the task handle and hands it to a detached
-    /// teardown task, which aborts the agent on timeout and records `Killed`
-    /// even if every caller's future is dropped mid-wait.
+    /// teardown task, which aborts the adapter on timeout and makes sure
+    /// `Killed` is recorded even if every caller's future is dropped mid-wait.
     ///
     /// Returns the agent's actual terminal state: `Killed` normally, but e.g.
     /// `Completed` if completion won the race with the cancel. Returns
@@ -299,7 +651,7 @@ impl Supervisor {
                 Ok(r) => r?,
                 // The teardown task panicked; record the kill here instead.
                 Err(_) => {
-                    self.finish(agent_id, AgentState::Killed, Some("user"), None)
+                    self.conclude(agent_id, AgentState::Killed, Some("user"), None)
                         .await?;
                 }
             },
@@ -307,7 +659,7 @@ impl Supervisor {
                 if let Some(done) = done {
                     let _ = tokio::time::timeout(self.kill_grace, wait_done(done)).await;
                 }
-                self.finish(agent_id, AgentState::Killed, Some("user"), None)
+                self.conclude(agent_id, AgentState::Killed, Some("user"), None)
                     .await?;
             }
         }
@@ -315,12 +667,15 @@ impl Supervisor {
         Ok(self.state(agent_id).unwrap_or(AgentState::Killed))
     }
 
-    /// Wait up to the kill grace for the cancelled agent task to end, abort it
-    /// if it has not, then record `Killed` (a no-op if it already ended).
+    /// Wait up to the kill grace for the cancelled agent task to end. On
+    /// timeout abort only the inner adapter task, so the agent task records the
+    /// terminal state itself (aborting the agent task could drop that publish
+    /// half-way); it is aborted only if it then fails to end within another
+    /// kill grace. Finally record `Killed` (a no-op if a state was recorded).
     async fn teardown(
         &self,
         agent_id: &str,
-        handle: JoinHandle<()>,
+        mut handle: JoinHandle<()>,
         done: Option<watch::Receiver<()>>,
     ) -> Result<(), SupervisorError> {
         let ended = match done {
@@ -330,21 +685,36 @@ impl Supervisor {
             None => false,
         };
         if !ended {
-            handle.abort();
-            let _ = handle.await;
+            let adapter = self
+                .lock()
+                .get(agent_id)
+                .and_then(|e| e.adapter_abort.clone());
+            if let Some(adapter) = adapter {
+                adapter.abort();
+            }
+            if tokio::time::timeout(self.kill_grace, &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
-        self.finish(agent_id, AgentState::Killed, Some("user"), None)
+        self.conclude(agent_id, AgentState::Killed, Some("user"), None)
             .await
     }
 
-    /// Kill every non-terminal agent concurrently.
+    /// Refuse new dispatches, then kill every non-terminal agent concurrently.
     pub async fn shutdown(self: &Arc<Self>) {
-        let ids: Vec<String> = self
-            .lock()
-            .iter()
-            .filter(|(_, e)| !e.state.is_terminal())
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ids: Vec<String> = {
+            let agents = self.lock();
+            self.shutting_down.store(true, Ordering::SeqCst);
+            agents
+                .iter()
+                .filter(|(_, e)| !e.state.is_terminal())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
         join_all(
             ids.iter()
                 .map(|id| Box::pin(self.kill(id)) as Pin<Box<dyn Future<Output = _> + Send + '_>>)
@@ -356,15 +726,15 @@ impl Supervisor {
     async fn finish_from_result(&self, agent_id: &str, result: Result<(), AdapterError>) {
         let outcome = match &result {
             Ok(()) => {
-                self.finish(agent_id, AgentState::Completed, None, None)
+                self.conclude(agent_id, AgentState::Completed, None, None)
                     .await
             }
             Err(AdapterError::Cancelled) => {
-                self.finish(agent_id, AgentState::Killed, Some("user"), None)
+                self.conclude(agent_id, AgentState::Killed, Some("user"), None)
                     .await
             }
             Err(e) => {
-                self.finish(agent_id, AgentState::Failed, None, Some(e))
+                self.conclude(agent_id, AgentState::Failed, None, Some(e))
                     .await
             }
         };
@@ -374,15 +744,17 @@ impl Supervisor {
     }
 
     /// The only place a terminal state is decided. The registry lock picks the
-    /// winner; losers return without publishing anything.
-    async fn finish(
+    /// winner; losers return without publishing anything. Without an explicit
+    /// `reason`, `completed`/`failed` carry the agent's finish reason, if any.
+    async fn conclude(
         &self,
         agent_id: &str,
         to: AgentState,
         reason: Option<&str>,
         err: Option<&AdapterError>,
     ) -> Result<(), SupervisorError> {
-        {
+        let _t = self.transitions.lock().await;
+        let reason = {
             let mut agents = self.lock();
             let Some(e) = agents.get_mut(agent_id) else {
                 return Ok(());
@@ -391,7 +763,11 @@ impl Supervisor {
                 return Ok(());
             }
             e.state = to;
-        }
+            e.inbox = None;
+            reason
+                .map(str::to_string)
+                .or_else(|| e.finish_reason.clone())
+        };
         if to == AgentState::Failed
             && let Some(err) = err
         {
@@ -409,7 +785,7 @@ impl Supervisor {
             self.publish(agent_id, EventKind::Error, to_value(&payload))
                 .await?;
         }
-        self.publish_state(agent_id, to, reason).await
+        self.publish_state(agent_id, to, reason.as_deref()).await
     }
 
     async fn publish_state(
@@ -439,7 +815,8 @@ impl Supervisor {
             };
             (e.task_id.clone(), e.provider.clone(), e.model.clone())
         };
-        self.bus
+        let ev = self
+            .bus
             .publish(EventDraft {
                 agent_id: agent_id.to_string(),
                 task_id: Some(task_id),
@@ -450,6 +827,7 @@ impl Supervisor {
                 usage: None,
             })
             .await?;
+        self.record(&ev);
         Ok(())
     }
 }

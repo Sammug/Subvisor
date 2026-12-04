@@ -1,10 +1,12 @@
 //! Provider adapters: Anthropic, OpenAI, Gemini (own loop) and Claude Code, Gemini CLI, Codex (wrapped).
 //!
 //! This crate defines the [`Adapter`] seam every provider implements. Adapters
-//! emit `session.started`, `message.delta`, `reasoning.delta`, `tool_call.*` and
-//! `usage` events; they never emit `state` (the supervisor owns state). On
-//! cancellation they return `Err(AdapterError::Cancelled)` once the agent has
-//! stopped.
+//! emit `session.started`, `message.delta`, `reasoning.delta`, `tool_call.*`,
+//! `usage` and `turn.completed` events; they never emit `state` (the supervisor
+//! owns state). A run is a conversation: the first user message is
+//! [`RunContext::prompt`], later ones arrive on [`RunContext::inbox`]. On
+//! cancellation adapters return `Err(AdapterError::Cancelled)` once the agent
+//! has stopped.
 
 pub mod claude_code;
 pub mod fake;
@@ -28,14 +30,34 @@ pub trait EventSink: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
+/// Input the supervisor sends to a running adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterInput {
+    /// The next user message of the conversation.
+    Message(String),
+    /// No more messages: finish the current turn and end the run. A closed
+    /// inbox means the same.
+    Finish,
+}
+
 /// Everything an adapter needs to run one agent session.
 pub struct RunContext {
     pub agent_id: String,
+    /// The first user message.
     pub prompt: String,
     pub model: Option<String>,
     pub cwd: PathBuf,
     pub sink: Arc<dyn EventSink>,
     pub cancel: CancellationToken,
+    /// Later user messages and `Finish`.
+    pub inbox: tokio::sync::mpsc::Receiver<AdapterInput>,
+    /// Continue this provider session instead of starting a new one.
+    pub resume_session_id: Option<String>,
+    /// Extra plugin directory (Claude Code `--plugin-dir`), e.g. Helm's hooks.
+    pub plugin_dir: Option<PathBuf>,
+    /// End the run after the first result, as if `Finish` had been sent then
+    /// (`helm run`'s one-shot behaviour).
+    pub finish_after_first_result: bool,
 }
 
 /// A provider integration.

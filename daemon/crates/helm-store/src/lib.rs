@@ -191,6 +191,14 @@ impl Store {
         rows.iter().map(row_to_event).collect()
     }
 
+    /// The highest `seq` stored, or 0 for an empty log.
+    pub async fn last_seq(&self) -> Result<u64, StoreError> {
+        let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events")
+            .fetch_one(&self.pool)
+            .await?;
+        u64::try_from(seq).map_err(|_| StoreError::Corrupt(format!("negative seq {seq}")))
+    }
+
     /// Agents whose LAST `state` event is not `completed`, `failed` or `killed`
     /// (ordered by first appearance). Used to reconcile after an unclean exit.
     pub async fn agents_without_terminal_state(&self) -> Result<Vec<UnfinishedAgent>, StoreError> {

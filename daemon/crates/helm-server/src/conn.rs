@@ -11,11 +11,13 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use helm_core::RequestCtx;
+use helm_core::supervisor::SupervisorError;
 use helm_protocol::Event;
 use helm_protocol::rpc::{codes, methods};
 use helm_protocol::{
-    DispatchParams, HelloParams, HelloResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId,
-    RpcError, RpcRequest, RpcResponse, SubscribeParams,
+    AgentIdParams, AgentStateResult, AgentsListResult, DispatchParams, HelloParams, HelloResult,
+    InjectParams, InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError,
+    RpcRequest, RpcResponse, SubscribeParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -125,6 +127,10 @@ fn rpc_err(code: i32, message: impl Into<String>) -> RpcError {
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params)
         .map_err(|e| rpc_err(codes::INVALID_PARAMS, format!("invalid params: {e}")))
+}
+
+fn sup_err(e: SupervisorError) -> RpcError {
+    rpc_err(e.rpc_code(), e.to_string())
 }
 
 fn to_result<T: Serialize>(v: &T) -> Result<Value, RpcError> {
@@ -411,21 +417,45 @@ async fn call(
     match req.method.as_str() {
         methods::TASK_DISPATCH => {
             let p: DispatchParams = parse_params(req.params)?;
-            let r = state
-                .supervisor
-                .dispatch(p)
-                .await
-                .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
+            let r = state.supervisor.dispatch(p).await.map_err(sup_err)?;
             to_result(&r)
         }
         methods::AGENT_KILL => {
             let p: KillParams = parse_params(req.params)?;
+            let agent_state = state.supervisor.kill(&p.agent_id).await.map_err(sup_err)?;
+            to_result(&KillResult { state: agent_state })
+        }
+        methods::AGENTS_LIST => {
+            // `lastSeq` first: subscribing after it replays anything newer than the snapshot.
+            let last_seq = state.supervisor.last_seq();
+            to_result(&AgentsListResult {
+                agents: state.supervisor.list(),
+                last_seq,
+            })
+        }
+        methods::AGENT_INJECT => {
+            let p: InjectParams = parse_params(req.params)?;
+            let delivered = state
+                .supervisor
+                .inject(&p.agent_id, &p.text)
+                .await
+                .map_err(sup_err)?;
+            to_result(&InjectResult { delivered })
+        }
+        methods::AGENT_FINISH => {
+            let p: AgentIdParams = parse_params(req.params)?;
             let agent_state = state
                 .supervisor
-                .kill(&p.agent_id)
+                .finish(&p.agent_id)
                 .await
-                .map_err(|e| rpc_err(e.rpc_code(), e.to_string()))?;
-            to_result(&KillResult { state: agent_state })
+                .map_err(sup_err)?;
+            to_result(&AgentStateResult { state: agent_state })
+        }
+        // For Helm-run agents `agent.stop` is `agent.kill` (terminal sessions: Task 7).
+        methods::AGENT_STOP => {
+            let p: AgentIdParams = parse_params(req.params)?;
+            let agent_state = state.supervisor.kill(&p.agent_id).await.map_err(sup_err)?;
+            to_result(&AgentStateResult { state: agent_state })
         }
         #[cfg(test)]
         m if m.starts_with("test.") => tests::call(m, req.params, &ctx).await,

@@ -1,4 +1,4 @@
-//! Deterministic adapter used in tests.
+//! Deterministic adapter used in tests (and by `helmd --enable-fake`).
 
 use std::time::Duration;
 
@@ -6,12 +6,16 @@ use async_trait::async_trait;
 use helm_protocol::EventKind;
 use serde_json::json;
 
-use crate::{Adapter, AdapterError, RunContext};
+use crate::{Adapter, AdapterError, AdapterInput, RunContext};
 
-/// Emits `message.delta {"text":"tick N\n"}` every `interval`.
+/// A conversation without a real CLI. The first turn emits
+/// `message.delta {"text":"tick N\n"}` every `interval`; every later message is
+/// answered with one `message.delta {"text":"echo: <text>\n"}`. Each turn ends with
+/// `turn.completed {ok: true, subtype: "success"}`. `Finish` (or a closed inbox)
+/// ends the run with `Ok(())`.
 pub struct FakeAdapter {
     pub interval: Duration,
-    /// Number of ticks before returning `Ok(())`; runs until cancelled if `None`.
+    /// Ticks in the first turn; the first turn runs until cancelled if `None`.
     pub ticks: Option<usize>,
 }
 
@@ -21,12 +25,9 @@ impl Adapter for FakeAdapter {
         "fake"
     }
 
-    async fn run(&self, ctx: RunContext) -> Result<(), AdapterError> {
+    async fn run(&self, mut ctx: RunContext) -> Result<(), AdapterError> {
         let mut n = 0usize;
-        loop {
-            if self.ticks.is_some_and(|t| n >= t) {
-                return Ok(());
-            }
+        while self.ticks.is_none_or(|t| n < t) {
             tokio::select! {
                 () = ctx.cancel.cancelled() => return Err(AdapterError::Cancelled),
                 () = tokio::time::sleep(self.interval) => {}
@@ -40,7 +41,41 @@ impl Adapter for FakeAdapter {
                 )
                 .await?;
         }
+        turn_completed(&ctx).await?;
+        if ctx.finish_after_first_result {
+            return Ok(());
+        }
+        loop {
+            let input = tokio::select! {
+                () = ctx.cancel.cancelled() => return Err(AdapterError::Cancelled),
+                i = ctx.inbox.recv() => i,
+            };
+            match input {
+                Some(AdapterInput::Message(text)) => {
+                    ctx.sink
+                        .emit(
+                            EventKind::MessageDelta,
+                            json!({ "text": format!("echo: {text}\n") }),
+                            None,
+                        )
+                        .await?;
+                    turn_completed(&ctx).await?;
+                }
+                Some(AdapterInput::Finish) | None => return Ok(()),
+            }
+        }
     }
+}
+
+async fn turn_completed(ctx: &RunContext) -> Result<(), AdapterError> {
+    ctx.sink
+        .emit(
+            EventKind::TurnCompleted,
+            json!({ "ok": true, "subtype": "success" }),
+            None,
+        )
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -52,10 +87,11 @@ mod tests {
     use async_trait::async_trait;
     use helm_protocol::Usage;
     use serde_json::Value;
+    use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::EventSink;
+    use crate::{AdapterInput, EventSink};
 
     #[derive(Default, Clone)]
     struct Recorder(Arc<Mutex<Vec<(EventKind, Value)>>>);
@@ -73,15 +109,28 @@ mod tests {
         }
     }
 
-    fn ctx(rec: &Recorder, cancel: CancellationToken) -> RunContext {
-        RunContext {
+    fn ctx(rec: &Recorder, cancel: CancellationToken) -> (RunContext, mpsc::Sender<AdapterInput>) {
+        let (tx, inbox) = mpsc::channel(8);
+        let ctx = RunContext {
             agent_id: "agent_001".into(),
             prompt: "hi".into(),
             model: None,
             cwd: PathBuf::from("."),
             sink: Arc::new(rec.clone()),
             cancel,
-        }
+            inbox,
+            resume_session_id: None,
+            plugin_dir: None,
+            finish_after_first_result: false,
+        };
+        (ctx, tx)
+    }
+
+    fn turn_done() -> (EventKind, Value) {
+        (
+            EventKind::TurnCompleted,
+            json!({"ok": true, "subtype": "success"}),
+        )
     }
 
     #[tokio::test]
@@ -91,12 +140,55 @@ mod tests {
             interval: Duration::from_millis(10),
             ticks: Some(3),
         };
-        a.run(ctx(&rec, CancellationToken::new())).await.unwrap();
+        let (mut c, _tx) = ctx(&rec, CancellationToken::new());
+        c.finish_after_first_result = true;
+        a.run(c).await.unwrap();
         let ev = rec.0.lock().unwrap();
-        assert_eq!(ev.len(), 3);
+        assert_eq!(ev.len(), 4);
         assert_eq!(ev[0].0, EventKind::MessageDelta);
         assert_eq!(ev[0].1, json!({"text": "tick 1\n"}));
         assert_eq!(ev[2].1, json!({"text": "tick 3\n"}));
+        assert_eq!(ev[3], turn_done());
+    }
+
+    #[tokio::test]
+    async fn fake_answers_messages_until_finish() {
+        let rec = Recorder::default();
+        let a = FakeAdapter {
+            interval: Duration::from_millis(1),
+            ticks: Some(1),
+        };
+        let (c, tx) = ctx(&rec, CancellationToken::new());
+        tx.send(AdapterInput::Message("again".into()))
+            .await
+            .unwrap();
+        tx.send(AdapterInput::Finish).await.unwrap();
+        a.run(c).await.unwrap();
+        let ev = rec.0.lock().unwrap();
+        assert_eq!(
+            *ev,
+            vec![
+                (EventKind::MessageDelta, json!({"text": "tick 1\n"})),
+                turn_done(),
+                (EventKind::MessageDelta, json!({"text": "echo: again\n"})),
+                turn_done(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ends_when_inbox_closes() {
+        let rec = Recorder::default();
+        let a = FakeAdapter {
+            interval: Duration::from_millis(1),
+            ticks: Some(1),
+        };
+        let (c, tx) = ctx(&rec, CancellationToken::new());
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), a.run(c))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -113,7 +205,8 @@ mod tests {
             c.cancel();
         });
         let start = Instant::now();
-        let res = a.run(ctx(&rec, cancel)).await;
+        let (c, _tx) = ctx(&rec, cancel);
+        let res = a.run(c).await;
         assert!(matches!(res, Err(AdapterError::Cancelled)));
         assert!(start.elapsed() < Duration::from_secs(1));
     }

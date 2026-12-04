@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
 use helm_adapters::fake::FakeAdapter;
 use helm_adapters::{Adapter, AdapterError, RunContext};
 use helm_core::bus::EventBus;
-use helm_core::supervisor::{Supervisor, SupervisorError};
+use helm_core::supervisor::{Supervisor, SupervisorConfig, SupervisorError};
 use helm_protocol::payloads::{ErrorPayload, StatePayload};
-use helm_protocol::rpc::{DispatchParams, codes};
+use helm_protocol::rpc::{DispatchParams, InjectDelivery, codes};
 use helm_protocol::{AgentState, Event, EventKind};
 use helm_store::Store;
 
@@ -92,11 +93,13 @@ async fn setup(ticks: Option<usize>, interval_ms: u64) -> (Arc<Supervisor>, Arc<
                 Arc::new(SlowStopAdapter),
                 Arc::new(StubbornOkAdapter),
             ],
+            SupervisorConfig::default(),
         ),
         bus,
     )
 }
 
+/// One-shot dispatch (`helm run` semantics): the agent ends after its first result.
 fn params(provider: &str, cwd: String) -> DispatchParams {
     DispatchParams {
         prompt: "hi".into(),
@@ -105,8 +108,16 @@ fn params(provider: &str, cwd: String) -> DispatchParams {
         cwd,
         context: None,
         worktree: false,
-        finish_after_first_result: false,
+        finish_after_first_result: true,
         resume_session_id: None,
+    }
+}
+
+/// A conversation: the agent stays alive between turns until finished.
+fn conversation(provider: &str) -> DispatchParams {
+    DispatchParams {
+        finish_after_first_result: false,
+        ..params(provider, tmp())
     }
 }
 
@@ -151,15 +162,19 @@ async fn dispatch_runs_to_completion() {
         kinds,
         vec![
             EventKind::State,
+            EventKind::MessageUser,
             EventKind::State,
             EventKind::MessageDelta,
             EventKind::MessageDelta,
+            EventKind::TurnCompleted,
             EventKind::State
         ]
     );
     assert_eq!(state_of(&evs[0]), AgentState::Created);
-    assert_eq!(state_of(&evs[1]), AgentState::Running);
-    assert_eq!(state_of(&evs[4]), AgentState::Completed);
+    assert_eq!(evs[1].payload, serde_json::json!({"text": "hi"}));
+    assert_eq!(state_of(&evs[2]), AgentState::Running);
+    // A one-shot agent never shows as idle.
+    assert_eq!(state_of(&evs[6]), AgentState::Completed);
     assert_eq!(evs[0].task_id.as_deref(), Some(r.task_id.as_str()));
     assert_eq!(evs[0].provider, "fake");
 }
@@ -401,7 +416,8 @@ async fn dropped_kill_still_aborts_deaf_adapter() {
         dropped: dropped.clone(),
     });
     let grace = Duration::from_millis(300);
-    let sup = Supervisor::with_kill_grace(bus.clone(), vec![deaf], grace);
+    let sup =
+        Supervisor::with_kill_grace(bus.clone(), vec![deaf], SupervisorConfig::default(), grace);
     let r = sup.dispatch(params("deaf", tmp())).await.unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -422,5 +438,323 @@ async fn dropped_kill_still_aborts_deaf_adapter() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(dropped.load(Ordering::SeqCst), "adapter was never aborted");
+    // Only the inner adapter task is aborted; the agent task itself still
+    // publishes the terminal `state` event.
+    let stored = events(&bus, &r.agent_id).await;
+    assert!(
+        stored
+            .iter()
+            .any(|e| e.kind == EventKind::State && state_of(e) == AgentState::Killed),
+        "no terminal state stored: {stored:?}"
+    );
     assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
+}
+
+// ---- Conversations (Helm-run agents) driven through the fake `claude` CLI ----
+
+fn fixtures() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../helm-adapters/tests/fixtures/claude_code")
+        .canonicalize()
+        .unwrap()
+}
+
+/// A `claude` wrapper exporting `vars` and exec'ing the shared fake CLI.
+fn fake_claude(dir: &std::path::Path, vars: &[(&str, String)]) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = String::from("#!/bin/sh\n");
+    for (k, v) in vars {
+        s.push_str(&format!("export {k}='{}'\n", v.replace('\'', "'\\''")));
+    }
+    s.push_str(&format!(
+        "exec '{}' \"$@\"\n",
+        fixtures().join("fake-claude.sh").display()
+    ));
+    let p = dir.join("claude");
+    std::fs::write(&p, s).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// A supervisor whose `claude-code` adapter runs the fake CLI in conversation mode.
+async fn conversation_sup(
+    dir: &std::path::Path,
+    extra: &[(&str, String)],
+    config: SupervisorConfig,
+) -> (Arc<Supervisor>, Arc<EventBus>) {
+    let mut vars = vec![
+        (
+            "FAKE_CLAUDE_FIXTURE",
+            fixtures().join("text_only.jsonl").display().to_string(),
+        ),
+        ("FAKE_CLAUDE_CONVERSATION", "1".to_string()),
+    ];
+    vars.extend(extra.iter().cloned());
+    let bin = fake_claude(dir, &vars);
+    let claude: Arc<dyn Adapter> = Arc::new(ClaudeCodeAdapter::new(ClaudeCodeConfig {
+        binary: Some(bin),
+        kill_grace: Duration::from_secs(1),
+    }));
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    (Supervisor::new(bus.clone(), vec![claude], config), bus)
+}
+
+async fn wait_for(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !cond().await {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn count(bus: &EventBus, id: &str, kind: EventKind) -> usize {
+    events(bus, id)
+        .await
+        .iter()
+        .filter(|e| e.kind == kind)
+        .count()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn conversation_two_turns() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let (sup, bus) = conversation_sup(
+        d.path(),
+        &[("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string())],
+        SupervisorConfig::default(),
+    )
+    .await;
+    let id = sup
+        .dispatch(conversation("claude-code"))
+        .await
+        .unwrap()
+        .agent_id;
+    wait_for("first turn", async || {
+        sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    assert_eq!(count(&bus, &id, EventKind::TurnCompleted).await, 1);
+
+    assert_eq!(
+        sup.inject(&id, "second").await.unwrap(),
+        InjectDelivery::Now
+    );
+    wait_for("second turn", async || {
+        count(&bus, &id, EventKind::TurnCompleted).await == 2
+            && sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    assert_eq!(sup.finish(&id).await.unwrap(), AgentState::Completed);
+    assert_eq!(sup.state(&id), Some(AgentState::Completed));
+
+    let lines: Vec<String> = std::fs::read_to_string(&stdin)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains("\"content\":\"second\""), "{lines:?}");
+
+    let evs = events(&bus, &id).await;
+    let at = |kind: EventKind, nth: usize| {
+        evs.iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == kind)
+            .nth(nth)
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no {kind:?} #{nth}: {evs:?}"))
+    };
+    let second_msg = at(EventKind::MessageUser, 1);
+    assert_eq!(
+        evs[second_msg].payload,
+        serde_json::json!({"text": "second"})
+    );
+    assert!(at(EventKind::TurnCompleted, 0) < second_msg);
+    assert!(second_msg < at(EventKind::TurnCompleted, 1));
+    let states: Vec<AgentState> = evs
+        .iter()
+        .filter(|e| e.kind == EventKind::State)
+        .map(state_of)
+        .collect();
+    use AgentState::*;
+    assert_eq!(
+        states,
+        vec![Created, Running, Idle, Running, Idle, Completed],
+        "{evs:?}"
+    );
+    assert_terminal_last(&bus, &id, Completed).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finish_after_first_result_closes_stdin() {
+    let d = tempfile::tempdir().unwrap();
+    let (sup, bus) = conversation_sup(d.path(), &[], SupervisorConfig::default()).await;
+    let id = sup
+        .dispatch(params("claude-code", tmp()))
+        .await
+        .unwrap()
+        .agent_id;
+    assert_eq!(wait_terminal(&sup, &id).await, AgentState::Completed);
+    // Never offered for more messages.
+    let idle = events(&bus, &id)
+        .await
+        .iter()
+        .any(|e| e.kind == EventKind::State && state_of(e) == AgentState::Idle);
+    assert!(!idle);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_timeout_finishes_agent() {
+    let d = tempfile::tempdir().unwrap();
+    let config = SupervisorConfig {
+        idle_timeout: Duration::from_millis(200),
+        ..SupervisorConfig::default()
+    };
+    let (sup, bus) = conversation_sup(d.path(), &[], config).await;
+    let id = sup
+        .dispatch(conversation("claude-code"))
+        .await
+        .unwrap()
+        .agent_id;
+    wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
+    let idle_at = Instant::now();
+    wait_for("completed", async || {
+        sup.state(&id) == Some(AgentState::Completed)
+    })
+    .await;
+    assert!(
+        idle_at.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        idle_at.elapsed()
+    );
+    let last = events(&bus, &id).await.pop().unwrap();
+    let p: StatePayload = serde_json::from_value(last.payload).unwrap();
+    assert_eq!(p.state, AgentState::Completed);
+    assert_eq!(p.reason.as_deref(), Some("idle timeout"));
+}
+
+#[tokio::test]
+async fn idle_timer_restarts_on_message() {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    let fake: Arc<dyn Adapter> = Arc::new(FakeAdapter {
+        interval: Duration::from_millis(1),
+        ticks: Some(1),
+    });
+    let config = SupervisorConfig {
+        idle_timeout: Duration::from_millis(300),
+        ..SupervisorConfig::default()
+    };
+    let sup = Supervisor::new(bus, vec![fake], config);
+    let id = sup.dispatch(conversation("fake")).await.unwrap().agent_id;
+    wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sup.inject(&id, "again").await.unwrap();
+    wait_for("idle again", async || {
+        sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    // 400 ms after the first idle but only ~200 ms after the second: still alive.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sup.state(&id), Some(AgentState::Idle));
+    assert_eq!(wait_terminal(&sup, &id).await, AgentState::Completed);
+}
+
+#[tokio::test]
+async fn dispatch_rejected_while_shutting_down() {
+    let (sup, _) = setup(None, 5).await;
+    let a = sup.dispatch(params("fake", tmp())).await.unwrap();
+    sup.shutdown().await;
+    assert_eq!(sup.state(&a.agent_id), Some(AgentState::Killed));
+    let e = sup.dispatch(params("fake", tmp())).await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::INTERNAL_ERROR);
+    assert_eq!(e.to_string(), "daemon is shutting down");
+}
+
+#[tokio::test]
+async fn inject_and_finish_errors() {
+    let (sup, _) = setup(Some(1), 1).await;
+    let e = sup.inject("ag_missing", "x").await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::AGENT_NOT_FOUND);
+    let e = sup.finish("ag_missing").await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::AGENT_NOT_FOUND);
+
+    let id = sup.dispatch(params("fake", tmp())).await.unwrap().agent_id;
+    assert_eq!(wait_terminal(&sup, &id).await, AgentState::Completed);
+    let e = sup.inject(&id, "late").await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::AGENT_NOT_RUNNING);
+    let e = sup.finish(&id).await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::AGENT_NOT_RUNNING);
+}
+
+/// Claude Code queues a message sent mid-turn, so a running Helm agent accepts it.
+#[tokio::test]
+async fn inject_while_running_is_delivered_now() {
+    let (sup, bus) = setup(None, 5).await;
+    let id = sup.dispatch(conversation("fake")).await.unwrap().agent_id;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(sup.inject(&id, "more").await.unwrap(), InjectDelivery::Now);
+    assert_eq!(sup.state(&id), Some(AgentState::Running));
+    assert_eq!(count(&bus, &id, EventKind::MessageUser).await, 2);
+    sup.kill(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn list_summarizes_agents_and_last_seq() {
+    let (sup, bus) = setup(Some(1), 1).await;
+    let mut p = conversation("fake");
+    p.prompt = "x".repeat(100);
+    let id = sup.dispatch(p).await.unwrap().agent_id;
+    wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
+    let list = sup.list();
+    assert_eq!(list.len(), 1);
+    let a = &list[0];
+    assert_eq!(a.agent_id, id);
+    assert_eq!(a.state, AgentState::Idle);
+    assert_eq!(a.origin, helm_protocol::AgentOrigin::Helm);
+    assert_eq!(a.title, "x".repeat(80));
+    assert_eq!(a.cwd, tmp());
+    assert!(!a.has_pid);
+    assert_eq!((a.pending_approvals, a.queued_messages), (0, 0));
+    assert!(a.repo_root.is_none() && a.branch.is_none() && a.worktree_path.is_none());
+    let evs = events(&bus, &id).await;
+    let last = evs.last().unwrap();
+    assert_eq!(
+        a.last_activity,
+        last.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    assert_eq!(sup.last_seq(), last.seq);
+    sup.finish(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn list_title_is_redacted() {
+    let (sup, _) = setup(Some(1), 1).await;
+    let mut p = params("fake", tmp());
+    p.prompt = "use sk-ant-api03-abcdefghijk please".into();
+    let id = sup.dispatch(p).await.unwrap().agent_id;
+    let a = sup.list().into_iter().find(|a| a.agent_id == id).unwrap();
+    assert_eq!(a.title, "use [REDACTED] please");
+}
+
+#[tokio::test]
+async fn invalid_resume_session_id_rejected() {
+    let (sup, _) = setup(Some(1), 1).await;
+    for bad in ["", "--bare", "a b", "x;y"] {
+        let mut p = params("fake", tmp());
+        p.resume_session_id = Some(bad.into());
+        let e = sup.dispatch(p).await.unwrap_err();
+        assert_eq!(e.rpc_code(), codes::INVALID_PARAMS, "{bad:?}");
+    }
+    let mut p = params("fake", tmp());
+    p.resume_session_id = Some("0b9c7e7a-1f2d-4c1e-9a55-3f0c2d7e8a11".into());
+    sup.dispatch(p).await.unwrap();
 }

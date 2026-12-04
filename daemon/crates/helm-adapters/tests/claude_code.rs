@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
-use helm_adapters::{Adapter, AdapterError, EventSink, RunContext};
+use helm_adapters::{Adapter, AdapterError, AdapterInput, EventSink, RunContext};
 use helm_protocol::{EventKind, Usage};
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 type Recorded = (EventKind, Value, Option<Usage>);
@@ -69,21 +70,43 @@ struct Run {
     result: Result<(), AdapterError>,
 }
 
-async fn run_with(bin: PathBuf, prompt: &str, model: Option<&str>) -> Run {
-    let rec = Arc::new(Rec::default());
+/// A context whose inbox sender is returned to the caller (dropping it means `Finish`).
+fn ctx_with(
+    rec: Arc<Rec>,
+    prompt: &str,
+    cancel: CancellationToken,
+) -> (RunContext, mpsc::Sender<AdapterInput>) {
+    let (tx, inbox) = mpsc::channel(8);
     let ctx = RunContext {
         agent_id: "agent_1".into(),
         prompt: prompt.into(),
-        model: model.map(str::to_string),
+        model: None,
         cwd: std::env::temp_dir(),
-        sink: rec.clone(),
-        cancel: CancellationToken::new(),
+        sink: rec,
+        cancel,
+        inbox,
+        resume_session_id: None,
+        plugin_dir: None,
+        finish_after_first_result: false,
     };
-    let a = ClaudeCodeAdapter::new(ClaudeCodeConfig {
+    (ctx, tx)
+}
+
+fn adapter(bin: PathBuf, kill_grace: Duration) -> ClaudeCodeAdapter {
+    ClaudeCodeAdapter::new(ClaudeCodeConfig {
         binary: Some(bin),
-        kill_grace: Duration::from_secs(1),
-    });
-    let result = a.run(ctx).await;
+        kill_grace,
+    })
+}
+
+/// M0-style one-shot run: stdin is closed by the adapter after the first result.
+/// The inbox sender stays alive for the whole run.
+async fn run_with(bin: PathBuf, prompt: &str, model: Option<&str>) -> Run {
+    let rec = Arc::new(Rec::default());
+    let (mut ctx, _tx) = ctx_with(rec.clone(), prompt, CancellationToken::new());
+    ctx.model = model.map(str::to_string);
+    ctx.finish_after_first_result = true;
+    let result = adapter(bin, Duration::from_secs(1)).run(ctx).await;
     Run { rec, result }
 }
 
@@ -96,7 +119,15 @@ async fn runs_text_only_to_completion() {
     let k = r.rec.kinds();
     assert_eq!(k.first(), Some(&EventKind::SessionStarted));
     assert!(k.contains(&EventKind::MessageDelta));
-    assert_eq!(k.last(), Some(&EventKind::Usage));
+    assert_eq!(
+        &k[k.len() - 2..],
+        &[EventKind::Usage, EventKind::TurnCompleted]
+    );
+    let ev = r.rec.0.lock().unwrap();
+    assert_eq!(
+        ev.last().unwrap().1,
+        serde_json::json!({"ok": true, "subtype": "success"})
+    );
 }
 
 #[tokio::test]
@@ -118,6 +149,7 @@ async fn passes_expected_flags_and_prompt_on_stdin() {
     let args: Vec<&str> = args.lines().collect();
     for want in [
         "-p",
+        "--input-format",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -136,7 +168,14 @@ async fn passes_expected_flags_and_prompt_on_stdin() {
     ] {
         assert!(!args.contains(&bad), "unexpected {bad}: {args:?}");
     }
-    assert_eq!(std::fs::read_to_string(&stdin).unwrap(), prompt);
+    let i = args.iter().position(|a| *a == "--input-format").unwrap();
+    assert_eq!(args[i + 1], "stream-json");
+    assert_eq!(
+        std::fs::read_to_string(&stdin).unwrap(),
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{prompt}\"}}}}\n"
+        )
+    );
 }
 
 #[tokio::test]
@@ -237,10 +276,11 @@ async fn garbage_lines_do_not_break_the_run() {
 async fn cancel_kills_process_group() {
     let d = tempfile::tempdir().unwrap();
     let pid_file = d.path().join("child.pid");
+    // No `result` line, so no post-result deadline can race the cancel.
     let bin = fake(
         d.path(),
         &[
-            fixture("text_only.jsonl"),
+            fixture("no_result.jsonl"),
             ("FAKE_CLAUDE_HANG", "1".into()),
             ("FAKE_CLAUDE_SPAWN_CHILD", "1".into()),
             ("FAKE_CLAUDE_CHILD_PID_OUT", pid_file.display().to_string()),
@@ -248,19 +288,8 @@ async fn cancel_kills_process_group() {
     );
     let grace = Duration::from_millis(500);
     let cancel = CancellationToken::new();
-    let rec = Arc::new(Rec::default());
-    let ctx = RunContext {
-        agent_id: "a".into(),
-        prompt: "p".into(),
-        model: None,
-        cwd: std::env::temp_dir(),
-        sink: rec,
-        cancel: cancel.clone(),
-    };
-    let a = ClaudeCodeAdapter::new(ClaudeCodeConfig {
-        binary: Some(bin),
-        kill_grace: grace,
-    });
+    let (ctx, _tx) = ctx_with(Arc::new(Rec::default()), "p", cancel.clone());
+    let a = adapter(bin, grace);
     let handle = tokio::spawn(async move { a.run(ctx).await });
     // Wait until the fake has started its grandchild, then give it a moment more.
     let started = Instant::now();
@@ -325,7 +354,7 @@ async fn lingering_after_result_is_bounded_and_group_is_cleaned_up() {
     let elapsed = t.elapsed();
     r.result.unwrap();
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
-    assert_eq!(r.rec.kinds().last(), Some(&EventKind::Usage));
+    assert_eq!(r.rec.kinds().last(), Some(&EventKind::TurnCompleted));
     let pid: u32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
@@ -356,4 +385,159 @@ async fn leftover_group_members_are_killed_after_normal_exit() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!pid_alive(pid), "grandchild {pid} still alive");
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A conversation driven through the inbox: two user messages on stdin, one
+/// `turn.completed` per `result`, and `Finish` closes stdin so the CLI exits.
+#[tokio::test]
+async fn inbox_messages_become_stdin_lines_until_finish() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "first", CancellationToken::new());
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    let turns = |rec: &Rec| {
+        rec.kinds()
+            .iter()
+            .filter(|k| **k == EventKind::TurnCompleted)
+            .count()
+    };
+    let wait_turns = async |n: usize| {
+        let started = Instant::now();
+        while turns(&rec) < n {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "turn {n} never completed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    wait_turns(1).await;
+    tx.send(AdapterInput::Message("second".into()))
+        .await
+        .unwrap();
+    wait_turns(2).await;
+    tx.send(AdapterInput::Finish).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("adapter did not end after Finish")
+        .unwrap();
+    res.unwrap();
+    let got = lines(&stdin);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[1].contains("\"content\":\"second\""), "{got:?}");
+    // session.started is reported once even though the CLI re-sends init each turn.
+    let started = rec
+        .kinds()
+        .iter()
+        .filter(|k| **k == EventKind::SessionStarted)
+        .count();
+    assert_eq!(started, 1);
+}
+
+#[tokio::test]
+async fn plugin_dir_and_resume_args() {
+    let d = tempfile::tempdir().unwrap();
+    let args = d.path().join("args.txt");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_ARGS_OUT", args.display().to_string()),
+        ],
+    );
+    let plugin = d.path().join("plugin");
+    let rec = Arc::new(Rec::default());
+    let (mut ctx, _tx) = ctx_with(rec, "p", CancellationToken::new());
+    ctx.finish_after_first_result = true;
+    ctx.resume_session_id = Some("abc".into());
+    ctx.plugin_dir = Some(plugin.clone());
+    adapter(bin, Duration::from_secs(1)).run(ctx).await.unwrap();
+    let args = lines(&args);
+    let after = |flag: &str| {
+        let i = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("missing {flag}: {args:?}"));
+        args[i + 1].clone()
+    };
+    assert_eq!(after("--plugin-dir"), plugin.display().to_string());
+    assert_eq!(after("--resume"), "abc");
+    assert!(!args.iter().any(|a| a == "--session-id"), "{args:?}");
+}
+
+const SCRUB_CHILD: &str = "HELM_TEST_SCRUB_ENV_OUT";
+
+/// Runs in a child copy of this test binary (see `spawn_env_is_scrubbed`), whose
+/// environment carries the variables an outer Claude Code session would leak.
+#[tokio::test]
+#[ignore = "helper: run only by spawn_env_is_scrubbed"]
+async fn spawn_env_is_scrubbed_child() {
+    let Some(out) = std::env::var_os(SCRUB_CHILD) else {
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            (
+                "FAKE_CLAUDE_ENV_OUT",
+                PathBuf::from(out).display().to_string(),
+            ),
+        ],
+    );
+    run_with(bin, "p", None).await.result.unwrap();
+}
+
+/// The agent's environment drops `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID`
+/// and gains `HELM_AGENT_ID` (ADR-0003 decision 5). The leaked variables are set
+/// on a child test process so this process's environment is never mutated.
+#[test]
+fn spawn_env_is_scrubbed() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("env.txt");
+    let st = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "spawn_env_is_scrubbed_child",
+            "--ignored",
+            "--quiet",
+        ])
+        .env(SCRUB_CHILD, &out)
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_X", "1")
+        .env("CLAUDE_PID", "1")
+        .env("CLAUDE_KEEP_ME", "1")
+        .status()
+        .unwrap();
+    assert!(st.success(), "child test failed: {st:?}");
+    let env = lines(&out);
+    assert!(!env.is_empty(), "env dump missing");
+    for bad in ["CLAUDECODE=", "CLAUDE_CODE_X=", "CLAUDE_PID="] {
+        assert!(
+            !env.iter().any(|l| l.starts_with(bad)),
+            "{bad} leaked: {env:?}"
+        );
+    }
+    assert!(env.iter().any(|l| l == "HELM_AGENT_ID=agent_1"), "{env:?}");
+    // Only the listed variables are removed.
+    assert!(env.iter().any(|l| l == "CLAUDE_KEEP_ME=1"), "{env:?}");
 }
