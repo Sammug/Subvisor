@@ -27,10 +27,33 @@ fn user_line(text: &str) -> String {
     )
 }
 
-/// Variables an enclosing Claude Code session leaks into its children. Agents
-/// inheriting them are not saved and cannot be resumed (ADR-0003 decision 5).
+/// Nested-session markers an enclosing Claude Code session leaks into its
+/// children; agents inheriting them are not saved and cannot be resumed
+/// (ADR-0003 decision 5). Deliberate user configuration such as
+/// `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_OAUTH_TOKEN` is kept.
+const INHERITED_SESSION_VARS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_EMIT_STARTUP_TIMING",
+    "CLAUDE_CODE_STARTUP_FAILURE_RESULTS",
+    "CLAUDE_CODE_QUESTION_PREVIEW_FORMAT",
+    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
+    "CLAUDE_CODE_ENABLE_TASKS",
+];
+/// Prefixes of the same kind of marker (see [`INHERITED_SESSION_VARS`]).
+const INHERITED_SESSION_PREFIXES: &[&str] = &["CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_"];
+
 fn is_inherited_claude_var(name: &str) -> bool {
-    name == "CLAUDECODE" || name == "CLAUDE_PID" || name.starts_with("CLAUDE_CODE_")
+    INHERITED_SESSION_VARS.contains(&name)
+        || INHERITED_SESSION_PREFIXES
+            .iter()
+            .any(|p| name.starts_with(p))
 }
 
 fn scrub_env(cmd: &mut Command, agent_id: &str) {
@@ -155,7 +178,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                 if linger.is_some() =>
             {
                 kill_group(pgid);
-                break finish(&mut child, &mapper, (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await;
+                break finish(&mut child, mapper.outcome(), (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await;
             }
             msg = ctx.inbox.recv(), if input.is_some() => match msg {
                 Some(AdapterInput::Message(text)) => {
@@ -202,7 +225,18 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                         }
                     }
                 }
-                Ok(None) => break finish(&mut child, &mapper, (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await,
+                Ok(None) => {
+                    // Stdout ended. Only after `Finish` with every message answered is
+                    // that the normal end; otherwise the CLI died mid-conversation and
+                    // an earlier turn's success must not be reported as the outcome.
+                    let expected = input.is_none() && pending == 0;
+                    let outcome = if expected { mapper.outcome() } else { None };
+                    // Once a result was seen, the exit wait is bounded either way.
+                    let deadline = linger.or_else(|| {
+                        (mapper.results() > 0).then(|| tokio::time::Instant::now() + grace)
+                    });
+                    break finish(&mut child, outcome, (&tail, &stderr_task), &ctx.cancel, pgid, deadline, cfg).await;
+                }
                 Err(e) => {
                     terminate(&mut child, pgid, cfg).await;
                     break Err(AdapterError::Protocol(format!("reading claude stdout: {e}")));
@@ -217,23 +251,19 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
     res
 }
 
-/// Stdout hit EOF: wait for exit and decide the outcome.
+/// Stdout hit EOF (or the post-result deadline passed): wait for exit and decide
+/// the outcome. `outcome` is the last turn's result if the run ended normally,
+/// `None` for an unexpected end (reported as a process failure).
 async fn finish(
     child: &mut Child,
-    mapper: &Mapper,
+    outcome: Option<Result<(), String>>,
     (tail, stderr_task): (&Tail, &tokio::task::JoinHandle<()>),
     cancel: &CancellationToken,
     pgid: Option<u32>,
     linger: Option<tokio::time::Instant>,
     cfg: &ClaudeCodeConfig,
 ) -> Result<(), AdapterError> {
-    // With a recorded outcome the wait is bounded: by the post-result deadline
-    // once stdin is closed, else (the CLI closed stdout on its own) by `kill_grace`.
-    let linger = linger.or_else(|| {
-        mapper
-            .outcome()
-            .map(|_| tokio::time::Instant::now() + cfg.kill_grace)
-    });
+    // With a deadline (a result was seen) the wait for exit is bounded.
     let wait = async {
         match linger {
             Some(deadline) => match tokio::time::timeout_at(deadline, child.wait()).await {
@@ -260,7 +290,7 @@ async fn finish(
         }
     })
     .await;
-    match mapper.outcome() {
+    match outcome {
         Some(Ok(())) => Ok(()),
         Some(Err(msg)) => Err(AdapterError::Agent(msg)),
         None => {

@@ -507,9 +507,11 @@ async fn spawn_env_is_scrubbed_child() {
     run_with(bin, "p", None).await.result.unwrap();
 }
 
-/// The agent's environment drops `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID`
-/// and gains `HELM_AGENT_ID` (ADR-0003 decision 5). The leaked variables are set
-/// on a child test process so this process's environment is never mutated.
+/// The agent's environment drops the nested-session markers (`CLAUDECODE`,
+/// `CLAUDE_PID`, `CLAUDE_CODE_ENTRYPOINT`, …) but keeps deliberate user
+/// configuration, and gains `HELM_AGENT_ID` (ADR-0003 decision 5). The leaked
+/// variables are set on a child test process so this process's environment is
+/// never mutated.
 #[test]
 fn spawn_env_is_scrubbed() {
     let d = tempfile::tempdir().unwrap();
@@ -523,21 +525,90 @@ fn spawn_env_is_scrubbed() {
         ])
         .env(SCRUB_CHILD, &out)
         .env("CLAUDECODE", "1")
-        .env("CLAUDE_CODE_X", "1")
         .env("CLAUDE_PID", "1")
-        .env("CLAUDE_KEEP_ME", "1")
+        .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+        .env("CLAUDE_CODE_SESSION_ID", "s")
+        .env("CLAUDE_CODE_CHILD_X", "1")
+        .env("CLAUDE_CODE_MESSAGING_Y", "1")
+        .env("CLAUDE_CODE_USE_BEDROCK", "1")
         .status()
         .unwrap();
     assert!(st.success(), "child test failed: {st:?}");
     let env = lines(&out);
     assert!(!env.is_empty(), "env dump missing");
-    for bad in ["CLAUDECODE=", "CLAUDE_CODE_X=", "CLAUDE_PID="] {
+    for bad in [
+        "CLAUDECODE=",
+        "CLAUDE_PID=",
+        "CLAUDE_CODE_ENTRYPOINT=",
+        "CLAUDE_CODE_SESSION_ID=",
+        "CLAUDE_CODE_CHILD_X=",
+        "CLAUDE_CODE_MESSAGING_Y=",
+    ] {
         assert!(
             !env.iter().any(|l| l.starts_with(bad)),
             "{bad} leaked: {env:?}"
         );
     }
     assert!(env.iter().any(|l| l == "HELM_AGENT_ID=agent_1"), "{env:?}");
-    // Only the listed variables are removed.
-    assert!(env.iter().any(|l| l == "CLAUDE_KEEP_ME=1"), "{env:?}");
+    // Deliberate user configuration passes through.
+    assert!(
+        env.iter().any(|l| l == "CLAUDE_CODE_USE_BEDROCK=1"),
+        "{env:?}"
+    );
+}
+
+/// Quotes and newlines in a message stay inside one JSON line.
+#[tokio::test]
+async fn message_is_escaped_to_one_stdin_line() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string()),
+        ],
+    );
+    let prompt = "say \"hi\"\nthen {\"type\":\"x\"}\\ done";
+    run_with(bin, prompt, None).await.result.unwrap();
+    let got = lines(&stdin);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let v: Value = serde_json::from_str(&got[0]).unwrap();
+    assert_eq!(v["type"], "user");
+    assert_eq!(v["message"]["content"], prompt);
+}
+
+/// The CLI dying between turns (stdin still open) is a process failure, not
+/// the previous turn's success.
+#[tokio::test]
+async fn cli_exit_with_stdin_open_is_process_error() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_EXIT_AFTER_TURNS", "1".into()),
+            ("FAKE_CLAUDE_EXIT", "3".into()),
+            ("FAKE_CLAUDE_STDERR", "crashed".into()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (ctx, _tx) = ctx_with(rec, "p", CancellationToken::new());
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter(bin, Duration::from_secs(1)).run(ctx),
+    )
+    .await
+    .expect("run did not end");
+    match res {
+        Err(AdapterError::Process {
+            exit_code,
+            stderr_tail,
+        }) => {
+            assert_eq!(exit_code, Some(3));
+            assert!(stderr_tail.contains("crashed"), "{stderr_tail}");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
 }

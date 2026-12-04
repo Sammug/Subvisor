@@ -37,7 +37,7 @@ Every user message (the prompt first) is one stdin line, never argv:
 - `--include-partial-messages`: emits `stream_event` deltas so output streams token by token.
 - `--session-id`: a fresh UUID so Helm knows the session id up front. `--resume <id>` replaces it when continuing a session (take over).
 - `--plugin-dir`: loads Helm's hooks plugin for this launch only (ADR-0003 decision 1).
-- **Environment:** `CLAUDECODE`, every `CLAUDE_CODE_*` variable and `CLAUDE_PID` are removed, and `HELM_AGENT_ID=<agentId>` is set (ADR-0003 decision 5).
+- **Environment:** the nested-session markers listed in ADR-0003 decision 5 (`CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, …) are removed, and `HELM_AGENT_ID=<agentId>` is set. Other `CLAUDE_CODE_*` variables (e.g. `CLAUDE_CODE_USE_BEDROCK`) are user configuration and pass through.
 - `--permission-prompts none`: nothing can prompt in a headless run. This stays until Helm-side approvals exist.
 - **No `--bare`:** bare mode skips OAuth/keychain, which breaks company logins.
 - **No bypass flags** (`--dangerously-skip-permissions`, `bypassPermissions`): Helm never silently widens the CLI's permissions.
@@ -61,7 +61,7 @@ Lines with a non-null `parent_tool_use_id` (subagent traffic) are skipped: M0 sh
 
 **Process handling.** The child runs in its own process group. On cancel Helm sends SIGINT to the group, waits `kill_grace` (default 3 s), then SIGKILL to the group, so grandchildren (tool subprocesses) die too. On Windows it falls back to `Child::kill`. If stdout ends with no `result` line the run fails with `Process { exit_code, stderr_tail }` (covers logged-out or crashed CLI); the last 2 KiB of stderr are kept.
 
-**Bounded wait after `result`** (amended 2026-12-04; replaces the M0 rule "starts at the `result` line"). The bounded wait starts only once stdin is closed **and** every message sent has its `result`: from then the CLI gets `kill_grace` to close stdout and exit; if it lingers, the process group is SIGKILLed and the run returns the recorded outcome. Between turns the CLI is idle by design and is not waited on. If the CLI closes stdout by itself after a `result`, the wait for its exit is bounded by `kill_grace` too. After any normal or failed exit Helm also sends a final SIGKILL to the group (ESRCH ignored) so leftover group members never outlive the agent.
+**Bounded wait after `result`** (amended 2026-12-04; replaces the M0 rule "starts at the `result` line"). The bounded wait starts only once stdin is closed **and** every message sent has its `result`: from then the CLI gets `kill_grace` to close stdout and exit; if it lingers, the process group is SIGKILLed and the run returns the recorded outcome. Between turns the CLI is idle by design and is not waited on. If stdout ends while stdin is still open or a message is unanswered, the CLI died mid-conversation: the run fails with `Process { exit_code, stderr_tail }`, never with an earlier turn's success, and once a `result` has been seen the wait for its exit is bounded by `kill_grace`. After any normal or failed exit Helm also sends a final SIGKILL to the group (ESRCH ignored) so leftover group members never outlive the agent.
 
 ## Consequences
 

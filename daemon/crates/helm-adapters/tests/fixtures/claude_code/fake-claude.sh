@@ -21,12 +21,22 @@ print_fixture() {
 }
 
 # Conversation mode: one turn (the fixture) per stdin line; exit 0 on EOF.
+# FAKE_CLAUDE_EXIT_AFTER_TURNS=N: die after N turns with stdin still open
+# (stderr FAKE_CLAUDE_STDERR, status FAKE_CLAUDE_EXIT).
 if [ -n "$FAKE_CLAUDE_CONVERSATION" ]; then
+  turns=0
   while IFS= read -r msg; do
     if [ -n "$FAKE_CLAUDE_STDIN_OUT" ]; then
       printf '%s\n' "$msg" >> "$FAKE_CLAUDE_STDIN_OUT"
     fi
     print_fixture
+    turns=$((turns + 1))
+    if [ -n "$FAKE_CLAUDE_EXIT_AFTER_TURNS" ] && [ "$turns" -ge "$FAKE_CLAUDE_EXIT_AFTER_TURNS" ]; then
+      if [ -n "$FAKE_CLAUDE_STDERR" ]; then
+        printf '%s\n' "$FAKE_CLAUDE_STDERR" >&2
+      fi
+      exit "${FAKE_CLAUDE_EXIT:-0}"
+    fi
   done
   exit 0
 fi

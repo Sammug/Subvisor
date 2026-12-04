@@ -28,7 +28,7 @@ The Android Studio orchestration design (`docs/superpowers/specs/2026-12-02-andr
 
 - **Trust prompt.** Interactive sessions in an untrusted folder show a trust prompt first, and hooks don't fire until the folder is trusted. The prompt's default choice is "No, exit".
 - **Auto mode.** The developer's own settings use `defaultMode: "auto"`. In that mode Claude Code approves many actions itself, so fewer approval requests reach Helm. That is the developer's choice, and Helm does not override it.
-- **Inherited environment.** Claude Code started from inside another Claude Code session inherits `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID`. In that case interactive sessions were not saved and could not be resumed. `helmd` must remove these variables from the environment of agents it spawns.
+- **Inherited environment.** Claude Code started from inside another Claude Code session inherits `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID`. In that case interactive sessions were not saved and could not be resumed. `helmd` must remove the nested-session markers among them from the environment of agents it spawns (decision 5).
 
 ## Decisions
 
@@ -36,7 +36,7 @@ The Android Studio orchestration design (`docs/superpowers/specs/2026-12-02-andr
 2. **Terminal-session approvals race the terminal prompt.** The approval is resolved as "answered in terminal" when a `PostToolUse` (allowed) or `PermissionDenied` arrives for the same session and tool input, or when the hook's connection drops. The IDE-first timeout (default 30 s) only stops Helm waiting. The terminal prompt is visible the whole time.
 3. **Correlating a request with its tool call.** `PermissionRequest` has no `tool_use_id`, so it is matched to the preceding `PreToolUse` of the same session with equal `tool_name` and `tool_input`.
 4. **"Stop" for terminal sessions is a soft stop.** The next `PreToolUse` is denied with a stop instruction, ending the turn at the next tool boundary. A separate **End session** action sends SIGINT. Take over is End session plus resume.
-5. **Spawned agents get a cleaned environment.** `CLAUDECODE`, `CLAUDE_CODE_*` and `CLAUDE_PID` are removed, and `HELM_AGENT_ID` is set.
+5. **Spawned agents get a cleaned environment.** The nested-session markers are removed, and `HELM_AGENT_ID` is set. The markers are `CLAUDECODE`, `CLAUDE_PID`, `CLAUDE_AGENT_SDK_VERSION`, `CLAUDE_EFFORT`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_EMIT_STARTUP_TIMING`, `CLAUDE_CODE_STARTUP_FAILURE_RESULTS`, `CLAUDE_CODE_QUESTION_PREVIEW_FORMAT`, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING`, `CLAUDE_CODE_ENABLE_TASKS`, and any variable starting with `CLAUDE_CODE_CHILD_` or `CLAUDE_CODE_MESSAGING_`. Other `CLAUDE_CODE_*` variables are deliberate user configuration (for example `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_OAUTH_TOKEN`) and pass through. *(Amended 2026-12-04: originally every `CLAUDE_CODE_*` variable was removed, which broke Bedrock, Vertex and token logins.)* The list lives in one constant in `helm-adapters/src/claude_code/process.rs`.
 
 ## Consequences
 

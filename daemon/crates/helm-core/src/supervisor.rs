@@ -122,6 +122,8 @@ struct AgentEntry {
     outstanding: u32,
     /// Bumped on every `running ⇄ idle` change; a stale idle timer sees a new value.
     idle_epoch: u64,
+    /// The pending idle timer, aborted when it is superseded.
+    idle_timer: Option<AbortHandle>,
 }
 
 struct AbortOnDrop(AbortHandle);
@@ -173,6 +175,9 @@ pub struct Supervisor {
     transitions: tokio::sync::Mutex<()>,
     /// For timers spawned from `&self` methods.
     me: Weak<Supervisor>,
+    /// Test hook: delay (ms) between deciding a terminal state and publishing it.
+    #[cfg(test)]
+    conclude_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Stamps adapter events with the agent's identity and publishes them,
@@ -250,6 +255,8 @@ impl Supervisor {
             shutting_down: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
             me: me.clone(),
+            #[cfg(test)]
+            conclude_delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -362,6 +369,7 @@ impl Supervisor {
                         finish_reason: None,
                         outstanding: 1,
                         idle_epoch: 0,
+                        idle_timer: None,
                     },
                 );
             }
@@ -499,6 +507,9 @@ impl Supervisor {
                     if resume {
                         e.state = AgentState::Running;
                         e.idle_epoch += 1;
+                        if let Some(t) = e.idle_timer.take() {
+                            t.abort();
+                        }
                     }
                     resume
                 }
@@ -537,10 +548,21 @@ impl Supervisor {
             if e.state.is_terminal() {
                 return Err(SupervisorError::AgentNotRunning(e.state));
             }
-            if let Some(epoch) = only_if_idle_epoch
-                && (e.state != AgentState::Idle || e.idle_epoch != epoch)
-            {
-                return Ok(e.state);
+            match only_if_idle_epoch {
+                // The idle timer: a finish already in progress (with its own
+                // reason) or a new turn wins.
+                Some(epoch) => {
+                    if e.finishing || e.state != AgentState::Idle || e.idle_epoch != epoch {
+                        return Ok(e.state);
+                    }
+                    // This is that timer's own task; it ends by itself.
+                    e.idle_timer = None;
+                }
+                None => {
+                    if let Some(t) = e.idle_timer.take() {
+                        t.abort();
+                    }
+                }
             }
             e.finishing = true;
             if e.finish_reason.is_none() {
@@ -594,14 +616,25 @@ impl Supervisor {
         let me = self.me.clone();
         let id = agent_id.to_string();
         let after = self.config.idle_timeout;
-        tokio::spawn(async move {
-            tokio::time::sleep(after).await;
-            if let Some(sup) = me.upgrade() {
-                let _ = sup
-                    .finish_inner(&id, Some("idle timeout"), Some(epoch))
-                    .await;
+        let timer = tokio::spawn({
+            let id = id.clone();
+            async move {
+                tokio::time::sleep(after).await;
+                if let Some(sup) = me.upgrade() {
+                    let _ = sup
+                        .finish_inner(&id, Some("idle timeout"), Some(epoch))
+                        .await;
+                }
             }
         });
+        match self.lock().get_mut(&id) {
+            Some(e) => {
+                if let Some(old) = e.idle_timer.replace(timer.abort_handle()) {
+                    old.abort();
+                }
+            }
+            None => timer.abort(),
+        }
     }
 
     /// Track the agent's latest activity and cumulative usage.
@@ -619,10 +652,12 @@ impl Supervisor {
     }
 
     /// Stop an agent and wait for its teardown. Every caller (not only the
-    /// first) waits up to the kill grace (10 s) for the adapter task to end.
-    /// The first caller takes the task handle and hands it to a detached
-    /// teardown task, which aborts the adapter on timeout and makes sure
-    /// `Killed` is recorded even if every caller's future is dropped mid-wait.
+    /// first) waits for the agent task to end: up to the kill grace (10 s),
+    /// then, if the adapter had to be aborted, up to one more grace period for
+    /// the agent task to record its state. The first caller takes the task
+    /// handle and hands it to a detached teardown task, which aborts the
+    /// adapter on timeout and makes sure `Killed` is recorded even if every
+    /// caller's future is dropped mid-wait.
     ///
     /// Returns the agent's actual terminal state: `Killed` normally, but e.g.
     /// `Completed` if completion won the race with the cancel. Returns
@@ -764,10 +799,20 @@ impl Supervisor {
             }
             e.state = to;
             e.inbox = None;
+            if let Some(t) = e.idle_timer.take() {
+                t.abort();
+            }
             reason
                 .map(str::to_string)
                 .or_else(|| e.finish_reason.clone())
         };
+        #[cfg(test)]
+        {
+            let ms = self.conclude_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
         if to == AgentState::Failed
             && let Some(err) = err
         {
@@ -862,4 +907,64 @@ async fn join_all<'a, T>(futs: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use helm_store::Store;
+
+    /// Ignores cancel and completes successfully 100 ms after starting.
+    struct LateOkAdapter;
+
+    #[async_trait]
+    impl Adapter for LateOkAdapter {
+        fn provider(&self) -> &'static str {
+            "lateok"
+        }
+        async fn run(&self, _ctx: RunContext) -> Result<(), AdapterError> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        }
+    }
+
+    /// The agent task decides `completed` before the kill grace ends but is still
+    /// publishing it when the grace runs out. Teardown must abort only the
+    /// adapter task: aborting the agent task would drop the publish after the
+    /// state was decided, leaving no terminal event at all.
+    #[tokio::test]
+    async fn timed_out_teardown_keeps_the_terminal_publish() {
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let grace = Duration::from_millis(300);
+        let sup = Supervisor::with_kill_grace(
+            bus.clone(),
+            vec![Arc::new(LateOkAdapter)],
+            SupervisorConfig::default(),
+            grace,
+        );
+        // Decided at ~100 ms, published at ~450 ms: after the first grace
+        // (~320 ms), within the second (~620 ms).
+        sup.conclude_delay_ms.store(350, Ordering::SeqCst);
+        let id = sup
+            .dispatch(DispatchParams {
+                prompt: "p".into(),
+                provider: "lateok".into(),
+                model: None,
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                context: None,
+                worktree: false,
+                finish_after_first_result: true,
+                resume_session_id: None,
+            })
+            .await
+            .unwrap()
+            .agent_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(sup.kill(&id).await.unwrap(), AgentState::Completed);
+        let evs = bus.store().events_after(Some(&id), 0, 100).await.unwrap();
+        let last = evs.last().unwrap();
+        assert_eq!(last.kind, EventKind::State, "{evs:?}");
+        assert_eq!(last.payload["state"], "completed", "{evs:?}");
+    }
 }

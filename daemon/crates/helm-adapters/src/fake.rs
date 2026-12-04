@@ -1,5 +1,6 @@
 //! Deterministic adapter used in tests (and by `helmd --enable-fake`).
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -12,10 +13,14 @@ use crate::{Adapter, AdapterError, AdapterInput, RunContext};
 /// `message.delta {"text":"tick N\n"}` every `interval`; every later message is
 /// answered with one `message.delta {"text":"echo: <text>\n"}`. Each turn ends with
 /// `turn.completed {ok: true, subtype: "success"}`. `Finish` (or a closed inbox)
-/// ends the run with `Ok(())`.
+/// ends the run with `Ok(())`, also during the first turn.
+///
+/// A message arriving during the first turn is answered after it; with
+/// `ticks: None` (helmd `--enable-fake`) it ends the otherwise endless first turn.
 pub struct FakeAdapter {
     pub interval: Duration,
-    /// Ticks in the first turn; the first turn runs until cancelled if `None`.
+    /// Ticks in the first turn; the first turn runs until a message, `Finish`
+    /// or cancel if `None`.
     pub ticks: Option<usize>,
 }
 
@@ -26,10 +31,29 @@ impl Adapter for FakeAdapter {
     }
 
     async fn run(&self, mut ctx: RunContext) -> Result<(), AdapterError> {
+        let mut queued: VecDeque<String> = VecDeque::new();
+        let mut inbox_open = true;
         let mut n = 0usize;
         while self.ticks.is_none_or(|t| n < t) {
             tokio::select! {
                 () = ctx.cancel.cancelled() => return Err(AdapterError::Cancelled),
+                input = ctx.inbox.recv(), if inbox_open => match input {
+                    Some(AdapterInput::Message(text)) => {
+                        queued.push_back(text);
+                        if self.ticks.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(AdapterInput::Finish) | None => {
+                        if ctx.finish_after_first_result || self.ticks.is_none() {
+                            return Ok(());
+                        }
+                        // Finish the bounded first turn, answer what was queued, end.
+                        inbox_open = false;
+                        continue;
+                    }
+                },
                 () = tokio::time::sleep(self.interval) => {}
             }
             n += 1;
@@ -46,9 +70,13 @@ impl Adapter for FakeAdapter {
             return Ok(());
         }
         loop {
-            let input = tokio::select! {
-                () = ctx.cancel.cancelled() => return Err(AdapterError::Cancelled),
-                i = ctx.inbox.recv() => i,
+            let input = match queued.pop_front() {
+                Some(text) => Some(AdapterInput::Message(text)),
+                None if !inbox_open => None,
+                None => tokio::select! {
+                    () = ctx.cancel.cancelled() => return Err(AdapterError::Cancelled),
+                    i = ctx.inbox.recv() => i,
+                },
             };
             match input {
                 Some(AdapterInput::Message(text)) => {
@@ -174,6 +202,50 @@ mod tests {
                 turn_done(),
             ]
         );
+    }
+
+    /// `ticks: None` (helmd `--enable-fake`): a message ends the endless first
+    /// turn and is answered; `Finish` ends the run.
+    #[tokio::test]
+    async fn endless_fake_answers_message_and_finishes() {
+        let rec = Recorder::default();
+        let a = FakeAdapter {
+            interval: Duration::from_millis(5),
+            ticks: None,
+        };
+        let (c, tx) = ctx(&rec, CancellationToken::new());
+        tx.send(AdapterInput::Message("m".into())).await.unwrap();
+        tx.send(AdapterInput::Finish).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), a.run(c))
+            .await
+            .expect("endless fake ignored its inbox")
+            .unwrap();
+        let ev = rec.0.lock().unwrap();
+        let n = ev.len();
+        assert!(n >= 3, "{ev:?}");
+        assert_eq!(
+            ev[n - 3..],
+            [
+                turn_done(),
+                (EventKind::MessageDelta, json!({"text": "echo: m\n"})),
+                turn_done(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn endless_fake_ends_on_finish() {
+        let rec = Recorder::default();
+        let a = FakeAdapter {
+            interval: Duration::from_millis(5),
+            ticks: None,
+        };
+        let (c, tx) = ctx(&rec, CancellationToken::new());
+        tx.send(AdapterInput::Finish).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), a.run(c))
+            .await
+            .expect("endless fake ignored Finish")
+            .unwrap();
     }
 
     #[tokio::test]

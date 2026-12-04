@@ -438,15 +438,8 @@ async fn dropped_kill_still_aborts_deaf_adapter() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(dropped.load(Ordering::SeqCst), "adapter was never aborted");
-    // Only the inner adapter task is aborted; the agent task itself still
-    // publishes the terminal `state` event.
-    let stored = events(&bus, &r.agent_id).await;
-    assert!(
-        stored
-            .iter()
-            .any(|e| e.kind == EventKind::State && state_of(e) == AgentState::Killed),
-        "no terminal state stored: {stored:?}"
-    );
+    // That only the adapter task (not the agent task) is aborted is covered by
+    // the unit test `supervisor::tests::timed_out_teardown_keeps_the_terminal_publish`.
     assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
 }
 
@@ -650,20 +643,20 @@ async fn idle_timer_restarts_on_message() {
         ticks: Some(1),
     });
     let config = SupervisorConfig {
-        idle_timeout: Duration::from_millis(300),
+        idle_timeout: Duration::from_secs(1),
         ..SupervisorConfig::default()
     };
     let sup = Supervisor::new(bus, vec![fake], config);
     let id = sup.dispatch(conversation("fake")).await.unwrap().agent_id;
     wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     sup.inject(&id, "again").await.unwrap();
     wait_for("idle again", async || {
         sup.state(&id) == Some(AgentState::Idle)
     })
     .await;
-    // 400 ms after the first idle but only ~200 ms after the second: still alive.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 1.2 s after the first idle but only ~0.6 s after the second: still alive.
+    tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(sup.state(&id), Some(AgentState::Idle));
     assert_eq!(wait_terminal(&sup, &id).await, AgentState::Completed);
 }
@@ -757,4 +750,97 @@ async fn invalid_resume_session_id_rejected() {
     let mut p = params("fake", tmp());
     p.resume_session_id = Some("0b9c7e7a-1f2d-4c1e-9a55-3f0c2d7e8a11".into());
     sup.dispatch(p).await.unwrap();
+}
+
+/// helmd's `--enable-fake` adapter runs an endless first turn (`ticks: None`);
+/// a message must still be answered and `finish` must complete the agent.
+#[tokio::test]
+async fn endless_fake_answers_inject_and_finishes() {
+    let (sup, bus) = setup(None, 5).await;
+    let id = sup.dispatch(conversation("fake")).await.unwrap().agent_id;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(sup.inject(&id, "x").await.unwrap(), InjectDelivery::Now);
+    wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
+    assert_eq!(count(&bus, &id, EventKind::TurnCompleted).await, 2);
+    assert_eq!(sup.finish(&id).await.unwrap(), AgentState::Completed);
+    assert_terminal_last(&bus, &id, AgentState::Completed).await;
+}
+
+/// The CLI dying between turns is a failure with the stderr tail, even though
+/// the previous turn succeeded.
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_exit_mid_conversation_is_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let (sup, bus) = conversation_sup(
+        d.path(),
+        &[
+            ("FAKE_CLAUDE_EXIT_AFTER_TURNS", "1".to_string()),
+            ("FAKE_CLAUDE_EXIT", "3".to_string()),
+            ("FAKE_CLAUDE_STDERR", "crashed".to_string()),
+        ],
+        SupervisorConfig::default(),
+    )
+    .await;
+    let id = sup
+        .dispatch(conversation("claude-code"))
+        .await
+        .unwrap()
+        .agent_id;
+    assert_eq!(wait_terminal(&sup, &id).await, AgentState::Failed);
+    let evs = events(&bus, &id).await;
+    let err = evs
+        .iter()
+        .find(|e| e.kind == EventKind::Error)
+        .unwrap_or_else(|| panic!("no error event: {evs:?}"));
+    let err: ErrorPayload = serde_json::from_value(err.payload.clone()).unwrap();
+    assert_eq!(err.code.as_deref(), Some("process"));
+    assert!(err.message.contains("crashed"), "{}", err.message);
+    assert_terminal_last(&bus, &id, AgentState::Failed).await;
+}
+
+/// Answers the first turn at once; on `Finish` takes 400 ms to wrap up.
+struct SlowFinishAdapter;
+
+#[async_trait]
+impl Adapter for SlowFinishAdapter {
+    fn provider(&self) -> &'static str {
+        "slowfinish"
+    }
+    async fn run(&self, mut ctx: RunContext) -> Result<(), AdapterError> {
+        ctx.sink
+            .emit(
+                EventKind::TurnCompleted,
+                serde_json::json!({"ok": true, "subtype": "success"}),
+                None,
+            )
+            .await?;
+        ctx.inbox.recv().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Ok(())
+    }
+}
+
+/// An idle timer that fires while a user `finish` is still in progress must
+/// not relabel it as an idle timeout.
+#[tokio::test]
+async fn idle_timer_does_not_override_user_finish() {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    let config = SupervisorConfig {
+        idle_timeout: Duration::from_millis(200),
+        ..SupervisorConfig::default()
+    };
+    let sup = Supervisor::new(bus.clone(), vec![Arc::new(SlowFinishAdapter)], config);
+    let id = sup
+        .dispatch(conversation("slowfinish"))
+        .await
+        .unwrap()
+        .agent_id;
+    wait_for("idle", async || sup.state(&id) == Some(AgentState::Idle)).await;
+    assert_eq!(sup.finish(&id).await.unwrap(), AgentState::Completed);
+    let last = events(&bus, &id).await.pop().unwrap();
+    let p: StatePayload = serde_json::from_value(last.payload).unwrap();
+    assert_eq!(p.state, AgentState::Completed);
+    assert_eq!(p.reason, None);
 }
