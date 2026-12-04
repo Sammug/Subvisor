@@ -1,6 +1,8 @@
 package dev.helm.jetbrains.toolwindow
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
@@ -14,6 +16,8 @@ import com.intellij.ui.components.JBList
 import com.intellij.util.ui.JBUI
 import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.daemon.TERMINAL_STATES
+import dev.helm.jetbrains.hooks.HooksManager
+import dev.helm.jetbrains.hooks.showTerminalHint
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.settings.HelmSettings
@@ -53,6 +57,7 @@ internal class AgentListPanel(
     private val onSelect: (String?) -> Unit,
 ) {
     private val connection = service<HelmConnection>()
+    private val hooks = service<HooksManager>()
     private val model = CollectionListModel<AgentSummary>()
     private val list = JBList(model)
     private val banner = JBLabel(HelmBundle.message("list.disconnected"), AllIcons.General.Warning, JBLabel.LEFT).apply {
@@ -90,6 +95,10 @@ internal class AgentListPanel(
                 delay(TICK)
                 tick.value++
             }
+        }
+        scope.launch {
+            hooks.refreshIfStale()
+            hooks.cached.collect { tick.value++ }
         }
         scope.launch(Dispatchers.IO) {
             val real = project.basePath?.let(::realPath) ?: return@launch
@@ -143,6 +152,14 @@ internal class AgentListPanel(
         connected = v.state is ConnState.Connected
         banner.isVisible = !connected && agents.isNotEmpty()
         list.emptyText.text = emptyListText(v.state, agents.size)
+        if (showTerminalHint(hooks.cached.value)) {
+            list.emptyText.appendLine(HelmBundle.message("list.hint.terminal") + " ")
+            list.emptyText.appendText(HelmBundle.message("list.hint.terminal.link"), SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES) {
+                ActionManager.getInstance().getAction("Helm.ConnectTerminal")?.let { a ->
+                    ActionUtil.invokeAction(a, list, "HelmEmptyState", null, null)
+                }
+            }
+        }
         hidden.retainAll(agents.keys)
         val visible = visibleAgents(agents.values, v.bases, v.showAll, hidden)
         if (visible != model.items) {

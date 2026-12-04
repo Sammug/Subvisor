@@ -11,6 +11,8 @@ Short, practical notes on `helmd`'s JSON-RPC protocol for anyone writing a clien
 
 Repeat all four after every reconnect.
 
+**Reconnect rule (the Android Studio plugin does this; do not "fix" it).** Seqs only grow within one event log, so after a reconnect a client that has already folded events up to `seenSeq` subscribes with `afterSeq = seenSeq`, not `lastSeq`, when `seenSeq <= lastSeq`. Agents it knows but that `agents.list` no longer returns (for example agents of an earlier daemon run, or ones the list omits) are kept and caught up from the replayed events; agents that are listed come from the snapshot, and replayed events up to the snapshot's `lastSeq` are ignored for them. Pending approvals always come from `approvals.list`. Only if `seenSeq > lastSeq` (a different event log) does the client drop what it had and start from `lastSeq`. Dropping known agents on every reconnect makes finished agents vanish when the daemon restarts; subscribing from `lastSeq` loses events for kept agents.
+
 ## Error codes
 
 Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700), `INVALID_REQUEST` (-32600), `METHOD_NOT_FOUND` (-32601), `INVALID_PARAMS` (-32602, malformed params), `INTERNAL_ERROR` (-32603, e.g. a store failure or more than 64 requests in flight on one connection) and, before `session.hello`, `HELLO_REQUIRED` (-32005).

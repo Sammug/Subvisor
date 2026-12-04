@@ -16,11 +16,33 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 - `verifyPlugin` checks IC 2025.1 and the local Android Studio. Without the local one (CI), it downloads the Android Studio release named by `androidStudioVersion`.
 - VS Code tasks: `plugin: build` and `plugin: runIde`.
 
+## Install from disk
+
+`./gradlew build` writes `build/distributions/helm-jetbrains-*.zip`. In the IDE: Settings | Plugins | gear icon | Install Plugin from Disk..., pick the zip, restart.
+
 ## Starting and stopping the daemon
 
 - Start/Stop Helm (status bar, Tools | Helm) launch `helmd` through `/bin/sh`, so they are **not supported on Windows**.
 - A `helmd` started from the IDE is not tied to the IDE process, but it shares the IDE's process group; its output goes to `$HELM_HOME/helmd.log` (default `~/.helm/helmd.log`).
 - Stop signals only a process whose executable is named `helmd`, so a stale `daemon.json` with a reused pid is ignored.
+
+## Connecting terminal sessions
+
+Helm can also follow and govern Claude Code sessions you start in a terminal. Use **Connect terminal sessions...** (status bar popup or Tools | Helm; also a link in the empty tool window). It explains what it does, then runs `helm hooks install`, which registers a small Claude Code plugin (`claude plugin marketplace add` + `claude plugin install`). **Disconnect terminal sessions** runs `helm hooks uninstall`.
+
+- `helm` is looked up next to the configured `helmd` (Settings | Tools | Helm), then on `PATH`.
+- If the install fails, the dialog shows the manual commands, with a Copy button.
+- If the `helm` binary moved since the install, the entry reads **Repair terminal-session hooks**. If your organization's Claude Code policy blocks plugin hooks, it is disabled and the tooltip names the setting (`helm hooks status --json`, `blockedByPolicy`).
+- Restart running Claude Code sessions after connecting; only new sessions load the plugin.
+- Without installing anything permanently, one session can load the plugin directly: `claude --plugin-dir ~/.helm/claude-plugin` (the directory exists after a first `helm hooks install`).
+
+## Known limitations
+
+- Start/Stop Helm is **not supported on Windows** (see above).
+- Approvals go to the IDE first. If nobody answers within the timeout (Settings | Tools | Helm, default 30 s, 0 = off), the normal terminal prompt appears; answering in the terminal closes the IDE card. If `helmd` is not running, hooks fail open and the terminal prompt appears at once.
+- With Claude Code's `auto` permission mode fewer actions need approval, so fewer reach Helm.
+- Stop on a terminal session is soft (takes effect at its next tool call).
+- Claude Code asks you to trust a folder the first time; accept it or hooks never fire there.
 
 ## Versions
 

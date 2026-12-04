@@ -10,7 +10,7 @@ Local control plane for running, steering and governing AI agents — cloud APIs
 |---|---|---|
 | `daemon/` | Rust cargo workspace: `helmd` daemon, `helm` CLI, `helm-*` crates | Daemon, CLI and Claude Code adapter implemented (M0) |
 | `protocol/` | Generated JSON Schemas + golden fixtures | Generated from `helm-protocol` |
-| `ide/jetbrains/` | Kotlin plugin (Phase 1) | Not started |
+| `ide/jetbrains/` | Kotlin plugin for Android Studio / IntelliJ ([README](ide/jetbrains/README.md)) | Implemented (M1b) |
 | `ide/vscode/` | TS extension (Phase 4) | Not started |
 | `web/` | React Command Center (Phase 3) | Not started |
 | `skills/` | Sample Skill + SOP packages | Not started |
@@ -36,6 +36,10 @@ VS Code tasks (`daemon: run|test|lint`, `protocol: export schema`) and LLDB laun
 2. Be signed in to Claude Code: `claude` must work in a terminal. No API key is needed; Helm uses your existing Claude Code login.
 3. Start the daemon: `helmd`
 4. In another terminal: `helm run "Summarize README.md in one sentence"`, then `helm tail <id>` to replay or follow an agent and `helm kill <id>` to stop it.
+
+### Android Studio
+
+Build the plugin (`cd ide/jetbrains && ./gradlew build`, JDK 21), then Settings | Plugins | Install Plugin from Disk... and pick `build/distributions/helm-jetbrains-*.zip` (supports IntelliJ-platform builds 251-253, including Android Studio). Start Helm from the status bar, then use **Connect terminal sessions...** to include your terminal Claude Code sessions. Details and limitations: [ide/jetbrains/README.md](ide/jetbrains/README.md).
 
 Notes:
 

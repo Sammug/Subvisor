@@ -5,15 +5,23 @@ import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
 import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.daemon.DaemonLauncher
+import dev.helm.jetbrains.hooks.HooksManager
+import dev.helm.jetbrains.hooks.manualCommands
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.awt.datatransfer.StringSelection
 
 internal fun notifyStartFailed(project: Project?, message: String) {
     NotificationGroupManager.getInstance().getNotificationGroup("Helm")
@@ -57,22 +65,80 @@ class OpenHelmAction : HelmAction() {
     }
 }
 
-/** Placeholder: wired in Task 7 (terminal-session hooks). */
+/**
+ * Connect (or repair) terminal-session hooks. The enabled state and text come from [HooksManager.cached]; `update()`
+ * only asks for an asynchronous refresh, it never runs `helm`.
+ */
 class ConnectTerminalSessionsAction : HelmAction() {
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = false
+        val hooks = service<HooksManager>()
+        hooks.refreshIfStale()
+        val s = hooks.cached.value
+        val p = e.presentation
+        p.text = HelmBundle.message(if (s != null && s.installed && !s.helmPathOk) "hooks.repair.text" else "hooks.connect.text")
+        val blocked = s?.blockedByPolicy
+        p.isEnabled = blocked == null && (s == null || !s.installed || !s.helmPathOk)
+        p.description = blocked?.let { HelmBundle.message("hooks.blocked.tooltip", it) }
     }
 
-    override fun actionPerformed(e: AnActionEvent) {}
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project
+        val ok = Messages.showOkCancelDialog(
+            project,
+            HelmBundle.message("hooks.connect.message"),
+            HelmBundle.message("hooks.connect.title"),
+            HelmBundle.message("hooks.connect.ok"),
+            Messages.getCancelButton(),
+            Messages.getQuestionIcon(),
+        ) == Messages.OK
+        if (!ok) return
+        service<HooksManager>().launch {
+            val r = service<HooksManager>().install()
+            withContext(Dispatchers.EDT) {
+                r.onSuccess { notifyHooks(project, HelmBundle.message("hooks.connect.done"), NotificationType.INFORMATION) }
+                    .onFailure { showManualCommands(project, it.message.orEmpty()) }
+            }
+        }
+    }
 }
 
-/** Placeholder: wired in Task 7 (terminal-session hooks). */
 class DisconnectTerminalSessionsAction : HelmAction() {
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = false
+        val hooks = service<HooksManager>()
+        hooks.refreshIfStale()
+        e.presentation.isEnabled = hooks.cached.value?.installed == true
     }
 
-    override fun actionPerformed(e: AnActionEvent) {}
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project
+        service<HooksManager>().launch {
+            val r = service<HooksManager>().uninstall()
+            withContext(Dispatchers.EDT) {
+                r.onSuccess { notifyHooks(project, HelmBundle.message("hooks.disconnect.done"), NotificationType.INFORMATION) }
+                    .onFailure {
+                        Messages.showErrorDialog(project, it.message.orEmpty(), HelmBundle.message("hooks.disconnect.failed.title"))
+                    }
+            }
+        }
+    }
+}
+
+private fun notifyHooks(project: Project?, message: String, type: NotificationType) {
+    NotificationGroupManager.getInstance().getNotificationGroup("Helm")
+        .createNotification(message, type)
+        .notify(project)
+}
+
+/** Shows what went wrong and the manual commands, with a Copy button for them. */
+internal fun showManualCommands(project: Project?, output: String) {
+    val commands = manualCommands(output)
+    val text = if (commands.isEmpty()) output else output + "\n\n" + HelmBundle.message("hooks.failed.manual") + "\n" + commands
+    val copy = HelmBundle.message("hooks.failed.copy")
+    val choice = Messages.showDialog(
+        project, text, HelmBundle.message("hooks.failed.title"),
+        arrayOf(copy, HelmBundle.message("hooks.failed.close")), 1, Messages.getErrorIcon(),
+    )
+    if (choice == 0) CopyPasteManager.getInstance().setContents(StringSelection(commands.ifEmpty { output }))
 }
 
 internal fun notifySettingsFailed(message: String) {

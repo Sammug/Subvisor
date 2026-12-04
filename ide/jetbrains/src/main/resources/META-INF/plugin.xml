@@ -41,7 +41,6 @@
             <action id="Helm.Stop" class="dev.helm.jetbrains.ui.StopHelmAction"/>
             <action id="Helm.Open" class="dev.helm.jetbrains.ui.OpenHelmAction"/>
             <separator/>
-            <!-- Wired in Task 7. -->
             <action id="Helm.ConnectTerminal" class="dev.helm.jetbrains.ui.ConnectTerminalSessionsAction"/>
             <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"/>
             <add-to-group group-id="ToolsMenu" anchor="last"/>
