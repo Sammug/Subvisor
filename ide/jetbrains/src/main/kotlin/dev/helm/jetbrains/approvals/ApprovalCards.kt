@@ -1,0 +1,167 @@
+package dev.helm.jetbrains.approvals
+
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.RpcException
+import dev.helm.jetbrains.rpc.call
+import dev.helm.jetbrains.toolwindow.AgentActions
+import dev.helm.protocol.Approval
+import dev.helm.protocol.ApprovalDecision
+import dev.helm.protocol.ApprovalRespondParams
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import java.time.Instant
+import java.time.format.DateTimeParseException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/** Where a card is in answering its approval. Only [Pending] and [Failed] cards can be answered. */
+sealed interface CardStatus {
+    data object Pending : CardStatus
+
+    /** `approval.respond` is in flight, or was sent and `approval.resolved` hasn't been folded yet. */
+    data object Sending : CardStatus
+
+    /** The daemon said `APPROVAL_RESOLVED`: someone answered first, or it was settled otherwise. Shown briefly. */
+    data object AlreadyAnswered : CardStatus
+
+    /** The daemon said `APPROVAL_NOT_FOUND` (e.g. it restarted). Shown briefly. */
+    data object NoLongerPending : CardStatus
+
+    data class Failed(val reason: String) : CardStatus
+}
+
+data class CardModel(val approval: Approval, val status: CardStatus) {
+    val actionable: Boolean get() = status == CardStatus.Pending || status is CardStatus.Failed
+}
+
+enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, Failed }
+
+/**
+ * The approval cards: one per pending approval of [approvals] (`HelmConnection.approvals`, the connection's fold of
+ * `approvals.list` and the approval events), with the state of answering it. Shared by every tool window and the
+ * notifications, so an answer given in one place disables it everywhere.
+ *
+ * A card goes when the connection folds `approval.resolved`, whoever answered. Answering a card that is no longer
+ * pending, or that is being answered, sends nothing. An `APPROVAL_RESOLVED` reply (it was answered elsewhere just
+ * before) shows "Already answered" for [linger], then the card goes even if the event hasn't arrived yet.
+ */
+@Service(Service.Level.APP)
+class ApprovalCards internal constructor(
+    private val scope: CoroutineScope,
+    private val approvals: StateFlow<Map<String, Approval>>,
+    private val linger: Duration = DEFAULT_LINGER,
+    private val send: suspend (ApprovalRespondParams) -> Unit,
+) {
+    /** Used by the platform. */
+    constructor(scope: CoroutineScope) : this(scope, service<HelmConnection>().approvals, DEFAULT_LINGER, { p ->
+        service<HelmConnection>().call<ApprovalRespondParams, JsonObject>("approval.respond", p)
+    })
+
+    /**
+     * Status overrides by approval id: anything but [CardStatus.Pending], or [Local.Dismissed]. Never removed once the
+     * approval is settled ([cards] may not have seen it settle yet, and would show it again as pending); only the
+     * oldest beyond [MAX_OVERRIDES] are dropped. Insertion-ordered.
+     */
+    private val local = MutableStateFlow<Map<String, Local>>(emptyMap())
+
+    private sealed interface Local {
+        /** Shown with [status]; for the brief statuses, after [approval] is no longer pending too. */
+        data class Shown(val approval: Approval, val status: CardStatus) : Local
+
+        /** Hidden, also while [approvals] still lists it. */
+        data object Dismissed : Local
+    }
+
+    /** The cards, oldest request first. */
+    val cards: StateFlow<List<CardModel>> = combine(approvals, local) { pending, overrides ->
+        val shown = pending.values.mapNotNull { a ->
+            when (val o = overrides[a.approvalId]) {
+                null -> CardModel(a, CardStatus.Pending)
+                is Local.Shown -> CardModel(a, o.status)
+                Local.Dismissed -> null
+            }
+        }
+        val brief = overrides.values.filterIsInstance<Local.Shown>()
+            .filter { it.approval.approvalId !in pending && it.status.isBrief() }
+            .map { CardModel(it.approval, it.status) }
+        // As instants: ISO timestamps with and without fractional seconds don't sort as text.
+        (shown + brief).sortedWith(compareBy({ requestedAt(it.approval) }, { it.approval.approvalId }))
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * Answers [approvalId] with [decision] (and [message], the reason for a deny). A no-op ([RespondOutcome.Ignored])
+     * unless its card is pending or failed: no stale answer is ever sent for an approval the connection no longer lists.
+     */
+    suspend fun respond(approvalId: String, decision: ApprovalDecision, message: String? = null): RespondOutcome {
+        val approval = approvals.value[approvalId] ?: return RespondOutcome.Ignored
+        var claimed = false
+        local.update { m ->
+            val current = m[approvalId]
+            claimed = current == null || (current is Local.Shown && current.status is CardStatus.Failed)
+            if (claimed) capped(m + (approvalId to Local.Shown(approval, CardStatus.Sending))) else m
+        }
+        if (!claimed) return RespondOutcome.Ignored
+        return try {
+            send(ApprovalRespondParams(approvalId, decision, message?.ifBlank { null }))
+            RespondOutcome.Sent
+        } catch (e: CancellationException) {
+            local.update { it - approvalId }
+            throw e
+        } catch (e: RpcException) {
+            when (e.code) {
+                APPROVAL_RESOLVED -> brief(approval, CardStatus.AlreadyAnswered).let { RespondOutcome.AlreadyAnswered }
+                APPROVAL_NOT_FOUND -> brief(approval, CardStatus.NoLongerPending).let { RespondOutcome.NoLongerPending }
+                else -> failed(approval, e)
+            }
+        } catch (e: Exception) {
+            failed(approval, e)
+        }
+    }
+
+    private fun capped(m: Map<String, Local>): Map<String, Local> =
+        if (m.size <= MAX_OVERRIDES) m else m.entries.drop(m.size - MAX_OVERRIDES).associate { it.toPair() }
+
+    private fun brief(approval: Approval, status: CardStatus) {
+        val id = approval.approvalId
+        local.update { it + (id to Local.Shown(approval, status)) }
+        scope.launch {
+            delay(linger)
+            // Hidden for good, also if approval.resolved hasn't arrived yet.
+            local.update { m -> m + (id to Local.Dismissed) }
+        }
+    }
+
+    private fun failed(approval: Approval, e: Exception): RespondOutcome {
+        LOG.info("approval.respond ${approval.approvalId} failed: ${e.message}")
+        local.update { it + (approval.approvalId to Local.Shown(approval, CardStatus.Failed(AgentActions.describe(e)))) }
+        return RespondOutcome.Failed
+    }
+
+    private fun requestedAt(a: Approval): Instant = try {
+        Instant.parse(a.requestedAt)
+    } catch (_: DateTimeParseException) {
+        Instant.EPOCH
+    }
+
+    private fun CardStatus.isBrief() = this == CardStatus.AlreadyAnswered || this == CardStatus.NoLongerPending
+
+    companion object {
+        private val LOG = logger<ApprovalCards>()
+        const val APPROVAL_NOT_FOUND = -32007
+        const val APPROVAL_RESOLVED = -32008
+        private val DEFAULT_LINGER = 2.seconds
+        private const val MAX_OVERRIDES = 1000
+    }
+}

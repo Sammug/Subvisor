@@ -7,6 +7,7 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
@@ -31,6 +32,7 @@ class HelmToolWindowFactory : ToolWindowFactory, DumbAware {
         Disposer.register(content, panel)
         toolWindow.contentManager.addContent(content)
         toolWindow.setTitleActions(listOf(ClearFinishedAction(panel)))
+        project.service<HelmToolWindowHost>().panel = panel
     }
 
     companion object {
@@ -42,7 +44,13 @@ class HelmToolWindowFactory : ToolWindowFactory, DumbAware {
 @Service(Service.Level.PROJECT)
 class HelmProjectScope(val cs: CoroutineScope)
 
-internal class HelmToolWindowPanel(project: Project) : Disposable {
+/** The project's Helm tool window content, once created (for the approval notifications). EDT. */
+@Service(Service.Level.PROJECT)
+class HelmToolWindowHost {
+    internal var panel: HelmToolWindowPanel? = null
+}
+
+internal class HelmToolWindowPanel(private val project: Project) : Disposable {
     // Background by default; UI work switches to the EDT. Non-modal: the output view writes its document there.
     private val scope = project.service<HelmProjectScope>().cs.let { parent ->
         CoroutineScope(
@@ -64,8 +72,15 @@ internal class HelmToolWindowPanel(project: Project) : Disposable {
 
     fun clearFinished() = list.clearFinished()
 
+    /** The agent shown in the detail panel, if any. */
+    val shownAgent: String? get() = detail.selectedAgent.value
+
+    /** Selects [agentId] in the list (now, or once it is listed). */
+    fun select(agentId: String) = list.select(agentId)
+
     override fun dispose() {
         scope.cancel()
+        project.serviceIfCreated<HelmToolWindowHost>()?.let { if (it.panel === this) it.panel = null }
     }
 }
 

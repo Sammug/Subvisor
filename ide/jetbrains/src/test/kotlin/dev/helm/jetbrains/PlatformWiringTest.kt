@@ -1,7 +1,11 @@
 package dev.helm.jetbrains
 
 import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.notification.NotificationGroupManager
 import com.intellij.openapi.application.ApplicationManager
+import dev.helm.jetbrains.approvals.ApprovalCards
+import dev.helm.jetbrains.approvals.ApprovalNotifier
+import dev.helm.jetbrains.approvals.EditRefresher
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.helm.jetbrains.daemon.DaemonLauncher
 import dev.helm.jetbrains.rpc.ConnState
@@ -18,5 +22,9 @@ class PlatformWiringTest : BasePlatformTestCase() {
         for (id in listOf("Helm.Menu", "Helm.Start", "Helm.Stop", "Helm.Open", "Helm.ConnectTerminal", "Helm.DisconnectTerminal")) {
             assertNotNull(id, ActionManager.getInstance().getAction(id))
         }
+        assertNotNull(app.getService(ApprovalCards::class.java))
+        assertNotNull(app.getService(EditRefresher::class.java))
+        assertNotNull(project.getService(ApprovalNotifier::class.java))
+        assertNotNull(NotificationGroupManager.getInstance().getNotificationGroup("Helm approvals"))
     }
 }

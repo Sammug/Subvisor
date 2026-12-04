@@ -297,7 +297,7 @@ private fun path(s: String): Path? = try {
 }
 
 /** [p] with symlinks resolved (I/O: not on the EDT), or null when it doesn't exist. */
-private fun realPath(p: String): String? = try {
+internal fun realPath(p: String): String? = try {
     Path.of(p).toRealPath().toString()
 } catch (_: java.io.IOException) {
     null

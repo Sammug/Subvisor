@@ -26,13 +26,17 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filterIsInstance
@@ -95,6 +99,14 @@ class HelmConnection internal constructor(
 
     /** Pending approvals by approval id. `toolInput` is the unredacted one from `approvals.list` when known. */
     val approvals: StateFlow<Map<String, Approval>> = _approvals.asStateFlow()
+
+    private val _liveEvents = MutableSharedFlow<Event>(extraBufferCapacity = LIVE_EVENTS_BUFFER, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Every agent's events as the main connection folds them (after [agents] and [approvals] are updated), live and
+     * from the catch-up after a reconnect. Not replayed; a slow collector loses the oldest.
+     */
+    val liveEvents: SharedFlow<Event> = _liveEvents.asSharedFlow()
 
     @Volatile
     private var live: RpcClient? = null
@@ -233,7 +245,10 @@ class HelmConnection internal constructor(
                 launch { for (ignored in s.refreshApprovals) refresh { upgradeApprovals(client) } }
                 // Collecting before subscribing: the client's event flow doesn't replay.
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    client.events.collect { ev -> fold.withLock { apply(ev) } }
+                    client.events.collect { ev ->
+                        fold.withLock { apply(ev) }
+                        _liveEvents.tryEmit(ev)
+                    }
                 }
                 client.request<SubscribeParams, JsonObject>("events.subscribe", SubscribeParams(afterSeq = afterSeq))
 
@@ -426,6 +441,7 @@ class HelmConnection internal constructor(
         private val MAX_BACKOFF = 30.seconds
         private val POLL_INTERVAL = 2.seconds
         private val EVENTS_RETRY = 1.seconds
+        private const val LIVE_EVENTS_BUFFER = 256
         private const val PROTOCOL = 1L
         private const val TERMINAL_PREFIX = "term_"
         private val EMPTY = JsonObject(emptyMap())

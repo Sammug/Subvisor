@@ -1,0 +1,275 @@
+package dev.helm.jetbrains.approvals
+
+import com.intellij.diff.DiffContentFactory
+import com.intellij.diff.DiffManager
+import com.intellij.diff.requests.SimpleDiffRequest
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
+import com.intellij.openapi.components.service
+import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.NamedColorUtil
+import com.intellij.util.ui.UIUtil
+import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.toolwindow.HelmProjectScope
+import dev.helm.jetbrains.toolwindow.str
+import dev.helm.jetbrains.toolwindow.summarizeArgs
+import dev.helm.protocol.Approval
+import dev.helm.protocol.ApprovalDecision
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import java.awt.BorderLayout
+import java.awt.Font
+import java.awt.FlowLayout
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+
+/** A card's text: "<tool> · <agent>", then what it acts on (path, command, …) and, for `Bash`, its description. */
+internal data class CardText(val title: String, val target: String, val detail: String?)
+
+internal fun cardText(a: Approval, agentTitle: String): CardText {
+    val input = a.toolInput as? JsonObject
+    val title = HelmBundle.message("approval.card.title", a.toolName, agentTitle)
+    return if (a.toolName == "Bash") {
+        CardText(title, input.str("command").orEmpty(), input.str("description"))
+    } else {
+        val target = input.str("file_path") ?: input.str("notebook_path") ?: a.filePath ?: summarizeArgs(a.toolInput)
+        CardText(title, target, null)
+    }
+}
+
+/**
+ * Answers [approvalId] through [ApprovalCards] on the project's scope (so it isn't cancelled with a tool window), then
+ * calls [onOutcome] on the EDT unless the project is gone.
+ */
+internal fun answer(
+    project: Project,
+    approvalId: String,
+    decision: ApprovalDecision,
+    message: String? = null,
+    onOutcome: (RespondOutcome) -> Unit = {},
+) {
+    project.service<HelmProjectScope>().cs.launch {
+        val outcome = service<ApprovalCards>().respond(approvalId, decision, message)
+        withContext(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
+            if (!project.isDisposed) onOutcome(outcome)
+        }
+    }
+}
+
+/**
+ * One approval card in the agent detail panel: what the agent asks for, the raw input when there is no diff
+ * (with "could not preview: …" when there should have been one), and View Diff, Approve and Reject….
+ *
+ * EDT-confined. The preview is computed off the EDT on [scope] (the tool window's), from the approval in
+ * `HelmConnection.approvals` and the file on disk; again on View Diff, so the diff shows the file as it is then.
+ */
+internal class ApprovalCard(
+    private val project: Project,
+    private val scope: CoroutineScope,
+    model: CardModel,
+) {
+    private var model: CardModel = model
+    private var agentTitle = ""
+    private var cwd: String? = null
+    private var preview: PreviewResult? = null
+    private var previewJob: Job? = null
+
+    private val title = JBLabel().apply { font = JBFont.label().asBold() }
+    private val target = JBLabel().apply { font = monospaced() }
+    private val detail = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
+    private val reason = JBLabel().apply { foreground = NamedColorUtil.getErrorForeground() }
+    private val raw = JBTextArea().apply {
+        isEditable = false
+        lineWrap = true
+        font = monospaced()
+        rows = RAW_ROWS
+    }
+    private val rawPane = JBScrollPane(raw).apply { isVisible = false }
+    private val status = JBLabel()
+
+    private val viewDiff = JButton(HelmBundle.message("approval.card.viewDiff")).apply {
+        isVisible = false
+        addActionListener { viewDiff() }
+    }
+    private val approve = JButton(HelmBundle.message("approval.card.approve")).apply { addActionListener { approve() } }
+    private val reject = JButton(HelmBundle.message("approval.card.reject")).apply { addActionListener { reject() } }
+
+    val component: JComponent = JPanel(BorderLayout()).apply {
+        border = JBUI.Borders.compound(
+            JBUI.Borders.emptyBottom(4),
+            JBUI.Borders.compound(JBUI.Borders.customLine(JBColor.border(), 1), JBUI.Borders.empty(6, 8)),
+        )
+        val text = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            isOpaque = false
+            listOf(title, target, detail, reason, rawPane).forEach {
+                it.alignmentX = JComponent.LEFT_ALIGNMENT
+                add(it)
+            }
+        }
+        val buttons = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.emptyTop(4)
+            listOf(viewDiff, approve, reject, status).forEach { add(it) }
+        }
+        add(text, BorderLayout.CENTER)
+        add(buttons, BorderLayout.SOUTH)
+    }
+
+    val approvalId: String get() = model.approval.approvalId
+
+    /** Shows [m]; recomputes the preview when the approval itself changed (e.g. its input upgraded from `approvals.list`). */
+    fun update(m: CardModel, agentTitle: String, cwd: String?) {
+        val reload = preview == null || m.approval != model.approval || cwd != this.cwd
+        model = m
+        this.agentTitle = agentTitle
+        this.cwd = cwd
+        val t = cardText(m.approval, agentTitle)
+        title.text = t.title
+        target.text = t.target.lineSequence().first().let { if (it.length > TARGET_MAX) it.take(TARGET_MAX - 1) + "…" else it }
+        target.toolTipText = t.target.takeIf { it.isNotEmpty() }
+        detail.text = t.detail.orEmpty()
+        detail.isVisible = !t.detail.isNullOrEmpty()
+        renderStatus()
+        if (reload) refreshPreview()
+    }
+
+    private fun renderStatus() {
+        val actionable = model.actionable
+        approve.isEnabled = actionable
+        reject.isEnabled = actionable
+        val s = model.status
+        status.foreground = if (s is CardStatus.Failed) NamedColorUtil.getErrorForeground() else UIUtil.getContextHelpForeground()
+        status.text = when (s) {
+            CardStatus.Pending -> ""
+            CardStatus.Sending -> HelmBundle.message("approval.card.sending")
+            CardStatus.AlreadyAnswered -> HelmBundle.message("approval.card.alreadyAnswered")
+            CardStatus.NoLongerPending -> HelmBundle.message("approval.card.noLongerPending")
+            is CardStatus.Failed -> HelmBundle.message("approval.card.failed", s.reason)
+        }
+    }
+
+    private fun refreshPreview(then: (PreviewResult) -> Unit = {}) {
+        previewJob?.cancel()
+        val approval = model.approval
+        val dir = cwd
+        previewJob = scope.launch(Dispatchers.IO) {
+            val p = loadPreview(approval, dir)
+            withContext(Dispatchers.EDT) {
+                if (approval != model.approval) return@withContext
+                showPreview(p)
+                then(p)
+            }
+        }
+    }
+
+    private fun showPreview(p: PreviewResult) {
+        preview = p
+        val diff = p is PreviewResult.Diff
+        viewDiff.isVisible = diff
+        val why = (p as? PreviewResult.Raw)?.reason.orEmpty()
+        reason.text = why
+        reason.isVisible = why.isNotEmpty()
+        // Bash shows its command and description already; other tools without a diff show their input.
+        val showRaw = !diff && (why.isNotEmpty() || model.approval.toolName != "Bash")
+        raw.text = if (showRaw) rawInput(model.approval.toolInput) else ""
+        raw.caretPosition = 0
+        rawPane.isVisible = showRaw && raw.text.isNotEmpty()
+        component.revalidate()
+        component.repaint()
+    }
+
+    private fun viewDiff() {
+        // Re-read the file: it may have changed since the card was built.
+        refreshPreview { p -> if (p is PreviewResult.Diff) showDiff(p) }
+    }
+
+    private fun showDiff(d: PreviewResult.Diff) {
+        if (project.isDisposed) return
+        val name = fileName(d.path)
+        val type = FileTypeManager.getInstance().getFileTypeByFileName(name)
+        val factory = DiffContentFactory.getInstance()
+        val request = SimpleDiffRequest(
+            HelmBundle.message("approval.diff.title", name),
+            factory.create(project, StringUtil.convertLineSeparators(d.before), type),
+            factory.create(project, StringUtil.convertLineSeparators(d.after), type),
+            HelmBundle.message("approval.diff.current"),
+            HelmBundle.message("approval.diff.proposed", agentTitle),
+        )
+        DiffManager.getInstance().showDiff(project, request)
+    }
+
+    private fun approve() {
+        if (!model.actionable) return
+        disable()
+        answer(project, approvalId, ApprovalDecision.Allow)
+    }
+
+    private fun reject() {
+        if (!model.actionable) return
+        val id = approvalId
+        val reason = Messages.showInputDialog(
+            project,
+            HelmBundle.message("approval.reject.message"),
+            HelmBundle.message("approval.reject.title"),
+            null,
+            "",
+            null,
+        ) ?: return
+        // If it was answered elsewhere while the dialog was open, ApprovalCards sends nothing.
+        disable()
+        answer(project, id, ApprovalDecision.Deny, reason.trim())
+    }
+
+    /** Right away on a click; the card's status (Sending, then gone, or Failed) follows from [ApprovalCards]. */
+    private fun disable() {
+        approve.isEnabled = false
+        reject.isEnabled = false
+    }
+
+    fun dispose() {
+        previewJob?.cancel()
+    }
+
+    private companion object {
+        const val RAW_ROWS = 6
+        const val RAW_MAX = 4000
+        const val TARGET_MAX = 160
+        val PRETTY = Json { prettyPrint = true }
+
+        fun rawInput(input: JsonElement?): String {
+            if (input == null) return ""
+            val s = PRETTY.encodeToString(JsonElement.serializer(), input)
+            return if (s.length > RAW_MAX) s.take(RAW_MAX - 1) + "…" else s
+        }
+
+        /** Monospaced, at the (already scaled) label size. */
+        fun monospaced() = Font(Font.MONOSPACED, Font.PLAIN, JBFont.label().size)
+
+        fun fileName(path: String): String = try {
+            Path.of(path).fileName?.toString() ?: path
+        } catch (_: InvalidPathException) {
+            path
+        }
+    }
+}

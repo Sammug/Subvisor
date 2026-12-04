@@ -26,6 +26,9 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.NamedColorUtil
 import com.intellij.util.ui.UIUtil
 import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.approvals.ApprovalCard
+import dev.helm.jetbrains.approvals.ApprovalCards
+import dev.helm.jetbrains.approvals.CardModel
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.RpcException
@@ -69,7 +72,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * The selected agent: header (title, cwd, branch/worktree), live output, a slot for approval cards (Task 5),
+ * The selected agent: header (title, cwd, branch/worktree), live output, its pending approval cards ([ApprovalCard]),
  * the message box and the per-agent action buttons ([AgentActions.available]).
  *
  * RPCs run on the project's scope ([HelmProjectScope]), so an End session or Take over in flight isn't cancelled
@@ -83,6 +86,10 @@ internal class AgentDetailPanel(
     private val selectAgent: (String) -> Unit,
 ) : Disposable {
     private val connection = service<HelmConnection>()
+    private val approvals = service<ApprovalCards>()
+
+    /** The shown agent's approval cards by approval id, in [approvalSlot]. EDT. */
+    private val cardViews = LinkedHashMap<String, ApprovalCard>()
     private val selected = MutableStateFlow<String?>(null)
     private val output = OutputView().also { Disposer.register(this, it) }
 
@@ -102,7 +109,7 @@ internal class AgentDetailPanel(
     /** The agent shown, if any (for the approval cards in [approvalSlot]). */
     val selectedAgent: StateFlow<String?> = selected.asStateFlow()
 
-    /** Approval cards for the shown agent go here (Task 5). Hidden while empty. */
+    /** Approval cards for the shown agent. Hidden while empty. */
     val approvalSlot: JPanel = JPanel().apply {
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
         isVisible = false
@@ -139,6 +146,39 @@ internal class AgentDetailPanel(
                     delay(THROTTLE)
                 }
         }
+        scope.launch {
+            combine(selected, approvals.cards, connection.agents) { id, cards, agents ->
+                val a = id?.let { agents[it] }
+                CardsView(id, cards.filter { it.approval.agentId == id }, a?.let(::displayTitle) ?: id.orEmpty(), a?.cwd?.ifEmpty { null })
+            }
+                .conflate()
+                .collect { v -> withContext(Dispatchers.EDT) { if (!disposed && v.agentId == selected.value) renderCards(v) } }
+        }
+    }
+
+    private data class CardsView(val agentId: String?, val cards: List<CardModel>, val agentTitle: String, val cwd: String?)
+
+    /** What [approvalSlot] shows. EDT. */
+    private var shownCards: CardsView? = null
+
+    /** Shows [v]'s cards: new ones added, gone ones removed, the rest updated in place. EDT. */
+    private fun renderCards(v: CardsView) {
+        if (v == shownCards) return // agents change on every event
+        val sameCards = shownCards?.cards?.map { it.approval.approvalId } == v.cards.map { it.approval.approvalId }
+        shownCards = v
+        val ids = v.cards.map { it.approval.approvalId }.toSet()
+        cardViews.keys.filter { it !in ids }.forEach { cardViews.remove(it)?.dispose() }
+        for (c in v.cards) {
+            cardViews.getOrPut(c.approval.approvalId) { ApprovalCard(project, scope, c) }.update(c, v.agentTitle, v.cwd)
+        }
+        if (!sameCards) {
+            // Only when cards come or go: re-adding a component drops a focused button's focus.
+            approvalSlot.removeAll()
+            v.cards.forEach { c -> approvalSlot.add(cardViews.getValue(c.approval.approvalId).component.apply { alignmentX = JComponent.LEFT_ALIGNMENT }) }
+        }
+        approvalSlot.isVisible = v.cards.isNotEmpty()
+        approvalSlot.revalidate()
+        approvalSlot.repaint()
     }
 
     private fun agentPanel(): JComponent {
@@ -183,6 +223,7 @@ internal class AgentDetailPanel(
         follow.isVisible = false
         message.text = ""
         summary = null
+        renderCards(CardsView(agentId, emptyList(), "", null))
         if (agentId == null) {
             cards.show(component, EMPTY)
             return
@@ -435,6 +476,8 @@ internal class AgentDetailPanel(
     override fun dispose() {
         disposed = true
         eventsJob?.cancel()
+        cardViews.values.forEach { it.dispose() }
+        cardViews.clear()
     }
 
     private class TakeOverDialog(project: Project) : DialogWrapper(project) {
