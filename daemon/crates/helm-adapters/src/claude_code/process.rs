@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 
+use helm_protocol::EventKind;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -86,6 +87,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--permission-prompts",
         "none",
     ]);
@@ -138,9 +140,18 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
     // The writer task holds the receiver until stdin closes, so this cannot fail.
     let _ = input_tx.send(user_line(&ctx.prompt));
     let mut input = Some(input_tx);
-    // Messages sent whose `result` has not arrived yet (a message sent mid-turn
-    // is answered as its own turn, ADR-0003 finding 4).
-    let mut pending: u64 = 1;
+    // Sent versus acknowledged (ADR-0003 finding 4b): a message sent mid-turn
+    // may be answered as its own turn or folded into the current one, so
+    // `result` lines do not pair with messages. `--replay-user-messages` echoes
+    // each message as the CLI consumes it (before the `result` of the turn that
+    // consumed it). `sent`: written to stdin; `acked`: echoed back.
+    let mut sent: u64 = 1;
+    let mut acked: u64 = 0;
+    // `acked` at the latest `result`; the difference is what that turn answered.
+    let mut acked_at_result: u64 = 0;
+    // The latest line of note was a `result` and every message sent had been
+    // consumed by then: the conversation is between turns.
+    let mut settled = false;
 
     let tail: Tail = Arc::default();
     let tail_w = tail.clone();
@@ -161,7 +172,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
     let mut mapper = Mapper::new(ctx.cwd.display().to_string(), cli_version);
     let mut lines = BufReader::new(stdout).lines();
 
-    // Set once stdin is closed and every message has its `result`: claude then
+    // Set once stdin is closed and the conversation is settled: claude then
     // gets `kill_grace` to exit before its process group is killed.
     let mut linger: Option<tokio::time::Instant> = None;
     let grace = cfg.kill_grace;
@@ -184,20 +195,44 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                 Some(AdapterInput::Message(text)) => {
                     if let Some(tx) = &input {
                         let _ = tx.send(user_line(&text));
-                        pending += 1;
+                        sent += 1;
+                        settled = false;
                     }
                 }
                 Some(AdapterInput::Finish) | None => {
                     input = None;
-                    if pending == 0 {
+                    if settled {
                         start_linger(&mut linger);
                     }
                 }
             },
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
-                    let results = mapper.results();
-                    for (kind, payload, usage) in mapper.map_line(&line) {
+                    let (results, replays) = (mapper.results(), mapper.replays());
+                    let mapped = mapper.map_line(&line);
+                    if mapper.replays() > replays {
+                        acked = (acked + (mapper.replays() - replays)).min(sent);
+                        settled = false;
+                    }
+                    let is_result = mapper.results() > results;
+                    let mut answered = 0;
+                    if is_result {
+                        // No echo since the previous `result` (e.g. an error
+                        // before the message was consumed): the turn answered
+                        // one message, as without replays.
+                        if acked == acked_at_result && acked < sent {
+                            acked += 1;
+                        }
+                        answered = u32::try_from(acked - acked_at_result).unwrap_or(u32::MAX);
+                        acked_at_result = acked;
+                        settled = acked == sent;
+                    }
+                    for (kind, payload, usage) in mapped {
+                        let emit = if kind == EventKind::TurnCompleted {
+                            ctx.sink.turn_completed(payload, answered)
+                        } else {
+                            ctx.sink.emit(kind, payload, usage)
+                        };
                         tokio::select! {
                             () = ctx.cancel.cancelled() => {
                                 terminate(&mut child, pgid, cfg).await;
@@ -205,7 +240,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                                 stderr_task.abort();
                                 return Err(AdapterError::Cancelled);
                             }
-                            r = ctx.sink.emit(kind, payload, usage) => {
+                            r = emit => {
                                 if let Err(e) = r {
                                     terminate(&mut child, pgid, cfg).await;
                                     write.abort();
@@ -215,21 +250,22 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                             }
                         }
                     }
-                    if mapper.results() > results {
-                        pending = pending.saturating_sub(1);
+                    if is_result && settled {
                         if ctx.finish_after_first_result {
                             input = None;
                         }
-                        if input.is_none() && pending == 0 {
+                        if input.is_none() {
                             start_linger(&mut linger);
                         }
                     }
                 }
                 Ok(None) => {
-                    // Stdout ended. Only after `Finish` with every message answered is
-                    // that the normal end; otherwise the CLI died mid-conversation and
-                    // an earlier turn's success must not be reported as the outcome.
-                    let expected = input.is_none() && pending == 0;
+                    // Stdout ended. Only after `Finish` with the conversation settled
+                    // is that the normal end; otherwise (stdin open, a message not
+                    // consumed, or a consumed one without its `result`) the CLI died
+                    // mid-conversation and an earlier turn's success must not be
+                    // reported as the outcome.
+                    let expected = input.is_none() && settled;
                     let outcome = if expected { mapper.outcome() } else { None };
                     // Once a result was seen, the exit wait is bounded either way.
                     let deadline = linger.or_else(|| {

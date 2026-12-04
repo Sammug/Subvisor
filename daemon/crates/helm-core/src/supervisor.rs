@@ -243,7 +243,8 @@ struct AgentEntry {
     finish_requested: bool,
     /// `reason` of the terminal state when the agent ends normally (e.g. idle timeout).
     finish_reason: Option<String>,
-    /// Messages sent whose turn has not completed yet.
+    /// Messages sent not yet answered by a completed turn (one turn may
+    /// answer several, ADR-0003 finding 4b).
     outstanding: u32,
     /// Bumped on every `running ⇄ idle` change; a stale idle timer sees a new value.
     idle_epoch: u64,
@@ -464,6 +465,20 @@ struct BusSink {
     model: Option<String>,
 }
 
+impl BusSink {
+    fn draft(&self, kind: EventKind, payload: Value, usage: Option<Usage>) -> EventDraft {
+        EventDraft {
+            agent_id: self.agent_id.clone(),
+            task_id: Some(self.task_id.clone()),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            kind,
+            payload,
+            usage,
+        }
+    }
+}
+
 #[async_trait]
 impl EventSink for BusSink {
     async fn emit(
@@ -472,6 +487,9 @@ impl EventSink for BusSink {
         payload: Value,
         usage: Option<Usage>,
     ) -> anyhow::Result<()> {
+        if kind == EventKind::TurnCompleted {
+            return self.turn_completed(payload, 1).await;
+        }
         let Some(sup) = self.sup.upgrade() else {
             anyhow::bail!("supervisor is gone");
         };
@@ -481,21 +499,17 @@ impl EventSink for BusSink {
         {
             e.session_id = Some(sid.to_string());
         }
-        let draft = EventDraft {
-            agent_id: self.agent_id.clone(),
-            task_id: Some(self.task_id.clone()),
-            provider: self.provider.clone(),
-            model: self.model.clone(),
-            kind,
-            payload,
-            usage,
+        let ev = sup.bus.publish(self.draft(kind, payload, usage)).await?;
+        sup.record(&ev);
+        Ok(())
+    }
+
+    async fn turn_completed(&self, payload: Value, messages: u32) -> anyhow::Result<()> {
+        let Some(sup) = self.sup.upgrade() else {
+            anyhow::bail!("supervisor is gone");
         };
-        if kind == EventKind::TurnCompleted {
-            sup.turn_completed(&self.agent_id, draft).await?;
-        } else {
-            let ev = sup.bus.publish(draft).await?;
-            sup.record(&ev);
-        }
+        let draft = self.draft(EventKind::TurnCompleted, payload, None);
+        sup.turn_completed(&self.agent_id, draft, messages).await?;
         Ok(())
     }
 }
@@ -943,9 +957,9 @@ impl Supervisor {
 
     /// Send a user message to an agent.
     ///
-    /// Helm-run: delivered now. Claude Code queues a message sent mid-turn
-    /// and answers it as the next turn, so a running agent accepts messages
-    /// too. `message.user` is persisted before the adapter sees the message.
+    /// Helm-run: delivered now. Claude Code takes a message sent mid-turn
+    /// into the current turn or answers it as the next one (ADR-0003 findings
+    /// 4 and 4b), so a running agent accepts messages too. `message.user` is persisted before the adapter sees the message.
     ///
     /// Terminal session: queued (nothing is emitted yet) and delivered by the
     /// session's next `Stop` hook, as `message.injected`.
@@ -1083,12 +1097,15 @@ impl Supervisor {
         Ok(self.state(agent_id).unwrap_or(AgentState::Completed))
     }
 
-    /// Persist `turn.completed`; the last outstanding turn moves `running → idle`
-    /// (unless the agent is finishing) and starts the idle timer.
+    /// Persist `turn.completed` for a turn that answered `messages` user
+    /// messages (several when Claude Code folds a mid-turn message into the
+    /// turn, ADR-0003 finding 4b). Once every message sent is answered the
+    /// agent moves `running → idle` (unless finishing) and the idle timer starts.
     async fn turn_completed(
         &self,
         agent_id: &str,
         draft: EventDraft,
+        messages: u32,
     ) -> Result<(), SupervisorError> {
         let _t = self.transitions.lock().await;
         let ev = self.bus.publish(draft).await?;
@@ -1098,7 +1115,7 @@ impl Supervisor {
             let Some(e) = agents.get_mut(agent_id) else {
                 return Ok(());
             };
-            e.outstanding = e.outstanding.saturating_sub(1);
+            e.outstanding = e.outstanding.saturating_sub(messages);
             if e.state == AgentState::Running && e.outstanding == 0 && !e.finishing {
                 e.state = AgentState::Idle;
                 e.idle_epoch += 1;
@@ -2454,7 +2471,7 @@ mod tests {
     async fn turn_completed_while_awaiting_ends_idle() {
         let (sup, bus, id) = waiting_agent().await;
         assert!(sup.begin_approval(&id).await.is_some());
-        sup.turn_completed(&id, turn_completed_draft(&sup, &id))
+        sup.turn_completed(&id, turn_completed_draft(&sup, &id), 1)
             .await
             .unwrap();
         assert_eq!(sup.state(&id), Some(AgentState::AwaitingApproval));

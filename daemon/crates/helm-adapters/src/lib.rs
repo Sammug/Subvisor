@@ -28,6 +28,16 @@ pub trait EventSink: Send + Sync {
         payload: Value,
         usage: Option<Usage>,
     ) -> anyhow::Result<()>;
+
+    /// A `turn.completed` event for a turn that answered `messages` user
+    /// messages. Claude Code can fold a message sent mid-turn into the current
+    /// turn, so one turn may answer several messages, or none (ADR-0003
+    /// finding 4b). The default emits it as an ordinary event, which the
+    /// supervisor counts as one message.
+    async fn turn_completed(&self, payload: Value, messages: u32) -> anyhow::Result<()> {
+        let _ = messages;
+        self.emit(EventKind::TurnCompleted, payload, None).await
+    }
 }
 
 /// Input the supervisor sends to a running adapter.

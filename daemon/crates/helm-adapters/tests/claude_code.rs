@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 
 type Recorded = (EventKind, Value, Option<Usage>);
 
+/// Events, and the number of messages each `turn.completed` answered.
 #[derive(Default)]
-struct Rec(Mutex<Vec<Recorded>>);
+struct Rec(Mutex<Vec<Recorded>>, Mutex<Vec<u32>>);
 
 #[async_trait]
 impl EventSink for Rec {
@@ -28,6 +29,11 @@ impl EventSink for Rec {
     ) -> anyhow::Result<()> {
         self.0.lock().unwrap().push((kind, payload, usage));
         Ok(())
+    }
+
+    async fn turn_completed(&self, payload: Value, messages: u32) -> anyhow::Result<()> {
+        self.1.lock().unwrap().push(messages);
+        self.emit(EventKind::TurnCompleted, payload, None).await
     }
 }
 
@@ -154,12 +160,18 @@ async fn passes_expected_flags_and_prompt_on_stdin() {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--permission-prompts",
         "none",
         "--session-id",
     ] {
         assert!(args.contains(&want), "missing {want}: {args:?}");
     }
+    let i = args
+        .iter()
+        .position(|a| *a == "--include-partial-messages")
+        .unwrap();
+    assert_eq!(args[i + 1], "--replay-user-messages", "{args:?}");
     for bad in [
         "--bare",
         "--dangerously-skip-permissions",
@@ -611,4 +623,181 @@ async fn cli_exit_with_stdin_open_is_process_error() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+}
+
+fn count(rec: &Rec, kind: EventKind) -> usize {
+    rec.kinds().iter().filter(|k| **k == kind).count()
+}
+
+async fn wait_count(rec: &Rec, kind: EventKind, n: usize) {
+    let started = Instant::now();
+    while count(rec, kind) < n {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "never saw {n} {kind:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Claude Code 2.1.336 folds a message sent mid-turn into the current turn:
+/// one `result` for both messages (ADR-0003 finding 4b). That turn settles the
+/// conversation, so `Finish` then ends the run with the turn's outcome.
+#[tokio::test]
+async fn merged_mid_turn_message_settles_with_one_result() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("tool_use.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_MERGE", "1".into()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "create c.txt", CancellationToken::new());
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    // Mid-turn: the tool call has run, the turn has not ended.
+    wait_count(&rec, EventKind::ToolCallCompleted, 1).await;
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 0);
+    tx.send(AdapterInput::Message("reply done".into()))
+        .await
+        .unwrap();
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 1);
+    assert_eq!(*rec.1.lock().unwrap(), vec![2]);
+    assert!(!handle.is_finished(), "conversation ended before Finish");
+    tx.send(AdapterInput::Finish).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("adapter did not end after Finish")
+        .unwrap();
+    res.unwrap();
+    let got = lines(&stdin);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0].contains("\"content\":\"create c.txt\""), "{got:?}");
+    assert!(got[1].contains("\"content\":\"reply done\""), "{got:?}");
+    // Replayed user messages are not output; tool results still are.
+    assert_eq!(count(&rec, EventKind::MessageUser), 0);
+    assert_eq!(count(&rec, EventKind::ToolCallCompleted), 1);
+}
+
+/// `helm run` (`finish_after_first_result`) with a merged turn: the one result
+/// answers everything sent, so stdin closes and the run succeeds.
+#[tokio::test]
+async fn merged_turn_ends_one_shot_run() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("tool_use.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_MERGE", "1".into()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (mut ctx, tx) = ctx_with(rec.clone(), "p", CancellationToken::new());
+    ctx.finish_after_first_result = true;
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::ToolCallCompleted, 1).await;
+    tx.send(AdapterInput::Message("more".into())).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("one-shot run did not end after its merged turn")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 1);
+}
+
+/// A message sent after a turn ended is still its own turn: two results, each
+/// answering one message.
+#[tokio::test]
+async fn separate_turns_still_two_results() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("tool_use.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "first", CancellationToken::new());
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tx.send(AdapterInput::Message("second".into()))
+        .await
+        .unwrap();
+    wait_count(&rec, EventKind::TurnCompleted, 2).await;
+    tx.send(AdapterInput::Finish).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("adapter did not end after Finish")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 2);
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 1]);
+    assert_eq!(lines(&stdin).len(), 2);
+    assert_eq!(count(&rec, EventKind::MessageUser), 0);
+    assert_eq!(count(&rec, EventKind::ToolCallCompleted), 2);
+}
+
+/// The CLI dying after consuming a message but before that turn's result is a
+/// process failure, even though every message sent was acknowledged.
+#[tokio::test]
+async fn exit_after_replay_without_result_is_process_error() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(
+        d.path(),
+        &[fixture("no_result.jsonl"), ("FAKE_CLAUDE_EXIT", "0".into())],
+    );
+    let rec = Arc::new(Rec::default());
+    let (mut ctx, _tx) = ctx_with(rec, "p", CancellationToken::new());
+    ctx.finish_after_first_result = true;
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter(bin, Duration::from_secs(1)).run(ctx),
+    )
+    .await
+    .expect("run did not end");
+    assert!(matches!(res, Err(AdapterError::Process { .. })), "{res:?}");
+}
+
+/// A `result` with no replayed message since the previous one (e.g. an error
+/// before the message was consumed) answers one message, as before replays.
+#[tokio::test]
+async fn result_without_replay_answers_one_message() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("text_only.jsonl"),
+            ("FAKE_CLAUDE_CONVERSATION", "1".into()),
+            ("FAKE_CLAUDE_NO_REPLAY", "1".into()),
+        ],
+    );
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "first", CancellationToken::new());
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tx.send(AdapterInput::Message("second".into()))
+        .await
+        .unwrap();
+    wait_count(&rec, EventKind::TurnCompleted, 2).await;
+    tx.send(AdapterInput::Finish).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("adapter did not end after Finish")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 1]);
 }

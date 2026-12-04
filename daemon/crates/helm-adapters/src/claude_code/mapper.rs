@@ -31,6 +31,8 @@ pub struct Mapper {
     /// `system/init` repeats every conversation turn; `session.started` is sent once.
     started: bool,
     results: u64,
+    /// `isReplay` user lines: messages from stdin the CLI has consumed.
+    replays: u64,
 }
 
 impl Mapper {
@@ -42,6 +44,7 @@ impl Mapper {
             outcome: None,
             started: false,
             results: 0,
+            replays: 0,
         }
     }
 
@@ -53,6 +56,12 @@ impl Mapper {
     /// Number of `result` lines (completed turns) seen so far.
     pub fn results(&self) -> u64 {
         self.results
+    }
+
+    /// Number of user messages the CLI echoed back as consumed
+    /// (`--replay-user-messages`, ADR-0003 finding 4b).
+    pub fn replays(&self) -> u64 {
+        self.replays
     }
 
     pub fn map_line(&mut self, line: &str) -> Vec<Mapped> {
@@ -134,6 +143,12 @@ impl Mapper {
     }
 
     fn user(&mut self, v: &Value) -> Vec<Mapped> {
+        // The echo of a message Helm sent; the supervisor already reported it
+        // as `message.user`, so it is only counted.
+        if v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+            self.replays += 1;
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for block in content_blocks(v) {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -392,6 +407,34 @@ mod tests {
         let out = d[0].1["output"].as_str().unwrap();
         assert_eq!(out.chars().count(), 2049);
         assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn replayed_user_messages_are_counted_not_mapped() {
+        let mut m = Mapper::new("/w".into(), None);
+        let replay = json!({"type":"user","message":{"role":"user","content":"do it"},"isReplay":true,"parent_tool_use_id":null,"session_id":"s"});
+        assert!(one(&mut m, replay.clone()).is_empty());
+        assert!(one(&mut m, replay).is_empty());
+        assert_eq!(m.replays(), 2);
+        // A tool result is a `user` line without `isReplay`: mapped, not counted.
+        one(
+            &mut m,
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}),
+        );
+        let done = one(
+            &mut m,
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}),
+        );
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, EventKind::ToolCallCompleted);
+        assert_eq!(m.replays(), 2);
+        // `isReplay: false` is not a replay.
+        one(
+            &mut m,
+            json!({"type":"user","message":{"content":"x"},"isReplay":false}),
+        );
+        assert_eq!(m.replays(), 2);
+        assert_eq!(m.results(), 0);
     }
 
     #[test]

@@ -584,6 +584,62 @@ async fn conversation_two_turns() {
     assert_terminal_last(&bus, &id, Completed).await;
 }
 
+/// Claude Code 2.1.336 folds a message injected mid-turn into the current turn
+/// (one `result` for both, ADR-0003 finding 4b): the agent still goes idle
+/// after that turn instead of waiting forever for a second result.
+#[cfg(unix)]
+#[tokio::test]
+async fn inject_during_merged_turn_goes_idle() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let (sup, bus) = conversation_sup(
+        d.path(),
+        &[
+            (
+                "FAKE_CLAUDE_FIXTURE",
+                fixtures().join("tool_use.jsonl").display().to_string(),
+            ),
+            ("FAKE_CLAUDE_MERGE", "1".to_string()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string()),
+        ],
+        SupervisorConfig::default(),
+    )
+    .await;
+    let id = sup
+        .dispatch(conversation("claude-code"))
+        .await
+        .unwrap()
+        .agent_id;
+    // Mid-turn: the tool call has completed, the turn has not.
+    wait_for("tool call", async || {
+        count(&bus, &id, EventKind::ToolCallCompleted).await == 1
+    })
+    .await;
+    assert_eq!(sup.state(&id), Some(AgentState::Running));
+    assert_eq!(
+        sup.inject(&id, "reply done").await.unwrap(),
+        InjectDelivery::Now
+    );
+    wait_for("idle after the merged turn", async || {
+        sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    assert_eq!(count(&bus, &id, EventKind::TurnCompleted).await, 1);
+    assert_eq!(count(&bus, &id, EventKind::MessageUser).await, 2);
+    assert_eq!(sup.finish(&id).await.unwrap(), AgentState::Completed);
+    let lines = std::fs::read_to_string(&stdin).unwrap();
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    let states: Vec<AgentState> = events(&bus, &id)
+        .await
+        .iter()
+        .filter(|e| e.kind == EventKind::State)
+        .map(state_of)
+        .collect();
+    use AgentState::*;
+    assert_eq!(states, vec![Created, Running, Idle, Completed]);
+    assert_terminal_last(&bus, &id, Completed).await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn finish_after_first_result_closes_stdin() {
