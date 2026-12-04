@@ -15,6 +15,10 @@
 //! mid-wait. [`ApprovalBroker::request`] does both steps;
 //! [`ApprovalBroker::register`] and [`RegisteredApproval::wait`] split them for
 //! callers that must know the approval id before anyone can answer it.
+//!
+//! The approval a client lists (`approvals.list`) carries the unredacted
+//! `toolInput`, held in memory only; the `approval.requested` event that is
+//! stored is redacted (spec §5.10).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -50,7 +54,7 @@ const FILE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 pub struct NewApproval {
     pub agent_id: String,
     pub tool_name: String,
-    /// Redacted before it is stored or published.
+    /// Kept as is in memory (`approvals.list`); redacted in the stored event.
     pub tool_input: Value,
     /// Derived from `tool_input` (see [`file_path_for`]) when `None`.
     pub file_path: Option<String>,
@@ -114,6 +118,8 @@ struct Entry {
     resolved_at: Option<Instant>,
     /// Wakes the waiting requester; taken when the approval is resolved.
     wake: Option<oneshot::Sender<()>>,
+    /// Duplicate requests that joined this one (see [`ApprovalBroker::register_or_join`]).
+    joiners: Vec<oneshot::Sender<ApprovalOutcome>>,
 }
 
 type Entries = Arc<Mutex<HashMap<String, Entry>>>;
@@ -167,6 +173,9 @@ fn settle(entries: &Entries, id: &str, outcome: ApprovalOutcome) -> Result<(), A
     let e = map.get_mut(id).ok_or(ApprovalError::NotFound)?;
     if e.outcome.is_some() {
         return Err(ApprovalError::AlreadyResolved);
+    }
+    for joiner in e.joiners.drain(..) {
+        let _ = joiner.send(outcome.clone());
     }
     e.outcome = Some(outcome);
     e.resolved_at = Some(Instant::now());
@@ -319,6 +328,34 @@ impl RegisteredApproval {
     }
 }
 
+/// A duplicate request that joined a pending approval: it gets that
+/// approval's outcome and publishes nothing of its own.
+pub struct JoinedApproval {
+    id: String,
+    outcome: oneshot::Receiver<ApprovalOutcome>,
+}
+
+impl JoinedApproval {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The joined approval's outcome, or `None` if `cancel` fires first.
+    pub async fn wait(self, cancel: CancellationToken) -> Option<ApprovalOutcome> {
+        tokio::select! {
+            biased;
+            r = self.outcome => r.ok(),
+            () = cancel.cancelled() => None,
+        }
+    }
+}
+
+/// What [`ApprovalBroker::register_or_join`] did.
+pub enum Registration {
+    New(Box<RegisteredApproval>),
+    Joined(JoinedApproval),
+}
+
 impl ApprovalBroker {
     pub fn new(bus: Arc<EventBus>) -> ApprovalBroker {
         ApprovalBroker {
@@ -344,33 +381,51 @@ impl ApprovalBroker {
     /// [`RegisteredApproval::wait`]; dropping the result instead resolves it
     /// as `hookDisconnected` (both events are still published).
     pub fn register(&self, req: NewApproval) -> RegisteredApproval {
-        let mut tool_input = req.tool_input;
-        redact(&mut tool_input);
+        match self.register_inner(req, false) {
+            Registration::New(r) => *r,
+            Registration::Joined(_) => unreachable!("joining was not allowed"),
+        }
+    }
+
+    /// Like [`ApprovalBroker::register`], unless a pending approval of the
+    /// same agent and origin asks about the same call (equal `tool_name` and
+    /// `tool_input`): then join it. A Helm-run agent can have its hook
+    /// reported twice for one request (the installed plugin and the
+    /// `--plugin-dir` copy); both hooks then get the one answer.
+    pub fn register_or_join(&self, req: NewApproval) -> Registration {
+        self.register_inner(req, true)
+    }
+
+    fn register_inner(&self, req: NewApproval, join: bool) -> Registration {
         let file_path = req
             .file_path
-            .or_else(|| file_path_for(&req.tool_name, &tool_input));
+            .clone()
+            .or_else(|| file_path_for(&req.tool_name, &req.tool_input));
         let id = format!("ap_{}", Uuid::now_v7().simple());
+        let requested_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut redacted = req.tool_input.clone();
+        redact(&mut redacted);
+        let requested = ApprovalRequestedPayload {
+            approval_id: id.clone(),
+            tool_name: req.tool_name.clone(),
+            tool_input: redacted,
+            file_path: file_path.clone(),
+            origin: req.origin,
+        };
         let approval = Approval {
             approval_id: id.clone(),
             agent_id: req.agent_id.clone(),
-            tool_name: req.tool_name.clone(),
-            tool_input: tool_input.clone(),
-            file_path: file_path.clone(),
+            tool_name: req.tool_name,
+            tool_input: req.tool_input,
+            file_path,
             origin: req.origin,
-            requested_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            requested_at,
         };
         let stamp = Stamp {
             agent_id: req.agent_id,
             task_id: req.task_id,
             provider: req.provider,
             model: req.model,
-        };
-        let requested = ApprovalRequestedPayload {
-            approval_id: id.clone(),
-            tool_name: req.tool_name,
-            tool_input,
-            file_path,
-            origin: req.origin,
         };
         let requested = stamp.draft(
             EventKind::ApprovalRequested,
@@ -380,6 +435,22 @@ impl ApprovalBroker {
         {
             let mut map = lock(&self.entries);
             prune(&mut map);
+            if join
+                && let Some((id, e)) = map.iter_mut().find(|(_, e)| {
+                    e.outcome.is_none()
+                        && e.approval.agent_id == approval.agent_id
+                        && e.approval.origin == approval.origin
+                        && e.approval.tool_name == approval.tool_name
+                        && e.approval.tool_input == approval.tool_input
+                })
+            {
+                let (tx, rx) = oneshot::channel();
+                e.joiners.push(tx);
+                return Registration::Joined(JoinedApproval {
+                    id: id.clone(),
+                    outcome: rx,
+                });
+            }
             map.insert(
                 id.clone(),
                 Entry {
@@ -387,10 +458,11 @@ impl ApprovalBroker {
                     outcome: None,
                     resolved_at: None,
                     wake: Some(wake),
+                    joiners: Vec::new(),
                 },
             );
         }
-        RegisteredApproval {
+        Registration::New(Box::new(RegisteredApproval {
             woken,
             guard: Pending {
                 bus: self.bus.clone(),
@@ -400,7 +472,7 @@ impl ApprovalBroker {
                 requested: Requested::NotPublished(requested),
                 armed: true,
             },
-        }
+        }))
     }
 
     /// A client's answer. `decision` is `Allow` or `Deny` (the server rejects `None`).
@@ -522,6 +594,7 @@ mod tests {
             }),
             resolved_at: resolved_ago.and_then(|d| Instant::now().checked_sub(d)),
             wake: None,
+            joiners: Vec::new(),
         }
     }
 

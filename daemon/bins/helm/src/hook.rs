@@ -2,6 +2,10 @@
 //!
 //! This runs inside Claude Code's hook machinery, so it must never get in the way:
 //! every failure exits 0 with empty stdout. Set `HELM_HOOK_DEBUG=1` to see why on stderr.
+//!
+//! A Helm-run agent (`HELM_AGENT_ID` set) only needs `PermissionRequest`: its
+//! stream-json output carries everything else, so every other event exits at
+//! once without asking `ps` or connecting to the daemon.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -16,6 +20,7 @@ use serde_json::Value;
 const MAX_STDIN: u64 = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+const PERMISSION_REQUEST: &str = "PermissionRequest";
 
 pub async fn run(home: &Path, event: &str) -> ExitCode {
     let debug = std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1");
@@ -47,6 +52,14 @@ pub async fn run(home: &Path, event: &str) -> ExitCode {
 }
 
 async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
+    let helm_agent_id = std::env::var("HELM_AGENT_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if helm_agent_id.is_some() && event != PERMISSION_REQUEST {
+        // Drained (bounded) so Claude Code's write of the payload never hits a closed pipe.
+        let _ = std::io::copy(&mut std::io::stdin().take(MAX_STDIN), &mut std::io::sink());
+        return Ok(None);
+    }
     let mut raw = Vec::new();
     std::io::stdin()
         .take(MAX_STDIN + 1)
@@ -67,13 +80,11 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
     let params = HookReportParams {
         event: event.to_owned(),
         payload,
-        helm_agent_id: std::env::var("HELM_AGENT_ID")
-            .ok()
-            .filter(|s| !s.is_empty()),
         claude_pid: claude_parent_pid(),
+        helm_agent_id,
     };
     let call = client.request::<_, HookReportResult>(methods::HOOK_REPORT, params);
-    let result = if event == "PermissionRequest" {
+    let result = if event == PERMISSION_REQUEST {
         // The daemon (or Claude Code's own timeout) decides how long this waits.
         call.await
     } else {

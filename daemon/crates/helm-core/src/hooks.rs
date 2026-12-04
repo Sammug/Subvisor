@@ -1,7 +1,11 @@
 //! `hook.report`: Claude Code hook events relayed by `helm hook`.
 //!
 //! Helm-run agents (`helmAgentId` set) only need the hook for approvals: their
-//! stream-json output already carries everything else. Terminal sessions
+//! stream-json output already carries everything else. Their requests wait
+//! for a client's answer, except that one dispatched by a client that cannot
+//! answer approvals (`helm run`) gets no decision at once (a denial) while no
+//! approvals-capable client is connected (see [`Supervisor::dispatch_from`]).
+//! Terminal sessions
 //! (`helmAgentId` absent) are registered and driven from their hooks, and
 //! their permission requests go to the IDE first while the terminal prompt
 //! stays open (ADR-0003 decision 2). A terminal answer is recognised by a
@@ -25,7 +29,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::RequestCtx;
-use crate::approvals::{ApprovalOutcome, NewApproval, WaitPolicy};
+use crate::approvals::{ApprovalOutcome, NewApproval, Registration, WaitPolicy};
 use crate::supervisor::{
     ApprovalGate, Supervisor, TERMINAL_AGENT_PREFIX, TerminalInfo, ToolUse, valid_session_id,
 };
@@ -110,18 +114,23 @@ async fn helm_agent_hook(
         return permission_output(&outcome);
     }
     // `running → awaitingApproval`, wait for the answer (until the hook's
-    // connection closes, the agent is stopped, or a client answers), then back.
-    // Registered before the watcher starts, so an agent stopped from here on
-    // resolves it as `agentStopped`.
-    let registered = sup.approvals().register(req);
+    // connection closes, the agent is stopped, or a client answers; not at
+    // all if nobody can answer: `target.helm_wait`), then back. Registered
+    // before the watcher starts, so an agent stopped from here on resolves it
+    // as `agentStopped`. The same request reported twice (two copies of the
+    // plugin) joins the first: one card, one answer for both hooks.
+    let registration = sup.approvals().register_or_join(req);
     let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
-    let outcome = registered
-        .wait(WaitPolicy::UntilAnswered, cancel.clone())
-        .await;
+    let outcome = match registration {
+        Registration::New(registered) => {
+            Some(registered.wait(target.helm_wait, cancel.clone()).await)
+        }
+        Registration::Joined(joined) => joined.wait(cancel.clone()).await,
+    };
     cancel.cancel();
     watcher.abort();
     sup.end_approval(&agent_id).await;
-    permission_output(&outcome)
+    permission_output(&outcome?)
 }
 
 /// Fire `cancel` when the hook's connection closes or the agent is stopped.

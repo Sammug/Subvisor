@@ -33,20 +33,35 @@ async fn setup() -> (Arc<Supervisor>, Arc<EventBus>) {
     )
 }
 
-/// A conversation whose `running` state is already in the log (the adapter,
-/// and so any hook, only starts after it is published).
+/// A conversation dispatched by an approvals-capable client (the IDE), whose
+/// `running` state is already in the log (the adapter, and so any hook, only
+/// starts after it is published).
 async fn running_agent(sup: &Arc<Supervisor>, bus: &EventBus) -> String {
+    agent_from(sup, bus, true, false).await
+}
+
+/// An agent dispatched by a client that can (`approvals_capable`) or cannot
+/// (like `helm run`) answer approvals, `running` in the log.
+async fn agent_from(
+    sup: &Arc<Supervisor>,
+    bus: &EventBus,
+    approvals_capable: bool,
+    one_shot: bool,
+) -> String {
     let id = sup
-        .dispatch(DispatchParams {
-            prompt: "hi".into(),
-            provider: "fake".into(),
-            model: None,
-            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-            context: None,
-            worktree: false,
-            finish_after_first_result: false,
-            resume_session_id: None,
-        })
+        .dispatch_from(
+            DispatchParams {
+                prompt: "hi".into(),
+                provider: "fake".into(),
+                model: None,
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                context: None,
+                worktree: false,
+                finish_after_first_result: one_shot,
+                resume_session_id: None,
+            },
+            approvals_capable,
+        )
         .await
         .unwrap()
         .agent_id;
@@ -68,6 +83,14 @@ fn ctx() -> RequestCtx {
 }
 
 fn permission_request(agent_id: Option<&str>) -> HookReportParams {
+    permission_request_for(
+        agent_id,
+        json!({"file_path": "/tmp/hello.txt", "content": "hi"}),
+    )
+}
+
+/// A `PermissionRequest` for `Write` with this `tool_input`.
+fn permission_request_for(agent_id: Option<&str>, tool_input: Value) -> HookReportParams {
     HookReportParams {
         event: "PermissionRequest".into(),
         payload: json!({
@@ -77,7 +100,7 @@ fn permission_request(agent_id: Option<&str>) -> HookReportParams {
             "permission_mode": "default",
             "hook_event_name": "PermissionRequest",
             "tool_name": "Write",
-            "tool_input": {"file_path": "/tmp/hello.txt", "content": "hi"},
+            "tool_input": tool_input,
             "permission_suggestions": [],
         }),
         helm_agent_id: agent_id.map(str::to_string),
@@ -91,8 +114,15 @@ fn spawn_hook(
     agent_id: &str,
     ctx: RequestCtx,
 ) -> tokio::task::JoinHandle<HookReportResult> {
+    spawn_request(sup, permission_request(Some(agent_id)), ctx)
+}
+
+fn spawn_request(
+    sup: &Arc<Supervisor>,
+    p: HookReportParams,
+    ctx: RequestCtx,
+) -> tokio::task::JoinHandle<HookReportResult> {
     let sup = sup.clone();
-    let p = permission_request(Some(agent_id));
     tokio::spawn(async move { handle_hook(&sup, p, ctx).await })
 }
 
@@ -350,8 +380,17 @@ async fn approval_state_transitions() {
 async fn concurrent_approvals_keep_agent_awaiting_until_both_resolve() {
     let (sup, bus) = setup().await;
     let id = running_agent(&sup, &bus).await;
+    // Two different calls (identical ones share one approval: see
+    // `duplicate_permission_hooks_share_one_approval`).
     let h1 = spawn_hook(&sup, &id, ctx());
-    let h2 = spawn_hook(&sup, &id, ctx());
+    let h2 = spawn_request(
+        &sup,
+        permission_request_for(
+            Some(&id),
+            json!({"file_path": "/tmp/other.txt", "content": "x"}),
+        ),
+        ctx(),
+    );
     for _ in 0..500 {
         if sup.approvals().pending().len() == 2 {
             break;
@@ -547,16 +586,19 @@ async fn broker_wait_policies() {
     sup.kill(&id).await.unwrap();
 }
 
+/// Spec §5.10: the card (`approvals.list`) shows the unredacted input, held
+/// in memory only; the stored `approval.requested` event is redacted.
 #[tokio::test]
-async fn approval_tool_input_is_redacted() {
+async fn approvals_list_shows_raw_input_event_is_redacted() {
     let (sup, bus) = setup().await;
     let id = running_agent(&sup, &bus).await;
+    let raw = json!({"command": "curl -H 'x: sk-ant-api03-abcdefghijk'"});
     let waiter = {
         let sup = sup.clone();
         let r = NewApproval {
             agent_id: id.clone(),
             tool_name: "Bash".into(),
-            tool_input: json!({"command": "curl -H 'x: sk-ant-api03-abcdefghijk'"}),
+            tool_input: raw.clone(),
             file_path: None,
             origin: AgentOrigin::Helm,
             task_id: None,
@@ -571,10 +613,7 @@ async fn approval_tool_input_is_redacted() {
     };
     let ap = pending_id(&sup).await;
     let pending = sup.approvals().pending();
-    assert_eq!(
-        pending[0].tool_input,
-        json!({"command": "curl -H 'x: [REDACTED]'"})
-    );
+    assert_eq!(pending[0].tool_input, raw);
     sup.approvals()
         .respond(&ap, ApprovalDecision::Deny, None)
         .unwrap();
@@ -592,30 +631,14 @@ async fn approval_tool_input_is_redacted() {
 }
 
 /// A one-shot agent (`finishAfterFirstResult`) is not "finishing" in the
-/// sense of `agent.finish`: its permission requests still go to a human.
+/// sense of `agent.finish`: dispatched like `helm run` (by a client that
+/// cannot answer approvals), its permission requests still go to a human as
+/// long as an approvals-capable client is connected when they are made.
 #[tokio::test]
 async fn one_shot_agent_still_asks() {
     let (sup, bus) = setup().await;
-    let id = sup
-        .dispatch(DispatchParams {
-            prompt: "hi".into(),
-            provider: "fake".into(),
-            model: None,
-            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-            context: None,
-            worktree: false,
-            finish_after_first_result: true,
-            resume_session_id: None,
-        })
-        .await
-        .unwrap()
-        .agent_id;
-    for _ in 0..500 {
-        if states(&events(&bus, &id).await).contains(&AgentState::Running) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let id = agent_from(&sup, &bus, false, true).await;
+    let _ide = sup.approvals_client_connected();
     let hook = spawn_hook(&sup, &id, ctx());
     let ap = pending_id(&sup).await;
     sup.approvals()
@@ -626,5 +649,93 @@ async fn one_shot_agent_still_asks() {
         output["hookSpecificOutput"]["decision"]["behavior"],
         json!("allow")
     );
+    sup.kill(&id).await.unwrap();
+}
+
+/// `helm run` keeps M0 behaviour: with no approvals-capable client anywhere,
+/// the request is not held. No decision is returned, so the CLI (under
+/// `--permission-prompts none`) denies it at once.
+#[tokio::test]
+async fn helm_run_without_approvals_client_is_denied_at_once() {
+    let (sup, bus) = setup().await;
+    let id = agent_from(&sup, &bus, false, true).await;
+    let out = tokio::time::timeout(
+        Duration::from_secs(1),
+        handle_hook(&sup, permission_request(Some(&id)), ctx()),
+    )
+    .await
+    .expect("must not wait for an answer nobody can give");
+    assert_eq!(out.output, None);
+    assert!(sup.approvals().pending().is_empty());
+    let resolved = resolved_events(&bus, &id).await;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].decision, ApprovalDecision::None);
+    assert_eq!(resolved[0].by, ApprovalResolver::TimedOut);
+    assert_eq!(sup.state(&id), Some(AgentState::Running));
+    sup.kill(&id).await.unwrap();
+}
+
+/// An agent the IDE dispatched waits for an answer even while no
+/// approvals-capable client is connected (e.g. the IDE is restarting): the
+/// card is picked up through `approvals.list` when it is back.
+#[tokio::test]
+async fn ide_dispatched_agent_waits_without_approvals_client() {
+    let (sup, bus) = setup().await;
+    let id = running_agent(&sup, &bus).await;
+    assert_eq!(sup.approvals_capable_clients(), 0);
+    let hook = spawn_hook(&sup, &id, ctx());
+    let ap = pending_id(&sup).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!hook.is_finished());
+    sup.approvals()
+        .respond(&ap, ApprovalDecision::Allow, None)
+        .unwrap();
+    let output = finish_hook(hook).await.unwrap();
+    assert_eq!(
+        output["hookSpecificOutput"]["decision"]["behavior"],
+        json!("allow")
+    );
+    sup.kill(&id).await.unwrap();
+}
+
+/// The same `PermissionRequest` reported twice for one Helm-run agent (e.g.
+/// by the installed plugin and the `--plugin-dir` copy) is one approval: one
+/// card, one answer, the same output for both hooks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_permission_hooks_share_one_approval() {
+    let (sup, bus) = setup().await;
+    let id = running_agent(&sup, &bus).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let hooks: Vec<_> = (0..2)
+        .map(|_| {
+            let (sup, id, barrier) = (sup.clone(), id.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                handle_hook(&sup, permission_request(Some(&id)), ctx()).await
+            })
+        })
+        .collect();
+    let ap = pending_id(&sup).await;
+    // Give the second hook time to register (or join).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sup.approvals().pending().len(), 1);
+    assert_eq!(sup.approvals().pending_for(&id), 1);
+    sup.approvals()
+        .respond(&ap, ApprovalDecision::Deny, Some("no".into()))
+        .unwrap();
+    let mut outputs = Vec::new();
+    for h in hooks {
+        outputs.push(finish_hook(h).await);
+    }
+    let want = Some(
+        json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+        "decision": {"behavior": "deny", "message": "no"}}}),
+    );
+    assert_eq!(outputs, vec![want.clone(), want]);
+    let evs = events(&bus, &id).await;
+    let n = |k: EventKind| evs.iter().filter(|e| e.kind == k).count();
+    assert_eq!(n(EventKind::ApprovalRequested), 1, "{evs:?}");
+    assert_eq!(n(EventKind::ApprovalResolved), 1, "{evs:?}");
+    assert_eq!(sup.state(&id), Some(AgentState::Running));
     sup.kill(&id).await.unwrap();
 }

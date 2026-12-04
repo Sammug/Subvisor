@@ -224,6 +224,9 @@ struct AgentEntry {
     idle_timer: Option<AbortHandle>,
     /// `PermissionRequest` hooks in progress; `awaitingApproval` while non-zero.
     awaiting: u32,
+    /// Helm-run: the dispatching client could answer approvals (see
+    /// [`Supervisor::dispatch_from`]).
+    dispatcher_approvals: bool,
     /// The `claude` process of a terminal session, as reported by `helm hook`.
     pid: Option<u32>,
     /// Hook correlation state; `Some` exactly for terminal sessions.
@@ -336,6 +339,9 @@ pub(crate) struct ApprovalTarget {
     pub(crate) model: Option<String>,
     /// The agent's own cancel token (fired by kill).
     pub(crate) cancel: CancellationToken,
+    /// Helm-run agents: how long the request waits for a client's answer
+    /// (see [`Supervisor::dispatch_from`]).
+    pub(crate) helm_wait: WaitPolicy,
 }
 
 /// Whether a `PermissionRequest` may ask a human.
@@ -396,6 +402,10 @@ pub struct Supervisor {
     /// Test hook: fail `dispatch` right after its worktree was created.
     #[cfg(test)]
     fail_after_worktree: AtomicBool,
+    /// Test hook: delay (ms) between resolving git (and creating the worktree)
+    /// and registering the agent in `dispatch`.
+    #[cfg(test)]
+    dispatch_delay_ms: std::sync::atomic::AtomicU64,
     /// Held while a state change is decided and published (see module docs).
     transitions: tokio::sync::Mutex<()>,
     /// Connected clients whose `session.hello` said `approvals: true`.
@@ -488,6 +498,8 @@ impl Supervisor {
             conclude_delay_ms: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fail_after_worktree: AtomicBool::new(false),
+            #[cfg(test)]
+            dispatch_delay_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -529,11 +541,18 @@ impl Supervisor {
             if e.state.is_terminal() || e.cancel.is_cancelled() {
                 return None;
             }
+            // Nobody could answer: no decision, which the CLI turns into a denial.
+            let helm_wait = if e.dispatcher_approvals || self.approvals_capable_clients() > 0 {
+                WaitPolicy::UntilAnswered
+            } else {
+                WaitPolicy::NoWait
+            };
             let target = ApprovalTarget {
                 task_id: e.task_id.clone(),
                 provider: e.provider.clone(),
                 model: e.model.clone(),
                 cancel: e.cancel.clone(),
+                helm_wait,
             };
             if e.finish_requested {
                 return Some(ApprovalGate::Stopping(target));
@@ -654,9 +673,38 @@ impl Supervisor {
         out
     }
 
+    /// [`Supervisor::dispatch_from`] a client that cannot answer approvals.
     pub async fn dispatch(
         self: &Arc<Self>,
         p: DispatchParams,
+    ) -> Result<DispatchResult, SupervisorError> {
+        self.dispatch_from(p, false).await
+    }
+
+    /// Start a Helm-run agent. `approvals_capable` is the dispatching
+    /// client's `session.hello` `approvals`: an agent dispatched by a client
+    /// that cannot answer approvals (`helm run`) has its permission requests
+    /// denied at once while no approvals-capable client is connected, as in
+    /// M0; otherwise they wait for an answer.
+    ///
+    /// Runs detached: dropping the caller's future (e.g. its connection
+    /// closed) cannot cut it short between creating a worktree and
+    /// registering the agent, which would orphan the worktree.
+    pub async fn dispatch_from(
+        self: &Arc<Self>,
+        p: DispatchParams,
+        approvals_capable: bool,
+    ) -> Result<DispatchResult, SupervisorError> {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move { sup.dispatch_inner(p, approvals_capable).await })
+            .await
+            .unwrap_or_else(|e| Err(SupervisorError::Internal(format!("dispatch: {e}"))))
+    }
+
+    async fn dispatch_inner(
+        self: &Arc<Self>,
+        p: DispatchParams,
+        approvals_capable: bool,
     ) -> Result<DispatchResult, SupervisorError> {
         let adapter = self
             .adapters
@@ -693,6 +741,13 @@ impl Supervisor {
                 .await
                 .map_err(|e| SupervisorError::Internal(format!("git task failed: {e}")))??
         };
+        #[cfg(test)]
+        {
+            let ms = self.dispatch_delay_ms.load(Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
         let cwd = git.run_cwd.clone().unwrap_or(cwd);
         let task_id = format!("tk_{}", Uuid::now_v7().simple());
         let cancel = CancellationToken::new();
@@ -736,6 +791,7 @@ impl Supervisor {
                         idle_epoch: 0,
                         idle_timer: None,
                         awaiting: 0,
+                        dispatcher_approvals: approvals_capable,
                         pid: None,
                         terminal: None,
                     },
@@ -1473,6 +1529,7 @@ impl Supervisor {
                     idle_epoch: 0,
                     idle_timer: None,
                     awaiting: 0,
+                    dispatcher_approvals: false,
                     pid: info.pid,
                     terminal: Some(TerminalSession::default()),
                 },
@@ -1910,9 +1967,21 @@ impl Supervisor {
         agent_id: &str,
         message: Option<String>,
     ) -> Result<String, SupervisorError> {
+        self.take_over_from(agent_id, message, false).await
+    }
+
+    /// [`Supervisor::take_over`] for a client whose `session.hello` said
+    /// `approvals: approvals_capable`; the new agent is dispatched for it
+    /// (see [`Supervisor::dispatch_from`]).
+    pub async fn take_over_from(
+        self: &Arc<Self>,
+        agent_id: &str,
+        message: Option<String>,
+        approvals_capable: bool,
+    ) -> Result<String, SupervisorError> {
         let sup = Arc::clone(self);
         let id = agent_id.to_string();
-        tokio::spawn(async move { sup.take_over_inner(&id, message).await })
+        tokio::spawn(async move { sup.take_over_inner(&id, message, approvals_capable).await })
             .await
             .unwrap_or_else(|e| Err(SupervisorError::TakeoverFailed(e.to_string())))
     }
@@ -1921,6 +1990,7 @@ impl Supervisor {
         self: &Arc<Self>,
         agent_id: &str,
         message: Option<String>,
+        approvals_capable: bool,
     ) -> Result<String, SupervisorError> {
         let failed = |e: SupervisorError| SupervisorError::TakeoverFailed(e.to_string());
         let ending = self.begin_end(agent_id).map_err(|e| match e {
@@ -1958,16 +2028,19 @@ impl Supervisor {
             .await
             .map_err(failed)?;
         let new_agent_id = self
-            .dispatch(DispatchParams {
-                prompt,
-                provider: TERMINAL_PROVIDER.into(),
-                model,
-                cwd,
-                context: None,
-                worktree: false,
-                finish_after_first_result: false,
-                resume_session_id: Some(session_id),
-            })
+            .dispatch_from(
+                DispatchParams {
+                    prompt,
+                    provider: TERMINAL_PROVIDER.into(),
+                    model,
+                    cwd,
+                    context: None,
+                    worktree: false,
+                    finish_after_first_result: false,
+                    resume_session_id: Some(session_id),
+                },
+                approvals_capable,
+            )
             .await
             .map_err(failed)?
             .agent_id;
@@ -2092,7 +2165,8 @@ mod tests {
     }
 
     /// A running agent whose cancel token can fire while it stays live, as
-    /// between a kill's cancel and the adapter stopping.
+    /// between a kill's cancel and the adapter stopping. Dispatched by an
+    /// approvals-capable client, so its permission requests wait.
     async fn deaf_agent() -> (Arc<Supervisor>, Arc<EventBus>, String) {
         let store = Store::open_memory().await.unwrap();
         let bus = Arc::new(EventBus::new(store, 64));
@@ -2103,16 +2177,19 @@ mod tests {
             Duration::from_millis(100),
         );
         let id = sup
-            .dispatch(DispatchParams {
-                prompt: "p".into(),
-                provider: "deaf".into(),
-                model: None,
-                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-                context: None,
-                worktree: false,
-                finish_after_first_result: false,
-                resume_session_id: None,
-            })
+            .dispatch_from(
+                DispatchParams {
+                    prompt: "p".into(),
+                    provider: "deaf".into(),
+                    model: None,
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    context: None,
+                    worktree: false,
+                    finish_after_first_result: false,
+                    resume_session_id: None,
+                },
+                true,
+            )
             .await
             .unwrap()
             .agent_id;
@@ -2120,25 +2197,81 @@ mod tests {
         (sup, bus, id)
     }
 
-    #[tokio::test]
-    async fn failed_dispatch_removes_its_worktree_and_branch() {
-        let git = |dir: &Path, args: &[&str]| {
-            let o = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(o.status.success(), "{o:?}");
-            String::from_utf8_lossy(&o.stdout).to_string()
-        };
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stdout).to_string()
+    }
+
+    fn git_repo() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         git(&root, &["init", "-q"]);
         std::fs::write(root.join("a"), "a").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "i"]);
+        (d, root)
+    }
+
+    /// A caller dropped between `worktree add` and registration (e.g. its
+    /// request aborted after the connection closed) does not orphan the
+    /// worktree: the dispatch runs to completion on its own.
+    #[tokio::test]
+    async fn dropped_dispatch_caller_does_not_orphan_worktree() {
+        let (_d, root) = git_repo();
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let sup = Supervisor::new(
+            bus,
+            vec![Arc::new(WaitAdapter)],
+            SupervisorConfig::default(),
+        );
+        sup.dispatch_delay_ms.store(300, Ordering::SeqCst);
+        let caller = {
+            let sup = sup.clone();
+            let cwd = root.to_string_lossy().into_owned();
+            tokio::spawn(async move {
+                sup.dispatch(DispatchParams {
+                    prompt: "p".into(),
+                    provider: "wait".into(),
+                    model: None,
+                    cwd,
+                    context: None,
+                    worktree: true,
+                    finish_after_first_result: false,
+                    resume_session_id: None,
+                })
+                .await
+            })
+        };
+        // The worktree exists; the agent is not registered yet.
+        let wts = root.join(".helm/worktrees");
+        for _ in 0..500 {
+            if wts.exists() && std::fs::read_dir(&wts).unwrap().next().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sup.list().is_empty());
+        caller.abort();
+        let _ = caller.await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let list = sup.list();
+        assert_eq!(list.len(), 1, "the dispatch was cut short");
+        let wt = list[0].worktree_path.clone().expect("worktree recorded");
+        assert!(Path::new(&wt).is_dir());
+        sup.kill(&list[0].agent_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_dispatch_removes_its_worktree_and_branch() {
+        let (_d, root) = git_repo();
 
         let store = Store::open_memory().await.unwrap();
         let bus = Arc::new(EventBus::new(store, 64));

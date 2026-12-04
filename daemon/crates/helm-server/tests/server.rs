@@ -472,7 +472,7 @@ async fn agent_stop_kills_helm_agent() {
 async fn approval_over_rpc() {
     let s = start(fake(10, None), 1024).await;
     let mut ide = Client::connect(s.port).await;
-    ide.hello().await;
+    ide.hello_approvals().await;
     let r = ide
         .call(
             "task.dispatch",
@@ -571,11 +571,67 @@ async fn approval_over_rpc() {
     assert_eq!(r["result"], json!({}), "{r}");
 }
 
+/// `helm run` keeps M0 behaviour: an agent dispatched by a client that cannot
+/// answer approvals, with no approvals-capable client connected, gets no
+/// decision at once (the CLI denies). Once an IDE is connected, it asks.
+#[tokio::test]
+async fn cli_dispatched_agent_asks_only_with_ide_connected() {
+    let s = start(fake(10, None), 1024).await;
+    let mut cli = Client::connect(s.port).await;
+    cli.hello().await;
+    let r = cli
+        .call(
+            "task.dispatch",
+            json!({"prompt": "x", "provider": "fake", "cwd": cwd(),
+                   "finishAfterFirstResult": true}),
+        )
+        .await;
+    let agent = r["result"]["agentId"].as_str().unwrap().to_string();
+    let report = json!({"event": "PermissionRequest", "helmAgentId": agent,
+        "payload": {"tool_name": "Bash", "tool_input": {"command": "ls"}}});
+    let mut hook = Client::connect(s.port).await;
+    hook.hello().await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(2),
+        hook.call("hook.report", report.clone()),
+    )
+    .await
+    .expect("must not wait without an approvals-capable client");
+    assert_eq!(r["result"], json!({}), "{r}");
+
+    let mut ide = Client::connect(s.port).await;
+    ide.hello_approvals().await;
+    let req = json!({"jsonrpc": "2.0", "id": 7, "method": "hook.report", "params": report});
+    hook.send_raw(&req.to_string()).await;
+    let mut ap = Value::Null;
+    for _ in 0..200 {
+        let r = ide.call("approvals.list", json!({})).await;
+        if let Some(a) = r["result"]["approvals"].as_array().and_then(|a| a.first()) {
+            ap = a["approvalId"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ap.is_string(), "no approval asked with the IDE connected");
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": ap, "decision": "allow"}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    let resp = hook.read_json().await;
+    assert_eq!(
+        resp["result"]["output"]["hookSpecificOutput"]["decision"]["behavior"], "allow",
+        "{resp}"
+    );
+}
+
 #[tokio::test]
 async fn hook_disconnect_resolves_helm_approval() {
     let s = start(fake(10, None), 1024).await;
     let mut ide = Client::connect(s.port).await;
-    ide.hello().await;
+    ide.hello_approvals().await;
     let r = ide
         .call(
             "task.dispatch",

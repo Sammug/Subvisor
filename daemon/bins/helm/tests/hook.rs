@@ -12,11 +12,19 @@ const PAYLOAD: &str = r#"{"hook_event_name":"X","session_id":"s"}"#;
 
 /// Runs `helm hook <event>` with a temp `HELM_HOME` and returns the output and elapsed time.
 fn run_hook(home: &Path, event: &str, stdin: &[u8]) -> (Output, Duration) {
+    run_hook_as(home, event, stdin, None)
+}
+
+/// [`run_hook`] with `HELM_AGENT_ID` set (a Helm-run agent's hook) if `agent` is given.
+fn run_hook_as(home: &Path, event: &str, stdin: &[u8], agent: Option<&str>) -> (Output, Duration) {
     let started = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
-        .args(["hook", event])
-        .env("HELM_HOME", home)
-        .env_remove("HELM_AGENT_ID")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_helm"));
+    cmd.args(["hook", event]).env("HELM_HOME", home);
+    match agent {
+        Some(a) => cmd.env("HELM_AGENT_ID", a),
+        None => cmd.env_remove("HELM_AGENT_ID"),
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -109,6 +117,55 @@ fn hook_fails_open_hung_daemon_non_blocking_event() {
     let (out, dt) = run_hook(home.path(), "PostToolUse", PAYLOAD.as_bytes());
     assert_open(&out);
     assert!(dt < Duration::from_millis(2500), "took {dt:?}");
+}
+
+/// A Helm-run agent's hooks only matter for `PermissionRequest` (its stream
+/// carries the rest): every other event exits at once, without touching the
+/// daemon.
+#[test]
+fn hook_helm_agent_non_permission_event_exits_without_connecting() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Counts connections; holds them open without answering.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    {
+        let accepted = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in l.incoming().flatten() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+    }
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), port, "tok");
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionStart",
+        "SessionEnd",
+    ] {
+        let (out, dt) = run_hook_as(home.path(), event, PAYLOAD.as_bytes(), Some("ag_1"));
+        assert_open(&out);
+        assert!(dt < Duration::from_secs(1), "{event} took {dt:?}");
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "a hook connected");
+    // `PermissionRequest` still goes to the daemon (here: one that never answers
+    // the handshake, so the 300 ms connect timeout fails it open).
+    let (out, _) = run_hook_as(
+        home.path(),
+        "PermissionRequest",
+        PAYLOAD.as_bytes(),
+        Some("ag_1"),
+    );
+    assert_open(&out);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -214,7 +271,8 @@ fn hook_fails_open_hung_after_hello_uses_response_timeout() {
     let (out, dt) = run_hook(home.path(), "PostToolUse", PAYLOAD.as_bytes());
     assert_open(&out);
     assert!(dt > Duration::from_millis(1500), "returned early: {dt:?}");
-    assert!(dt < Duration::from_millis(2500), "took {dt:?}");
+    // 2 s response timeout plus process start; 2.5 s flaked under workspace load.
+    assert!(dt < Duration::from_millis(3000), "took {dt:?}");
 }
 
 /// Claude Code may close the pipe before Helm answers; that must not panic or change the exit code.

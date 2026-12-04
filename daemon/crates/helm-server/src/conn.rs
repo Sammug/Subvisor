@@ -431,7 +431,11 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
     match req.method.as_str() {
         methods::TASK_DISPATCH => {
             let p: DispatchParams = parse_params(req.params)?;
-            let r = state.supervisor.dispatch(p).await.map_err(sup_err)?;
+            let r = state
+                .supervisor
+                .dispatch_from(p, ctx.approvals_capable)
+                .await
+                .map_err(sup_err)?;
             to_result(&r)
         }
         methods::AGENT_KILL => {
@@ -494,7 +498,7 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
             let p: TakeOverParams = parse_params(req.params)?;
             let new_agent_id = state
                 .supervisor
-                .take_over(&p.agent_id, p.message)
+                .take_over_from(&p.agent_id, p.message, ctx.approvals_capable)
                 .await
                 .map_err(sup_err)?;
             to_result(&TakeOverResult { new_agent_id })

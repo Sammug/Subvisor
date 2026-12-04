@@ -508,6 +508,18 @@ async fn hook_forwards_permission_request() {
     wait_for_info(home.path(), Some(d.0.id()));
 
     let mut ide = Client::connect_discovered(home.path()).await.unwrap();
+    // Say hello again as a client that answers approvals (the IDE).
+    let _: serde_json::Value = ide
+        .request(
+            "session.hello",
+            helm_protocol::rpc::HelloParams {
+                client: "ide".into(),
+                protocol: helm_protocol::PROTOCOL_VERSION,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
     let agent = ide
         .dispatch(DispatchParams {
             prompt: "hi".into(),
