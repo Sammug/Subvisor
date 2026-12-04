@@ -29,7 +29,7 @@ Everything is exposed over JSON-RPC for the Android Studio plugin (plan M1b).
 - Protocol types are written only in `helm-protocol`. After any change, run `cargo run -p helm-protocol --bin export-schema` and `npm --prefix protocol run gen`, and commit the regenerated `protocol/schemas`, `protocol/generated/kotlin/HelmProtocol.kt` and `protocol/generated/ts/helm-protocol.ts`. Never hand-edit generated files.
 - Wire names are camelCase. Method names and error codes are exactly as written in this plan.
 - Never pass `--bare`, `--dangerously-skip-permissions` or `bypassPermissions`. Helm never returns `allow` unless a human answered `allow`.
-- Every agent Helm spawns gets an environment without `CLAUDECODE`, without any variable starting with `CLAUDE_CODE_`, and without `CLAUDE_PID`, and with `HELM_AGENT_ID=<agentId>` (ADR-0003 decision 5).
+- Every agent Helm spawns gets an environment with the nested-session marker variables removed (the exact denylist in ADR-0003 decision 5; user config such as `CLAUDE_CODE_USE_BEDROCK` passes through) and with `HELM_AGENT_ID=<agentId>`. (Amended 2026-12-04 by controller ruling during Task 3.)
 - `helm hook` fails open: on any error it exits 0 with empty stdout. The connect timeout is 300 ms. A missing or invalid discovery file returns immediately.
 - **Defaults:**
   - IDE-first timeout for terminal sessions: **30 s** (`0` disables waiting).
