@@ -40,7 +40,7 @@ internal fun statusText(state: ConnState, starting: Boolean, agents: Int, approv
 class HelmStatusBarWidgetFactory : StatusBarWidgetFactory {
     override fun getId(): String = WIDGET_ID
 
-    override fun getDisplayName(): String = HelmBundle.message("action.menu.text")
+    override fun getDisplayName(): String = HelmBundle.message("group.Helm.Menu.text")
 
     override fun createWidget(project: Project): StatusBarWidget = error("createWidget(project, scope) is used")
 

@@ -70,7 +70,7 @@ class DaemonLauncher internal constructor(
     fun logFile(): File = discovery.helmHome().resolve(LOG_NAME).toFile()
 
     /** The advertised daemon when its process is alive. */
-    private fun running(): DaemonInfo? = discovery.read()?.takeIf { alive(it.pid) }
+    private fun running(): DaemonInfo? = discovery.read()?.takeIf { isHelmd(it.pid) }
 
     /**
      * Starts `helmd` unless one is running, and waits up to 10 s for its discovery file.
@@ -130,7 +130,9 @@ class DaemonLauncher internal constructor(
         val active = agents().count { it.state !in TERMINAL_STATES }
         if (confirmIfAgents && active > 0 && !confirmStop(active)) return
         withContext(Dispatchers.IO) {
-            val handle = discovery.read()?.let { ProcessHandle.of(it.pid).orElse(null) } ?: return@withContext
+            // Never signal a pid that is not helmd: a stale file's pid may belong to an unrelated process now.
+            val handle = discovery.read()?.let { ProcessHandle.of(it.pid).orElse(null) }
+                ?.takeIf { isHelmd(it) } ?: return@withContext
             LOG.info("stopping helmd (pid ${handle.pid()})")
             handle.destroy()
             // Wait for exit so the status bar does not flicker back to Running.
@@ -156,7 +158,11 @@ class DaemonLauncher internal constructor(
         private val STOP_WAIT = 5.seconds
         private val POLL = 100.milliseconds
 
-        private fun alive(pid: Long) = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        private fun isHelmd(pid: Long) = ProcessHandle.of(pid).map { isHelmd(it) }.orElse(false)
+
+        /** Alive, and its executable's file name is `helmd` (guards against reused pids). */
+        private fun isHelmd(h: ProcessHandle): Boolean =
+            h.isAlive && h.info().command().map { File(it).name == "helmd" }.orElse(false)
 
         private suspend fun confirmOnEdt(active: Int): Boolean = withContext(Dispatchers.EDT) {
             Messages.showYesNoDialog(

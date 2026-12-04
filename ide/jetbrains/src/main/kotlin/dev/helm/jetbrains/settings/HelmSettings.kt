@@ -1,6 +1,7 @@
 package dev.helm.jetbrains.settings
 
 import com.intellij.openapi.components.PersistentStateComponent
+import com.intellij.openapi.components.RoamingType
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
@@ -9,7 +10,7 @@ import com.intellij.util.xmlb.XmlSerializerUtil
 
 /** IDE-side preferences (`helm.xml`). The daemon's own settings go through `settings.get/set`. */
 @Service(Service.Level.APP)
-@State(name = "HelmSettings", storages = [Storage("helm.xml")])
+@State(name = "HelmSettings", storages = [Storage("helm.xml", roamingType = RoamingType.DISABLED)])
 class HelmSettings : PersistentStateComponent<HelmSettings.State> {
     class State {
         /** Path of `helmd`; empty = look it up on `PATH`. */

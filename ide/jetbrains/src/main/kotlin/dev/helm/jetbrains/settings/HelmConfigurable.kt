@@ -19,7 +19,10 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.call
+import dev.helm.jetbrains.ui.notifySettingsFailed
+import com.intellij.openapi.application.ApplicationManager
 import dev.helm.protocol.Settings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +40,7 @@ class HelmConfigurable : BoundSearchableConfigurable(
     private var loadedTimeout: Int? = null
     private var approvalsAvailable: Boolean? = null
     private lateinit var timeoutField: JBTextField
+    private lateinit var note: javax.swing.JEditorPane
 
     override fun createPanel(): DialogPanel {
         val s = HelmSettings.getInstance()
@@ -56,16 +60,26 @@ class HelmConfigurable : BoundSearchableConfigurable(
             row(HelmBundle.message("settings.approvalTimeout")) {
                 timeoutField = intTextField(0..MAX_TIMEOUT).columns(COLUMNS_SHORT)
                     .bindIntText(MutableProperty({ timeout }, { timeout = it }))
-                    .enabled(connected)
+                    .enabled(false) // enabled once settings.get succeeded: edits made earlier would be dropped
                     .component
-                if (!connected) comment(HelmBundle.message("settings.approvalTimeout.disconnected"))
+                note = comment(HelmBundle.message(
+                    if (connected) "settings.approvalTimeout.loading" else "settings.approvalTimeout.disconnected",
+                )).component
             }
         }
         if (connected) {
             cs.launch {
-                val current = runCatching { connection.call<JsonObject, Settings>("settings.get", JsonObject(emptyMap())) }
-                    .getOrNull() ?: return@launch
+                val current = try {
+                    connection.call<JsonObject, Settings>("settings.get", JsonObject(emptyMap()))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    withContext(Dispatchers.EDT) { note.text = HelmBundle.message("settings.approvalTimeout.loadFailed", e.message ?: "") }
+                    return@launch
+                }
                 withContext(Dispatchers.EDT) {
+                    timeoutField.isEnabled = true
+                    note.text = ""
                     approvalsAvailable = current.approvalsAvailable
                     loadedTimeout = current.terminalApprovalTimeoutSecs.coerceIn(0, MAX_TIMEOUT.toLong()).toInt()
                     timeout = loadedTimeout!!
@@ -84,19 +98,15 @@ class HelmConfigurable : BoundSearchableConfigurable(
         val pending = timeoutField.text.trim().toIntOrNull()?.takeIf { timeoutChanged() }
         super.apply()
         if (pending != null) {
-            val cs = scope ?: return
             val connection = service<HelmConnection>()
-            val keepAvailable = approvalsAvailable
-            cs.launch {
-                try {
-                    // `approvalsAvailable` is read-only: sent back as read.
-                    connection.call<Settings, Settings>("settings.set", Settings(keepAvailable, pending.toLong()))
-                    withContext(Dispatchers.EDT) { loadedTimeout = pending }
-                } catch (e: Exception) {
-                    LOG.warn("settings.set failed", e)
-                    dev.helm.jetbrains.ui.notifySettingsFailed(e.message ?: e.toString())
-                }
-            }
+            saveDaemonTimeout(
+                scope = service<HelmAppScope>().cs,
+                approvalsAvailable = approvalsAvailable,
+                secs = pending,
+                send = { connection.call<Settings, Settings>("settings.set", it) },
+                onSaved = { ApplicationManager.getApplication().invokeLater { loadedTimeout = pending.coerceIn(0, MAX_TIMEOUT) } },
+                onError = { LOG.warn("settings.set failed: $it"); notifySettingsFailed(it) },
+            )
         }
     }
 
@@ -107,7 +117,6 @@ class HelmConfigurable : BoundSearchableConfigurable(
     }
 
     private companion object {
-        const val MAX_TIMEOUT = 3600
         val LOG = logger<HelmConfigurable>()
     }
 }

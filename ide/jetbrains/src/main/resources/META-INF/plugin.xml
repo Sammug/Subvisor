@@ -22,16 +22,14 @@
     </extensions>
 
     <actions>
-        <group id="Helm.Menu" text="Helm" popup="true">
-            <action id="Helm.Start" class="dev.helm.jetbrains.ui.StartHelmAction" text="Start Helm"/>
-            <action id="Helm.Stop" class="dev.helm.jetbrains.ui.StopHelmAction" text="Stop Helm"/>
-            <action id="Helm.Open" class="dev.helm.jetbrains.ui.OpenHelmAction" text="Open Helm"/>
+        <group id="Helm.Menu" popup="true">
+            <action id="Helm.Start" class="dev.helm.jetbrains.ui.StartHelmAction"/>
+            <action id="Helm.Stop" class="dev.helm.jetbrains.ui.StopHelmAction"/>
+            <action id="Helm.Open" class="dev.helm.jetbrains.ui.OpenHelmAction"/>
             <separator/>
             <!-- Wired in Task 7. -->
-            <action id="Helm.ConnectTerminal" class="dev.helm.jetbrains.ui.ConnectTerminalSessionsAction"
-                    text="Connect terminal sessions…"/>
-            <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"
-                    text="Disconnect terminal sessions"/>
+            <action id="Helm.ConnectTerminal" class="dev.helm.jetbrains.ui.ConnectTerminalSessionsAction"/>
+            <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"/>
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </group>
     </actions>

@@ -25,6 +25,7 @@ class DaemonLauncherTest {
     val tmp = TemporaryFolder()
 
     private lateinit var home: File
+    private val strays = mutableListOf<Process>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Before
@@ -35,9 +36,21 @@ class DaemonLauncherTest {
     @After
     fun tearDown() {
         // Kill any fake daemon a test left behind.
+        File(home, "fake.pid").takeIf { it.exists() }?.readText()?.trim()?.toLongOrNull()
+            ?.let { ProcessHandle.of(it).ifPresent { h -> h.destroyForcibly() } }
+        strays.forEach { it.destroyForcibly() }
         File(home, "daemon.json").takeIf { it.exists() }?.readText()
             ?.let { Regex("\"pid\":(\\d+)").find(it) }?.groupValues?.get(1)?.toLong()
             ?.let { ProcessHandle.of(it).ifPresent { h -> h.destroyForcibly() } }
+    }
+
+    private val sleepBin: File by lazy {
+        File(tmp.newFolder("bin"), "helmd").also { File("/bin/sleep").copyTo(it); it.setExecutable(true)
+            // macOS kills a copied platform binary whose signature no longer matches: re-sign ad hoc.
+            if (File("/usr/bin/codesign").exists()) {
+                ProcessBuilder("/usr/bin/codesign", "-s", "-", "-f", it.path).redirectErrorStream(true).start().waitFor()
+            }
+        }
     }
 
     private fun script(body: String): File = tmp.newFile("helmd-fake").apply {
@@ -66,8 +79,10 @@ class DaemonLauncherTest {
     )
 
     /** Writes the discovery file after [delay] seconds, then stays alive like a daemon. */
-    private fun writesDiscoveryAfter(delay: Int) =
-        script("sleep $delay; echo \"{\\\"port\\\":1,\\\"token\\\":\\\"t\\\",\\\"pid\\\":\$\$,\\\"version\\\":\\\"0\\\"}\" > \"\$HELM_HOME/daemon.json\"; exec sleep 60")
+    private fun writesDiscoveryAfter(delay: Int) = script(
+        "sleep $delay; " +
+            "echo \"{\\\"port\\\":1,\\\"token\\\":\\\"t\\\",\\\"pid\\\":\$\$,\\\"version\\\":\\\"0\\\"}\" > \"\$HELM_HOME/daemon.json\"; exec ${sleepBin.path} 60",
+    )
 
     @Test
     fun start_waits_for_discovery() = runBlocking {
@@ -80,7 +95,7 @@ class DaemonLauncherTest {
 
     @Test
     fun start_times_out_with_log_path() = runBlocking {
-        val l = launcher(script("echo oops; exec sleep 60"), timeout = 1.seconds)
+        val l = launcher(script("echo \$\$ > \"\$HELM_HOME/fake.pid\"; echo oops; exec sleep 60"), timeout = 1.seconds)
         val result = l.start()
         val msg = result.exceptionOrNull()?.message
         assertTrue(msg, result.isFailure)
@@ -132,10 +147,35 @@ class DaemonLauncherTest {
         val helmd = File(System.getProperty("helm.protocolDir"), "../daemon/target/debug/helmd").canonicalFile
         org.junit.Assume.assumeTrue("build helmd first: cargo build -p helmd", helmd.canExecute())
         val l = launcher(helmd, timeout = 10.seconds)
-        assertTrue(l.start().exceptionOrNull()?.message, l.start().isSuccess)
+        val started = l.start()
+        assertTrue(started.exceptionOrNull()?.message, started.isSuccess)
         val pid = Regex("\"pid\":(\\d+)").find(File(home, "daemon.json").readText())!!.groupValues[1].toLong()
         assertTrue(ProcessHandle.of(pid).map { it.isAlive }.orElse(false))
         l.stop(confirmIfAgents = false)
         assertFalse(ProcessHandle.of(pid).map { it.isAlive }.orElse(false))
+    }
+
+    private fun unrelatedProcess(): Process = ProcessBuilder("/bin/sleep", "60").start().also { strays += it }
+
+    private fun writeDiscovery(pid: Long) =
+        File(home, "daemon.json").writeText("""{"port":1,"token":"t","pid":$pid,"version":"0"}""")
+
+    @Test
+    fun stale_file_with_reused_pid_is_not_running_and_start_spawns() = runBlocking {
+        val other = unrelatedProcess()
+        writeDiscovery(other.pid())
+        val result = launcher(writesDiscoveryAfter(0), timeout = 10.seconds).start()
+        assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
+        val pid = Regex("\"pid\":(\\d+)").find(File(home, "daemon.json").readText())!!.groupValues[1].toLong()
+        assertTrue("a new helmd was spawned", pid != other.pid())
+        assertTrue(other.isAlive)
+    }
+
+    @Test
+    fun stop_does_not_signal_a_non_helmd_process() = runBlocking {
+        val other = unrelatedProcess()
+        writeDiscovery(other.pid())
+        launcher(sleepBin, timeout = 1.seconds).stop(confirmIfAgents = false)
+        assertTrue("unrelated process must survive", other.isAlive)
     }
 }

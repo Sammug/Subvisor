@@ -16,6 +16,12 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 - `verifyPlugin` checks IC 2025.1 and the local Android Studio. Without the local one (CI), it downloads the Android Studio release named by `androidStudioVersion`.
 - VS Code tasks: `plugin: build` and `plugin: runIde`.
 
+## Starting and stopping the daemon
+
+- Start/Stop Helm (status bar, Tools | Helm) launch `helmd` through `/bin/sh`, so they are **not supported on Windows**.
+- A `helmd` started from the IDE is not tied to the IDE process, but it shares the IDE's process group; its output goes to `$HELM_HOME/helmd.log` (default `~/.helm/helmd.log`).
+- Stop signals only a process whose executable is named `helmd`, so a stale `daemon.json` with a reused pid is ignored.
+
 ## Versions
 
 | Tool | Version | Why |
