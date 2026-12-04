@@ -50,6 +50,8 @@ dependencies {
     intellijPlatform {
         intellijIdeaCommunity(platformVersion)
         bundledPlugin("Git4Idea")
+        // Tests only: a language with real error highlighting for the Send to Helm diagnostics test.
+        testBundledPlugin("com.intellij.java")
         testFramework(TestFrameworkType.Platform)
         pluginVerifier()
     }

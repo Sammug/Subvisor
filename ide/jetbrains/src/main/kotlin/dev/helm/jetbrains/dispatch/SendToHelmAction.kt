@@ -1,0 +1,219 @@
+package dev.helm.jetbrains.dispatch
+
+import com.intellij.analysis.problemsView.Problem
+import com.intellij.analysis.problemsView.toolWindow.ProblemNode
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.PlatformCoreDataKeys
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
+import com.intellij.openapi.application.readAction
+import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VirtualFile
+import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.daemon.DaemonLauncher
+import dev.helm.jetbrains.rpc.ConnState
+import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.RpcException
+import dev.helm.jetbrains.rpc.call
+import dev.helm.jetbrains.settings.HelmSettings
+import dev.helm.jetbrains.toolwindow.AgentActions
+import dev.helm.jetbrains.toolwindow.HelmProjectScope
+import dev.helm.jetbrains.toolwindow.realPath
+import dev.helm.jetbrains.toolwindow.showAgent
+import dev.helm.jetbrains.ui.notifyStartFailed
+import dev.helm.protocol.DispatchParams
+import dev.helm.protocol.DispatchResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * *Send to Helm…* (editor, Project view and Problems view popups): starts a Claude Code agent in the project's base
+ * directory with the IDE context ([ContextCollector]). When Helm is stopped it first offers to start it.
+ */
+class SendToHelmAction : AnAction(), DumbAware {
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    override fun update(e: AnActionEvent) {
+        val project = e.project
+        e.presentation.isEnabledAndVisible = project != null && !project.isDefault && project.basePath != null
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val problem = (e.getData(PlatformCoreDataKeys.SELECTED_ITEM) as? ProblemNode)?.problem
+        sendToHelm(project, e.getData(CommonDataKeys.EDITOR), e.getData(CommonDataKeys.VIRTUAL_FILE), problem)
+    }
+}
+
+private val LOG = logger<SendToHelmAction>()
+
+/** `task.dispatch` can create a git worktree first. */
+private val DISPATCH_TIMEOUT = 60.seconds
+
+/** Start Helm if needed, collect the context, ask for the instruction, dispatch, show the new agent. */
+private fun sendToHelm(project: Project, editor: Editor?, file: VirtualFile?, problem: Problem?) {
+    val connection = service<HelmConnection>()
+    val launcher = service<DaemonLauncher>()
+    project.service<HelmProjectScope>().cs.launch {
+        val gate = DaemonGate(
+            state = connection.state,
+            starting = { launcher.starting.value },
+            askStart = { onEdt(project) { askStart(project) } == true },
+            start = { launcher.start() },
+            connectNow = connection::connectNow,
+        )
+        when (val outcome = gate.ensureConnected()) {
+            DaemonGate.Outcome.Connected -> {}
+            DaemonGate.Outcome.Declined -> return@launch
+            is DaemonGate.Outcome.StartFailed -> return@launch notifyStartFailed(project, outcome.message)
+            DaemonGate.Outcome.TimedOut -> return@launch notifyFailed(project, HelmBundle.message("dispatch.notConnected"))
+        }
+        val base = project.basePath ?: return@launch
+
+        val context = readAction { if (project.isDisposed) null else ContextCollector.collect(project, editor, file, problem) }
+            ?: return@launch
+        val roots = withContext(Dispatchers.IO) {
+            HelmGitInfo.repoRoot(project)?.let { setOfNotNull(it, realPath(it)) }.orEmpty()
+        }
+        val worktree = worktreeDefault(connection.agents.value.values, roots)
+
+        val input = onEdt(project) {
+            val dialog = DispatchDialog(project, HelmSettings.getInstance().defaultModel, worktree, contextSummary(context))
+            if (dialog.showAndGet()) dialog.input() else null
+        } ?: return@launch
+
+        val flow = DispatchFlow(
+            call = { p -> connection.call<DispatchParams, DispatchResult>("task.dispatch", p, DISPATCH_TIMEOUT) },
+            askRunWithoutWorktree = { onEdt(project) { askRunWithoutWorktree(project) } == true },
+        )
+        val params = DispatchParams(
+            context = context,
+            cwd = base,
+            model = input.model,
+            prompt = input.instruction,
+            worktree = input.worktree,
+        )
+        val result = try {
+            flow.dispatch(params)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LOG.info("task.dispatch failed: ${e.message}")
+            notifyFailed(project, AgentActions.describe(e))
+            null
+        } ?: return@launch
+        onEdt(project) { showAgent(project, result.agentId) }
+    }
+}
+
+/** [block] on the EDT once no modal dialog is showing; null when the project is gone by then. */
+private suspend fun <T> onEdt(project: Project, block: () -> T): T? =
+    withContext(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
+        if (project.isDisposed) null else block()
+    }
+
+private fun askStart(project: Project): Boolean = Messages.showYesNoDialog(
+    project,
+    HelmBundle.message("dispatch.start.message"),
+    HelmBundle.message("dispatch.title"),
+    HelmBundle.message("dispatch.start.yes"),
+    Messages.getCancelButton(),
+    Messages.getQuestionIcon(),
+) == Messages.YES
+
+private fun askRunWithoutWorktree(project: Project): Boolean = Messages.showYesNoDialog(
+    project,
+    HelmBundle.message("dispatch.notARepo.message"),
+    HelmBundle.message("dispatch.title"),
+    HelmBundle.message("dispatch.notARepo.yes"),
+    Messages.getCancelButton(),
+    Messages.getWarningIcon(),
+) == Messages.YES
+
+private fun notifyFailed(project: Project, reason: String) {
+    NotificationGroupManager.getInstance().getNotificationGroup("Helm")
+        .createNotification(
+            HelmBundle.message("dispatch.failed.title"),
+            StringUtil.escapeXmlEntities(reason),
+            NotificationType.ERROR,
+        )
+        .notify(project)
+}
+
+/**
+ * Makes sure Helm is connected before dispatching (PLAN.md §3.4): when it is stopped, asks "Helm isn't running —
+ * start it now?" (unless a start is already under way), starts it, and waits for the connection.
+ */
+internal class DaemonGate(
+    private val state: StateFlow<ConnState>,
+    private val starting: () -> Boolean,
+    private val askStart: suspend () -> Boolean,
+    private val start: suspend () -> Result<Unit>,
+    private val connectNow: () -> Unit,
+    private val connectTimeout: Duration = CONNECT_TIMEOUT,
+) {
+    sealed interface Outcome {
+        data object Connected : Outcome
+        data object Declined : Outcome
+        data class StartFailed(val message: String) : Outcome
+        data object TimedOut : Outcome
+    }
+
+    suspend fun ensureConnected(): Outcome {
+        if (state.value is ConnState.Connected) return Outcome.Connected
+        if (state.value is ConnState.Stopped) {
+            if (!starting() && !askStart()) return Outcome.Declined
+            start().exceptionOrNull()?.let { return Outcome.StartFailed(it.message ?: it.toString()) }
+        }
+        // Don't wait out the discovery poll or a reconnect backoff.
+        connectNow()
+        return withTimeoutOrNull(connectTimeout) {
+            state.first { it is ConnState.Connected }
+            Outcome.Connected
+        } ?: Outcome.TimedOut
+    }
+
+    private companion object {
+        val CONNECT_TIMEOUT = 15.seconds
+    }
+}
+
+/**
+ * `task.dispatch`, with the `NOT_A_REPO` fallback: a worktree was asked for outside a git repository, so
+ * [askRunWithoutWorktree] ("Not a git repository — run without a worktree?") and, if yes, the same request with
+ * `worktree = false`. Returns null when the developer declines; other errors are thrown.
+ */
+internal class DispatchFlow(
+    private val call: suspend (DispatchParams) -> DispatchResult,
+    private val askRunWithoutWorktree: suspend () -> Boolean,
+) {
+    suspend fun dispatch(params: DispatchParams): DispatchResult? = try {
+        call(params)
+    } catch (e: RpcException) {
+        if (e.code != NOT_A_REPO || params.worktree != true) throw e
+        if (askRunWithoutWorktree()) call(params.copy(worktree = false)) else null
+    }
+
+    companion object {
+        const val NOT_A_REPO = AgentActions.NOT_A_REPO
+    }
+}

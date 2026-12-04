@@ -25,6 +25,7 @@ import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
 import dev.helm.jetbrains.toolwindow.HelmToolWindowHost
 import dev.helm.jetbrains.toolwindow.displayTitle
 import dev.helm.jetbrains.toolwindow.realPath
+import dev.helm.jetbrains.toolwindow.showAgent
 import dev.helm.jetbrains.toolwindow.visibleAgents
 import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.Approval
@@ -119,7 +120,7 @@ class ApprovalNotifier(scope: CoroutineScope) {
                     StringUtil.escapeXmlEntities(text.target),
                     NotificationType.INFORMATION,
                 )
-            n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.notification.review")) { review(project, approval.agentId) })
+            n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.notification.review")) { showAgent(project, approval.agentId) })
             n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.card.approve")) { approve(project, approval) })
             n.notify(project)
             return n
@@ -134,13 +135,6 @@ class ApprovalNotifier(scope: CoroutineScope) {
     private fun listedIn(agent: AgentSummary?, bases: List<String>): Boolean {
         if (agent == null || (agent.cwd.isEmpty() && agent.repoRoot == null)) return false
         return visibleAgents(listOf(agent), bases, HelmSettings.getInstance().showAllProjects, emptySet()).isNotEmpty()
-    }
-
-    private fun review(project: Project, agentId: String) {
-        if (project.isDisposed) return
-        val window = ToolWindowManager.getInstance(project).getToolWindow(HelmToolWindowFactory.ID) ?: return
-        // The content is created on first activation; select once it exists.
-        window.activate { project.service<HelmToolWindowHost>().panel?.select(agentId) }
     }
 
     private fun approve(project: Project, a: Approval) {

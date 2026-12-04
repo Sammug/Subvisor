@@ -89,6 +89,7 @@ object AgentActions {
     const val NO_PROCESS = -32010
     const val TAKEOVER_FAILED = -32011
     const val WORKTREE_ERROR = -32012
+    const val NOT_A_REPO = -32013
     const val PROCESS_DID_NOT_EXIT = -32014
     const val INBOX_FULL = -32015
 }

@@ -13,6 +13,11 @@
 
     <resource-bundle>messages.HelmBundle</resource-bundle>
 
+    <extensionPoints>
+        <!-- Implemented in helm-git.xml (dispatch.GitBranch) when Git4Idea is enabled. -->
+        <extensionPoint qualifiedName="dev.helm.jetbrains.gitInfo" interface="dev.helm.jetbrains.dispatch.HelmGitInfo" dynamic="true"/>
+    </extensionPoints>
+
     <extensions defaultExtensionNs="com.intellij">
         <notificationGroup id="Helm" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group"/>
         <notificationGroup id="Helm approvals" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group.approvals"/>
@@ -41,5 +46,10 @@
             <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"/>
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </group>
+        <action id="Helm.SendToHelm" class="dev.helm.jetbrains.dispatch.SendToHelmAction" icon="AllIcons.Actions.Execute">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="ProblemsView.ToolWindow.TreePopup" anchor="last"/>
+        </action>
     </actions>
 </idea-plugin>

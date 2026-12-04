@@ -14,6 +14,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.content.ContentFactory
 import dev.helm.jetbrains.HelmBundle
@@ -38,6 +39,17 @@ class HelmToolWindowFactory : ToolWindowFactory, DumbAware {
     companion object {
         const val ID = "Helm"
     }
+}
+
+/**
+ * Opens the project's Helm tool window and selects [agentId] in it (now, or once it is listed). Used by the approval
+ * balloon's *Review* and after *Send to Helm…*. EDT.
+ */
+internal fun showAgent(project: Project, agentId: String) {
+    if (project.isDisposed) return
+    val window = ToolWindowManager.getInstance(project).getToolWindow(HelmToolWindowFactory.ID) ?: return
+    // The content is created on first activation; select once it exists.
+    window.activate { project.service<HelmToolWindowHost>().panel?.select(agentId) }
 }
 
 /** Project-level coroutine scope (injected by the platform); the tool window's scope is a child of it. */

@@ -1,3 +1,6 @@
 <!-- Loaded only when the bundled Git4Idea plugin is enabled. -->
 <idea-plugin>
+    <extensions defaultExtensionNs="dev.helm.jetbrains">
+        <gitInfo implementation="dev.helm.jetbrains.dispatch.GitBranch"/>
+    </extensions>
 </idea-plugin>

@@ -1,6 +1,7 @@
 package dev.helm.jetbrains
 
 import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.openapi.application.ApplicationManager
 import dev.helm.jetbrains.approvals.ApprovalCards
@@ -8,6 +9,8 @@ import dev.helm.jetbrains.approvals.ApprovalNotifier
 import dev.helm.jetbrains.approvals.EditRefresher
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.helm.jetbrains.daemon.DaemonLauncher
+import dev.helm.jetbrains.dispatch.GitBranch
+import dev.helm.jetbrains.dispatch.HelmGitInfo
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.settings.HelmSettings
@@ -26,5 +29,17 @@ class PlatformWiringTest : BasePlatformTestCase() {
         assertNotNull(app.getService(EditRefresher::class.java))
         assertNotNull(app.getService(ApprovalNotifier::class.java))
         assertNotNull(NotificationGroupManager.getInstance().getNotificationGroup("Helm approvals"))
+    }
+
+    fun testSendToHelmIsInThePopupsAndGitInfoIsRegistered() {
+        val am = ActionManager.getInstance()
+        val action = am.getAction("Helm.SendToHelm")
+        assertEquals("Send to Helm…", action.templatePresentation.text)
+        for (group in listOf("EditorPopupMenu", "ProjectViewPopupMenu", "ProblemsView.ToolWindow.TreePopup")) {
+            val children = (am.getAction(group) as DefaultActionGroup).getChildren(am)
+            assertTrue(group, children.any { it === action })
+        }
+        // Git4Idea is loaded in tests, so helm-git.xml is too.
+        assertTrue(HelmGitInfo.EP.extensionList.any { it is GitBranch })
     }
 }
