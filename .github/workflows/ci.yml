@@ -43,15 +43,30 @@ jobs:
   plugin:
     name: plugin (build, test, verifyPlugin)
     runs-on: ubuntu-latest
+    # Cold runs download IC 2025.1 and Android Studio (several GB); warm ones are much quicker.
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: ide/jetbrains
     steps:
       - uses: actions/checkout@v4
+      # The integration tests run the real `helmd --enable-fake` and `helm`
+      # from daemon/target/debug (see src/test/.../rpc/TestDaemon.kt).
+      - name: Install toolchain from rust-toolchain.toml
+        working-directory: daemon
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+      - name: Build helmd and helm for the integration tests
+        working-directory: daemon
+        run: cargo build --locked -p helmd -p helm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
+      # Also caches the IDEs: the IntelliJ Platform Gradle Plugin resolves them
+      # (the compile target and the verifyPlugin IDEs) as Gradle dependencies.
       - uses: gradle/actions/setup-gradle@v4
       # No local Android Studio on CI: verifyPlugin downloads IC 2025.1 and the
       # Android Studio release named by `androidStudioVersion` in gradle.properties.
