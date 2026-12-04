@@ -7,6 +7,9 @@ fi
 if [ -n "$FAKE_CLAUDE_ARGS_OUT" ]; then
   for a in "$@"; do printf '%s\n' "$a" >> "$FAKE_CLAUDE_ARGS_OUT"; done
 fi
+if [ -n "$FAKE_CLAUDE_PWD_OUT" ]; then
+  pwd -P > "$FAKE_CLAUDE_PWD_OUT"
+fi
 if [ -n "$FAKE_CLAUDE_ENV_OUT" ]; then
   env > "$FAKE_CLAUDE_ENV_OUT"
 fi

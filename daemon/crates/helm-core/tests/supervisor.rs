@@ -844,3 +844,102 @@ async fn idle_timer_does_not_override_user_finish() {
     assert_eq!(p.state, AgentState::Completed);
     assert_eq!(p.reason, None);
 }
+
+// ---- Worktrees ----
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn temp_repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    git_in(d.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(d.path().join("a.txt"), "a").unwrap();
+    git_in(d.path(), &["add", "."]);
+    git_in(d.path(), &["commit", "-q", "-m", "init"]);
+    d
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_with_worktree_runs_in_worktree() {
+    let repo = temp_repo();
+    let d = tempfile::tempdir().unwrap();
+    let pwd = d.path().join("pwd.txt");
+    let (sup, _bus) = conversation_sup(
+        d.path(),
+        &[("FAKE_CLAUDE_PWD_OUT", pwd.display().to_string())],
+        SupervisorConfig::default(),
+    )
+    .await;
+    let mut p = conversation("claude-code");
+    p.cwd = repo.path().canonicalize().unwrap().display().to_string();
+    p.worktree = true;
+    let id = sup.dispatch(p).await.unwrap().agent_id;
+    wait_for("first turn", async || {
+        sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    let root = repo.path().canonicalize().unwrap();
+    let wt = root.join(".helm/worktrees").join(&id);
+    let ran_in = std::fs::read_to_string(&pwd).unwrap();
+    assert_eq!(
+        std::path::Path::new(ran_in.trim()).canonicalize().unwrap(),
+        wt.canonicalize().unwrap()
+    );
+    let a = sup.list().into_iter().find(|a| a.agent_id == id).unwrap();
+    assert_eq!(a.branch.as_deref(), Some(format!("helm/{id}").as_str()));
+    assert_eq!(
+        a.worktree_path.as_deref(),
+        Some(wt.display().to_string().as_str())
+    );
+    assert_eq!(
+        a.repo_root.as_deref(),
+        Some(root.display().to_string().as_str())
+    );
+
+    // Still active: removal is refused.
+    let e = sup.remove_worktree(&id, false).await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::INVALID_PARAMS);
+    assert!(e.to_string().contains("agent still active"));
+
+    sup.kill(&id).await.unwrap();
+    wait_terminal(&sup, &id).await;
+    std::fs::write(wt.join("dirty.txt"), "x").unwrap();
+    let e = sup.remove_worktree(&id, false).await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::WORKTREE_ERROR);
+    assert_eq!(
+        e.data(),
+        Some(serde_json::json!({"changedFiles": ["dirty.txt"]}))
+    );
+    sup.remove_worktree(&id, true).await.unwrap();
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn dispatch_with_worktree_outside_repo_is_not_a_repo() {
+    let (sup, _bus) = setup(Some(1), 1).await;
+    let d = tempfile::tempdir().unwrap();
+    let mut p = params(
+        "fake",
+        d.path().canonicalize().unwrap().display().to_string(),
+    );
+    p.worktree = true;
+    let e = sup.dispatch(p).await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::NOT_A_REPO);
+}

@@ -769,6 +769,7 @@ dependencies = [
  "helm-adapters",
  "helm-protocol",
  "helm-store",
+ "helm-worktree",
  "nix",
  "regex",
  "serde",
@@ -834,6 +835,10 @@ dependencies = [
 [[package]]
 name = "helm-worktree"
 version = "0.0.1"
+dependencies = [
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "helmd"

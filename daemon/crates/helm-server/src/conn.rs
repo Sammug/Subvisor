@@ -19,7 +19,7 @@ use helm_protocol::{
     AgentIdParams, AgentStateResult, AgentsListResult, ApprovalDecision, ApprovalRespondParams,
     ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams, InjectParams,
     InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError, RpcRequest,
-    RpcResponse, Settings, SubscribeParams, TakeOverParams, TakeOverResult,
+    RpcResponse, Settings, SubscribeParams, TakeOverParams, TakeOverResult, WorktreeRemoveParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -132,7 +132,11 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
 }
 
 fn sup_err(e: SupervisorError) -> RpcError {
-    rpc_err(e.rpc_code(), e.to_string())
+    RpcError {
+        code: e.rpc_code(),
+        message: e.to_string(),
+        data: e.data(),
+    }
 }
 
 fn approval_err(e: ApprovalError) -> RpcError {
@@ -468,6 +472,15 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
             to_result(&AgentStateResult { state: agent_state })
         }
         // Terminal sessions only; waits up to twice the end-session grace (2 × 5 s).
+        methods::WORKTREE_REMOVE => {
+            let p: WorktreeRemoveParams = parse_params(req.params)?;
+            state
+                .supervisor
+                .remove_worktree(&p.agent_id, p.force)
+                .await
+                .map_err(sup_err)?;
+            to_result(&serde_json::json!({}))
+        }
         methods::AGENT_END_SESSION => {
             let p: AgentIdParams = parse_params(req.params)?;
             let agent_state = state

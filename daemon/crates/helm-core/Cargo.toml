@@ -17,6 +17,7 @@ chrono.workspace = true
 helm-adapters.workspace = true
 helm-protocol.workspace = true
 helm-store.workspace = true
+helm-worktree.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

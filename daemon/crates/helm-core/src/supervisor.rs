@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -110,6 +110,14 @@ pub enum SupervisorError {
     ProcessDidNotExit(u32),
     #[error("take over failed: {0}")]
     TakeoverFailed(String),
+    #[error("not a git repository: {0}")]
+    NotARepo(String),
+    #[error("worktree error: {message}")]
+    Worktree {
+        message: String,
+        /// Uncommitted files, when the worktree is dirty.
+        changed_files: Vec<String>,
+    },
     #[error("internal error: {0}")]
     Internal(String),
     #[error("store error: {0}")]
@@ -135,11 +143,42 @@ impl SupervisorError {
             Self::NotSupportedForOrigin(_) => codes::NOT_SUPPORTED_FOR_ORIGIN,
             Self::NoProcess(_) => codes::NO_PROCESS,
             Self::TakeoverFailed(_) => codes::TAKEOVER_FAILED,
+            Self::NotARepo(_) => codes::NOT_A_REPO,
+            Self::Worktree { .. } => codes::WORKTREE_ERROR,
             Self::InboxFull
             | Self::ShuttingDown
             | Self::ProcessDidNotExit(_)
             | Self::Internal(_)
             | Self::Store(_) => codes::INTERNAL_ERROR,
+        }
+    }
+}
+
+impl SupervisorError {
+    /// The JSON-RPC error `data`, when the error carries any.
+    pub fn data(&self) -> Option<Value> {
+        match self {
+            Self::Worktree { changed_files, .. } if !changed_files.is_empty() => {
+                Some(serde_json::json!({ "changedFiles": changed_files }))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<helm_worktree::WorktreeError> for SupervisorError {
+    fn from(e: helm_worktree::WorktreeError) -> Self {
+        use helm_worktree::WorktreeError as W;
+        match e {
+            W::NotARepo(d) => Self::NotARepo(d),
+            W::Dirty(files) => Self::Worktree {
+                message: "worktree has uncommitted changes".into(),
+                changed_files: files,
+            },
+            other => Self::Worktree {
+                message: other.to_string(),
+                changed_files: Vec::new(),
+            },
         }
     }
 }
@@ -160,6 +199,11 @@ struct AgentEntry {
     origin: AgentOrigin,
     title: String,
     cwd: String,
+    /// Git repository containing `cwd` (the original checkout for a worktree agent).
+    repo_root: Option<String>,
+    branch: Option<String>,
+    /// Set while the agent's worktree exists.
+    worktree_path: Option<String>,
     session_id: Option<String>,
     last_activity: DateTime<Utc>,
     usage: Option<Usage>,
@@ -184,6 +228,38 @@ struct AgentEntry {
     pid: Option<u32>,
     /// Hook correlation state; `Some` exactly for terminal sessions.
     terminal: Option<TerminalSession>,
+}
+
+/// Git facts about a dispatch, resolved off the async runtime.
+struct GitInfo {
+    repo_root: Option<String>,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+    /// The worktree, when one was created.
+    run_cwd: Option<PathBuf>,
+}
+
+impl GitInfo {
+    fn resolve(cwd: &Path, agent_id: &str, worktree: bool) -> Result<Self, SupervisorError> {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        if !worktree {
+            // Informational only: not being in a repository is fine.
+            return Ok(Self {
+                repo_root: helm_worktree::repo_root(cwd).ok().map(|p| s(&p)),
+                branch: helm_worktree::current_branch(cwd),
+                worktree_path: None,
+                run_cwd: None,
+            });
+        }
+        let root = helm_worktree::repo_root(cwd)?;
+        let wt = helm_worktree::add(&root, agent_id)?;
+        Ok(Self {
+            repo_root: Some(s(&root)),
+            branch: Some(format!("helm/{agent_id}")),
+            worktree_path: Some(s(&wt)),
+            run_cwd: Some(wt),
+        })
+    }
 }
 
 /// One tool call as a hook reports it.
@@ -508,6 +584,39 @@ impl Supervisor {
         }
     }
 
+    /// Remove a finished agent's worktree (its branch is kept). A dirty
+    /// worktree is refused unless `force`.
+    pub async fn remove_worktree(
+        &self,
+        agent_id: &str,
+        force: bool,
+    ) -> Result<(), SupervisorError> {
+        let (repo, wt) = {
+            let agents = self.lock();
+            let e = agents
+                .get(agent_id)
+                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
+            if !e.state.is_terminal() {
+                return Err(SupervisorError::InvalidParams("agent still active".into()));
+            }
+            match (&e.repo_root, &e.worktree_path) {
+                (Some(r), Some(w)) => (PathBuf::from(r), PathBuf::from(w)),
+                _ => {
+                    return Err(SupervisorError::InvalidParams(
+                        "agent has no worktree".into(),
+                    ));
+                }
+            }
+        };
+        tokio::task::spawn_blocking(move || helm_worktree::remove(&repo, &wt, force))
+            .await
+            .map_err(|e| SupervisorError::Internal(format!("git task failed: {e}")))??;
+        if let Some(e) = self.lock().get_mut(agent_id) {
+            e.worktree_path = None;
+        }
+        Ok(())
+    }
+
     /// A snapshot of every agent this daemon run knows, oldest first.
     pub fn list(&self) -> Vec<AgentSummary> {
         let agents = self.lock();
@@ -519,9 +628,9 @@ impl Supervisor {
                 state: e.state,
                 title: e.title.clone(),
                 cwd: e.cwd.clone(),
-                repo_root: None,
-                branch: None,
-                worktree_path: None,
+                repo_root: e.repo_root.clone(),
+                branch: e.branch.clone(),
+                worktree_path: e.worktree_path.clone(),
                 session_id: e.session_id.clone(),
                 has_pid: e.pid.is_some(),
                 pending_approvals: self.approvals.pending_for(id),
@@ -569,6 +678,13 @@ impl Supervisor {
         }
 
         let agent_id = format!("ag_{}", Uuid::now_v7().simple());
+        let git = {
+            let (cwd, id, worktree) = (cwd.clone(), agent_id.clone(), p.worktree);
+            tokio::task::spawn_blocking(move || GitInfo::resolve(&cwd, &id, worktree))
+                .await
+                .map_err(|e| SupervisorError::Internal(format!("git task failed: {e}")))??
+        };
+        let cwd = git.run_cwd.clone().unwrap_or(cwd);
         let task_id = format!("tk_{}", Uuid::now_v7().simple());
         let cancel = CancellationToken::new();
         let (inbox_tx, inbox) = mpsc::channel(INBOX_CAPACITY);
@@ -596,7 +712,10 @@ impl Supervisor {
                         adapter_abort: None,
                         origin: AgentOrigin::Helm,
                         title: title_of(&p.prompt),
-                        cwd: p.cwd.clone(),
+                        cwd: cwd.to_string_lossy().into_owned(),
+                        repo_root: git.repo_root,
+                        branch: git.branch,
+                        worktree_path: git.worktree_path,
                         session_id: None,
                         last_activity: Utc::now(),
                         usage: None,
@@ -1260,6 +1379,18 @@ impl Supervisor {
         info: TerminalInfo,
     ) -> Option<String> {
         let agent_id = format!("{TERMINAL_AGENT_PREFIX}{session_id}");
+        // Best effort, and off the async runtime; only needed when registering.
+        let known = self.lock().contains_key(&agent_id);
+        let repo_root = if known || info.cwd.is_empty() {
+            None
+        } else {
+            let cwd = PathBuf::from(&info.cwd);
+            tokio::task::spawn_blocking(move || helm_worktree::repo_root(&cwd).ok())
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
         let _t = self.transitions.lock().await;
         let started = {
             let mut agents = self.lock();
@@ -1295,6 +1426,9 @@ impl Supervisor {
                     origin: AgentOrigin::Terminal,
                     title: String::new(),
                     cwd: info.cwd.clone(),
+                    repo_root,
+                    branch: None,
+                    worktree_path: None,
                     session_id: Some(session_id.to_string()),
                     last_activity: Utc::now(),
                     usage: None,
