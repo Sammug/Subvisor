@@ -8,9 +8,12 @@ use helm_core::RequestCtx;
 use helm_core::approvals::ApprovalError;
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
-use helm_core::supervisor::{Supervisor, SupervisorConfig, reconcile};
+use helm_core::supervisor::{Supervisor, SupervisorConfig, SupervisorError, reconcile};
+use helm_core::terminal;
 use helm_protocol::payloads::{ApprovalResolvedPayload, StatePayload};
-use helm_protocol::rpc::{HookReportParams, HookReportResult, Settings};
+use helm_protocol::rpc::{
+    DispatchParams, HookReportParams, HookReportResult, InjectDelivery, Settings, codes,
+};
 use helm_protocol::{
     AgentOrigin, AgentState, ApprovalDecision, ApprovalResolver, Event, EventKind,
 };
@@ -870,4 +873,552 @@ async fn shutdown_leaves_terminal_sessions_alone() {
         states(&events(&bus, AGENT).await),
         vec![AgentState::Created, AgentState::Running]
     );
+}
+
+// ---- Task 7: queued messages, soft stop, End session, Take over ----
+
+const PREAMBLE: &str = "Message from the developer via Helm:\n";
+
+fn soft_stop_output() -> Value {
+    json!({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "The developer stopped this task from Helm. Do not call any more tools; end your turn now with a one-line summary.",
+    }})
+}
+
+/// [`hook`] with this `claudePid` and (if given) `cwd`.
+async fn hook_as(
+    sup: &Supervisor,
+    event: &str,
+    extra: Value,
+    pid: Option<u32>,
+    cwd: Option<&std::path::Path>,
+) -> Option<Value> {
+    let mut p = params(event, extra);
+    p.claude_pid = pid;
+    if let Some(cwd) = cwd {
+        p.payload["cwd"] = json!(cwd.display().to_string());
+    }
+    tokio::time::timeout(Duration::from_secs(2), handle_hook(sup, p, ctx()))
+        .await
+        .expect("non-blocking hook must answer quickly")
+        .output
+}
+
+fn stop(active: bool) -> Value {
+    json!({"stop_hook_active": active, "last_assistant_message": "done"})
+}
+
+fn bash_call(id: &str) -> Value {
+    json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": id})
+}
+
+#[tokio::test]
+async fn inject_terminal_is_queued_and_delivered_on_stop() {
+    let (sup, bus) = setup().await;
+    running_session(&sup).await;
+    assert_eq!(
+        sup.inject(AGENT, "first").await.unwrap(),
+        InjectDelivery::Queued
+    );
+    assert_eq!(
+        sup.inject(AGENT, "second\nline").await.unwrap(),
+        InjectDelivery::Queued
+    );
+    assert_eq!(sup.list()[0].queued_messages, 2);
+    // Nothing is emitted until the messages are delivered.
+    let evs = events(&bus, AGENT).await;
+    assert!(of_kind(&evs, EventKind::MessageInjected).is_empty());
+    assert_eq!(of_kind(&evs, EventKind::MessageUser).len(), 1);
+
+    let out = hook(&sup, "Stop", stop(false)).await;
+    assert_eq!(
+        out,
+        Some(json!({"decision": "block", "reason": format!("{PREAMBLE}first\n\nsecond\nline")}))
+    );
+    let evs = events(&bus, AGENT).await;
+    assert_eq!(
+        of_kind(&evs, EventKind::MessageInjected),
+        vec![json!({"text": "first"}), json!({"text": "second\nline"})]
+    );
+    assert_eq!(sup.list()[0].queued_messages, 0);
+    // Claude Code continues the turn with the messages.
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    assert!(of_kind(&evs, EventKind::TurnCompleted).is_empty());
+}
+
+#[tokio::test]
+async fn stop_hook_blocks_once_per_queue() {
+    let (sup, bus) = setup().await;
+    running_session(&sup).await;
+    sup.inject(AGENT, "do more").await.unwrap();
+    assert!(hook(&sup, "Stop", stop(false)).await.is_some());
+    // The chained Stop of the continued turn: nothing queued, no decision.
+    assert_eq!(hook(&sup, "Stop", stop(true)).await, None);
+    assert_eq!(sup.state(AGENT), Some(AgentState::Idle));
+    assert_eq!(hook(&sup, "Stop", stop(true)).await, None);
+
+    // A message queued during a continued turn is a new queue: one block for it.
+    hook(&sup, "UserPromptSubmit", json!({"prompt": "next"})).await;
+    assert!(hook(&sup, "Stop", stop(false)).await.is_none());
+    sup.inject(AGENT, "and this").await.unwrap();
+    assert_eq!(
+        hook(&sup, "Stop", stop(true)).await,
+        Some(json!({"decision": "block", "reason": format!("{PREAMBLE}and this")}))
+    );
+    assert_eq!(hook(&sup, "Stop", stop(true)).await, None);
+    let evs = events(&bus, AGENT).await;
+    assert_eq!(of_kind(&evs, EventKind::MessageInjected).len(), 2);
+}
+
+#[tokio::test]
+async fn soft_stop_denies_next_pre_tool_use() {
+    let (sup, bus) = setup().await;
+    running_session(&sup).await;
+    assert_eq!(sup.stop(AGENT).await.unwrap(), AgentState::Running);
+    assert_eq!(
+        hook(&sup, "PreToolUse", bash_call("tu_1")).await,
+        Some(soft_stop_output())
+    );
+    // Every call until the turn ends is denied (parallel calls, retries).
+    assert_eq!(
+        hook(&sup, "PreToolUse", bash_call("tu_2")).await,
+        Some(soft_stop_output())
+    );
+    let evs = events(&bus, AGENT).await;
+    assert_eq!(of_kind(&evs, EventKind::ToolCallDenied).len(), 2);
+
+    assert_eq!(hook(&sup, "Stop", stop(false)).await, None);
+    assert_eq!(sup.state(AGENT), Some(AgentState::Idle));
+    // The flag cleared with the turn.
+    hook(&sup, "UserPromptSubmit", json!({"prompt": "go on"})).await;
+    assert_eq!(hook(&sup, "PreToolUse", bash_call("tu_3")).await, None);
+
+    // Nothing to stop in an idle session.
+    hook(&sup, "Stop", stop(false)).await;
+    let err = sup.stop(AGENT).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::AGENT_NOT_RUNNING);
+    assert_eq!(
+        hook(&sup, "UserPromptSubmit", json!({"prompt": "x"})).await,
+        None
+    );
+    assert_eq!(hook(&sup, "PreToolUse", bash_call("tu_4")).await, None);
+}
+
+/// Kill and finish are for Helm-run agents; End session is for terminal ones.
+#[tokio::test]
+async fn control_is_checked_against_origin() {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    let fake: Arc<dyn helm_adapters::Adapter> = Arc::new(helm_adapters::fake::FakeAdapter {
+        interval: Duration::from_millis(10),
+        ticks: None,
+    });
+    let sup = Supervisor::new(bus.clone(), vec![fake], SupervisorConfig::default());
+    running_session(&sup).await;
+    let code = |r: Result<AgentState, SupervisorError>| r.unwrap_err().rpc_code();
+    assert_eq!(code(sup.kill(AGENT).await), codes::NOT_SUPPORTED_FOR_ORIGIN);
+    assert_eq!(
+        code(sup.finish(AGENT).await),
+        codes::NOT_SUPPORTED_FOR_ORIGIN
+    );
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+
+    let helm = sup
+        .dispatch(DispatchParams {
+            prompt: "p".into(),
+            provider: "fake".into(),
+            model: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: false,
+            resume_session_id: None,
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    assert_eq!(
+        code(sup.end_session(&helm).await),
+        codes::NOT_SUPPORTED_FOR_ORIGIN
+    );
+    assert_eq!(
+        sup.take_over(&helm, None).await.unwrap_err().rpc_code(),
+        codes::NOT_SUPPORTED_FOR_ORIGIN
+    );
+    assert_eq!(code(sup.end_session("nope").await), codes::AGENT_NOT_FOUND);
+    sup.kill(&helm).await.unwrap();
+}
+
+/// `<dir>/claude`: `sleep` under the name `claude`. A symlink rather than a
+/// copy: macOS kills a copied `/bin/sleep` (a platform binary) when it is
+/// exec'd from a shell. Run through the link, `ps -o comm=` reports `claude`
+/// on macOS and Linux alike.
+#[cfg(unix)]
+fn claude_named_sleep(dir: &std::path::Path) -> std::path::PathBuf {
+    let src = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|p| p.exists())
+        .expect("no sleep binary");
+    std::fs::create_dir_all(dir).unwrap();
+    let dst = dir.join("claude");
+    std::os::unix::fs::symlink(src, &dst).unwrap();
+    dst
+}
+
+/// Run `bin 30`, with SIGINT ignored if `ignore_int` (like a busy process
+/// that does not react to it). Returns the pid and a task reaping the
+/// process, as a real `claude`'s parent shell would.
+#[cfg(unix)]
+fn run_claude(
+    bin: &std::path::Path,
+    ignore_int: bool,
+) -> (u32, tokio::task::JoinHandle<std::process::ExitStatus>) {
+    let mut cmd = if ignore_int {
+        // An ignored disposition survives `exec`.
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(format!("trap '' INT; exec '{}' 30", bin.display()));
+        c
+    } else {
+        let mut c = tokio::process::Command::new(bin);
+        c.arg("30");
+        c
+    };
+    let mut child = cmd.kill_on_drop(true).spawn().unwrap();
+    let pid = child.id().unwrap();
+    (
+        pid,
+        tokio::spawn(async move { child.wait().await.unwrap() }),
+    )
+}
+
+#[cfg(unix)]
+async fn wait_verified(pid: u32) {
+    for _ in 0..200 {
+        if terminal::verify_claude_pid(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("pid {pid} never looked like claude");
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn end_session_refuses_non_claude_pid() {
+    let (sup, bus) = setup().await;
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    assert!(!terminal::verify_claude_pid(pid));
+    let err = sup.end_session(AGENT).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::NO_PROCESS);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(child.try_wait().unwrap().is_none(), "sleep was signalled");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    assert!(of_kind(&events(&bus, AGENT).await, EventKind::SessionEnded).is_empty());
+
+    // No pid at all (the latest hook could not identify its claude).
+    hook_as(&sup, "PreToolUse", bash_call("tu_1"), None, None).await;
+    let err = sup.end_session(AGENT).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::NO_PROCESS);
+    // Not this process either (not named claude), nor a pid that does not exist.
+    assert!(!terminal::verify_claude_pid(std::process::id()));
+    assert!(!terminal::verify_claude_pid(0));
+    assert!(!terminal::verify_claude_pid(u32::MAX));
+    child.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn end_session_signals_claude_named_process() {
+    use std::os::unix::process::ExitStatusExt;
+    let d = tempfile::tempdir().unwrap();
+    let bin = claude_named_sleep(d.path());
+    let (pid, reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    let (sup, bus) = setup().await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    let started = Instant::now();
+    assert_eq!(sup.end_session(AGENT).await.unwrap(), AgentState::Ended);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "SIGINT was enough"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(2), reaped)
+        .await
+        .expect("process still running")
+        .unwrap();
+    assert_eq!(status.signal(), Some(2), "{status:?}");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    let evs = events(&bus, AGENT).await;
+    let last = evs.last().unwrap();
+    assert_eq!(last.kind, EventKind::State);
+    assert_eq!(
+        last.payload,
+        json!({"state": "ended", "reason": "signalled"})
+    );
+    assert_eq!(
+        of_kind(&evs, EventKind::SessionEnded),
+        vec![json!({"reason": "signalled"})]
+    );
+    // A late SessionEnd from the dying process does not bring the session back.
+    hook_as(&sup, "SessionEnd", json!({"reason": "other"}), None, None).await;
+    assert_eq!(events(&bus, AGENT).await.len(), evs.len());
+    // Ended: nothing left to end.
+    let err = sup.end_session(AGENT).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::AGENT_NOT_RUNNING);
+}
+
+/// `SessionEnd` arriving during the wait ends it with that hook's reason.
+#[cfg(unix)]
+#[tokio::test]
+async fn end_session_takes_session_end_reason() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = claude_named_sleep(d.path());
+    let (pid, _reaped) = run_claude(&bin, true);
+    wait_verified(pid).await;
+    let (sup, _bus) = setup().await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    let ending = {
+        let sup = sup.clone();
+        tokio::spawn(async move { sup.end_session(AGENT).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hook_as(
+        &sup,
+        "SessionEnd",
+        json!({"reason": "other"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    let state = tokio::time::timeout(Duration::from_secs(2), ending)
+        .await
+        .expect("end_session kept waiting after SessionEnd")
+        .unwrap()
+        .unwrap();
+    assert_eq!(state, AgentState::Ended);
+    let last = events(&_bus, AGENT).await.pop().unwrap();
+    assert_eq!(last.payload, json!({"state": "ended", "reason": "other"}));
+    kill_pid(pid);
+}
+
+/// A process that ignores SIGINT gets SIGTERM after the 5 s grace.
+#[cfg(unix)]
+#[tokio::test]
+async fn end_session_escalates_to_sigterm() {
+    use std::os::unix::process::ExitStatusExt;
+    let d = tempfile::tempdir().unwrap();
+    let bin = claude_named_sleep(d.path());
+    let (pid, reaped) = run_claude(&bin, true);
+    wait_verified(pid).await;
+    let (sup, _bus) = setup().await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        None,
+    )
+    .await;
+    let started = Instant::now();
+    assert_eq!(sup.end_session(AGENT).await.unwrap(), AgentState::Ended);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(5) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(2), reaped)
+        .await
+        .expect("process still running")
+        .unwrap();
+    assert_eq!(status.signal(), Some(15), "{status:?}");
+}
+
+fn fixtures() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../helm-adapters/tests/fixtures/claude_code")
+        .canonicalize()
+        .unwrap()
+}
+
+/// A supervisor whose `claude-code` adapter runs the fake CLI (conversation
+/// mode) through `<dir>/claude`, exporting `vars`.
+#[cfg(unix)]
+async fn fake_claude_sup(
+    dir: &std::path::Path,
+    vars: &[(&str, String)],
+) -> (Arc<Supervisor>, Arc<EventBus>) {
+    use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
+    use std::os::unix::fs::PermissionsExt;
+    let mut s = String::from("#!/bin/sh\n");
+    let fixture = fixtures().join("text_only.jsonl").display().to_string();
+    for (k, v) in [
+        ("FAKE_CLAUDE_FIXTURE", fixture),
+        ("FAKE_CLAUDE_CONVERSATION", "1".to_string()),
+    ]
+    .iter()
+    .chain(
+        vars.iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect::<Vec<_>>()
+            .iter(),
+    ) {
+        s.push_str(&format!("export {k}='{}'\n", v.replace('\'', "'\\''")));
+    }
+    s.push_str(&format!(
+        "exec '{}' \"$@\"\n",
+        fixtures().join("fake-claude.sh").display()
+    ));
+    let bin = dir.join("claude");
+    std::fs::write(&bin, s).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let claude: Arc<dyn helm_adapters::Adapter> =
+        Arc::new(ClaudeCodeAdapter::new(ClaudeCodeConfig {
+            binary: Some(bin),
+            kill_grace: Duration::from_secs(1),
+        }));
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    (
+        Supervisor::new(bus.clone(), vec![claude], SupervisorConfig::default()),
+        bus,
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn take_over_resumes_session() {
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let args_out = cwd.join("args.txt");
+    let stdin_out = cwd.join("stdin.txt");
+    let (sup, bus) = fake_claude_sup(
+        &cwd,
+        &[
+            ("FAKE_CLAUDE_ARGS_OUT", args_out.display().to_string()),
+            ("FAKE_CLAUDE_STDIN_OUT", stdin_out.display().to_string()),
+        ],
+    )
+    .await;
+    let bin = claude_named_sleep(&cwd.join("term"));
+    let (pid, reaped) = run_claude(&bin, false);
+    wait_verified(pid).await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        Some(pid),
+        Some(&cwd),
+    )
+    .await;
+
+    let new_id = sup.take_over(AGENT, None).await.unwrap();
+    assert!(new_id.starts_with("ag_"), "{new_id}");
+    tokio::time::timeout(Duration::from_secs(2), reaped)
+        .await
+        .expect("terminal process still running")
+        .unwrap();
+
+    for _ in 0..500 {
+        if sup.state(&new_id) == Some(AgentState::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sup.state(&new_id), Some(AgentState::Idle));
+    let args: Vec<String> = std::fs::read_to_string(&args_out)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let at = args
+        .iter()
+        .position(|a| a == "--resume")
+        .expect("no --resume");
+    assert_eq!(args[at + 1], SID, "{args:?}");
+    let stdin = std::fs::read_to_string(&stdin_out).unwrap();
+    assert!(stdin.contains("Continue where you left off."), "{stdin}");
+    let new = sup
+        .list()
+        .into_iter()
+        .find(|a| a.agent_id == new_id)
+        .unwrap();
+    assert_eq!(new.origin, AgentOrigin::Helm);
+    assert_eq!(new.cwd, cwd.display().to_string());
+
+    assert_eq!(sup.state(AGENT), Some(AgentState::Ended));
+    let last = events(&bus, AGENT).await.pop().unwrap();
+    assert_eq!(last.kind, EventKind::SessionEnded);
+    assert_eq!(
+        last.payload,
+        json!({"reason": "taken over", "takenOverBy": new_id})
+    );
+    sup.finish(&new_id).await.unwrap();
+}
+
+/// A failed End session leaves the terminal session as it was.
+#[cfg(unix)]
+#[tokio::test]
+async fn take_over_without_process_fails_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let cwd = d.path().canonicalize().unwrap();
+    let args_out = cwd.join("args.txt");
+    let (sup, bus) = fake_claude_sup(
+        &cwd,
+        &[("FAKE_CLAUDE_ARGS_OUT", args_out.display().to_string())],
+    )
+    .await;
+    hook_as(
+        &sup,
+        "UserPromptSubmit",
+        json!({"prompt": "x"}),
+        None,
+        Some(&cwd),
+    )
+    .await;
+    let before = events(&bus, AGENT).await.len();
+    let err = sup.take_over(AGENT, Some("go".into())).await.unwrap_err();
+    assert_eq!(err.rpc_code(), codes::TAKEOVER_FAILED);
+    assert!(err.to_string().contains("process"), "{err}");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    assert_eq!(events(&bus, AGENT).await.len(), before);
+    assert_eq!(sup.list().len(), 1);
+    assert!(!args_out.exists());
 }

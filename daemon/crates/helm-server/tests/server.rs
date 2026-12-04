@@ -711,3 +711,76 @@ async fn terminal_approval_over_rpc() {
         .expect("request kept waiting for a closed IDE");
     assert_eq!(r["result"], json!({}), "{r}");
 }
+
+fn terminal_hook(event: &str, extra: Value) -> Value {
+    let mut payload = json!({"session_id": "s-2", "cwd": "/tmp", "transcript_path": "/tmp/t.jsonl",
+                             "hook_event_name": event});
+    for (k, v) in extra.as_object().unwrap() {
+        payload[k] = v.clone();
+    }
+    json!({"event": event, "payload": payload})
+}
+
+/// Terminal-session control over RPC: queued messages, soft stop, and the
+/// Helm-run-only methods refused for the terminal origin.
+#[tokio::test]
+async fn terminal_control_over_rpc() {
+    let s = start(fake(10, None), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let r = c
+        .call(
+            "hook.report",
+            terminal_hook("UserPromptSubmit", json!({"prompt": "hi"})),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    let agent = json!({"agentId": "term_s-2"});
+
+    let r = c
+        .call(
+            "agent.inject",
+            json!({"agentId": "term_s-2", "text": "also"}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({"delivered": "queued"}), "{r}");
+    let r = c.call("agents.list", json!({})).await;
+    assert_eq!(r["result"]["agents"][0]["queuedMessages"], 1, "{r}");
+
+    let r = c.call("agent.stop", agent.clone()).await;
+    assert_eq!(r["result"], json!({"state": "running"}), "{r}");
+    for m in ["agent.kill", "agent.finish"] {
+        let r = c.call(m, agent.clone()).await;
+        assert_eq!(r["error"]["code"], -32009, "{m}: {r}");
+    }
+    // The hooks reported no claude pid.
+    let r = c.call("agent.endSession", agent.clone()).await;
+    assert_eq!(r["error"]["code"], -32010, "{r}");
+    let r = c.call("agent.takeOver", agent.clone()).await;
+    assert_eq!(r["error"]["code"], -32011, "{r}");
+
+    let r = c
+        .call(
+            "hook.report",
+            terminal_hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "t1"}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        r["result"]["output"]["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{r}"
+    );
+    let r = c
+        .call(
+            "hook.report",
+            terminal_hook("Stop", json!({"stop_hook_active": false})),
+        )
+        .await;
+    assert_eq!(r["result"]["output"]["decision"], "block", "{r}");
+    assert_eq!(
+        r["result"]["output"]["reason"], "Message from the developer via Helm:\nalso",
+        "{r}"
+    );
+}

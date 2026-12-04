@@ -7,5 +7,6 @@ pub mod fsm;
 pub mod hooks;
 pub mod redact;
 pub mod supervisor;
+pub mod terminal;
 
 pub use ctx::RequestCtx;

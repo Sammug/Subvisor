@@ -6,7 +6,9 @@
 //! their permission requests go to the IDE first while the terminal prompt
 //! stays open (ADR-0003 decision 2). A terminal answer is recognised by a
 //! matching `PostToolUse`/`PermissionDenied`, by `Stop`, or by the hook's
-//! connection dropping.
+//! connection dropping. A terminal session's `Stop` delivers its queued
+//! messages and its `PreToolUse` carries a soft stop (see [`crate::terminal`]);
+//! both answer at once.
 //!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
@@ -24,7 +26,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RequestCtx;
 use crate::approvals::{ApprovalOutcome, NewApproval, WaitPolicy};
-use crate::supervisor::{ApprovalGate, Supervisor, TerminalInfo, ToolUse, valid_session_id};
+use crate::supervisor::{
+    ApprovalGate, Supervisor, TERMINAL_AGENT_PREFIX, TerminalInfo, ToolUse, valid_session_id,
+};
 
 const PERMISSION_REQUEST: &str = "PermissionRequest";
 /// The deny message when the client gave none.
@@ -153,6 +157,15 @@ async fn terminal_hook(
 ) -> Option<Value> {
     let payload = &p.payload;
     let session_id = str_field(payload, "session_id").filter(|s| valid_session_id(s))?;
+    // The `SessionEnd` of a session already ended (e.g. by End session after
+    // its process exited) must not register it again.
+    if p.event == "SessionEnd"
+        && sup
+            .state(&format!("{TERMINAL_AGENT_PREFIX}{session_id}"))
+            .is_some_and(|s| s.is_terminal())
+    {
+        return None;
+    }
     let info = TerminalInfo {
         cwd: str_field(payload, "cwd").unwrap_or_default().to_string(),
         transcript_path: str_field(payload, "transcript_path").map(str::to_string),
@@ -169,10 +182,16 @@ async fn terminal_hook(
         }
         "PreToolUse" => {
             let tool = tool_use(payload)?;
-            sup.terminal_pre_tool(&agent_id, tool.clone());
+            let stopping = sup.terminal_pre_tool(&agent_id, tool.clone());
             sup.terminal_activity(&agent_id).await;
-            sup.terminal_event(&agent_id, EventKind::ToolCallRequested, tool_call(&tool))
+            let call = tool_call(&tool);
+            sup.terminal_event(&agent_id, EventKind::ToolCallRequested, call.clone())
                 .await;
+            if stopping {
+                sup.terminal_event(&agent_id, EventKind::ToolCallDenied, call)
+                    .await;
+                return Some(crate::terminal::soft_stop_output());
+            }
         }
         "PostToolUse" => {
             let tool = tool_use(payload)?;
@@ -198,7 +217,9 @@ async fn terminal_hook(
             let tool = tool_use(payload)?;
             return terminal_permission(sup, agent_id, tool, ctx, cancel).await;
         }
-        "Stop" => sup.terminal_stop(&agent_id).await,
+        // `stop_hook_active` needs no check: a block takes the queue it
+        // delivers, so a chained `Stop` with nothing new queued gets `None`.
+        "Stop" => return sup.terminal_stop(&agent_id).await,
         "SessionEnd" => {
             let reason = str_field(payload, "reason").unwrap_or("other");
             sup.terminal_end(&agent_id, reason).await;

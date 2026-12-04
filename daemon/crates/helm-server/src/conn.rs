@@ -19,7 +19,7 @@ use helm_protocol::{
     AgentIdParams, AgentStateResult, AgentsListResult, ApprovalDecision, ApprovalRespondParams,
     ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams, InjectParams,
     InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError, RpcRequest,
-    RpcResponse, Settings, SubscribeParams,
+    RpcResponse, Settings, SubscribeParams, TakeOverParams, TakeOverResult,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -461,11 +461,30 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
                 .map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
-        // For Helm-run agents `agent.stop` is `agent.kill` (terminal sessions: Task 7).
+        // Helm-run agents: `agent.kill`. Terminal sessions: soft stop at the next tool call.
         methods::AGENT_STOP => {
             let p: AgentIdParams = parse_params(req.params)?;
-            let agent_state = state.supervisor.kill(&p.agent_id).await.map_err(sup_err)?;
+            let agent_state = state.supervisor.stop(&p.agent_id).await.map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
+        }
+        // Terminal sessions only; waits up to 10 s for the process to end.
+        methods::AGENT_END_SESSION => {
+            let p: AgentIdParams = parse_params(req.params)?;
+            let agent_state = state
+                .supervisor
+                .end_session(&p.agent_id)
+                .await
+                .map_err(sup_err)?;
+            to_result(&AgentStateResult { state: agent_state })
+        }
+        methods::AGENT_TAKE_OVER => {
+            let p: TakeOverParams = parse_params(req.params)?;
+            let new_agent_id = state
+                .supervisor
+                .take_over(&p.agent_id, p.message)
+                .await
+                .map_err(sup_err)?;
+            to_result(&TakeOverResult { new_agent_id })
         }
         // Waits (watching `ctx.conn_closed`) until a PermissionRequest is answered.
         methods::HOOK_REPORT => {

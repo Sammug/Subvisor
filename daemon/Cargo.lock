@@ -769,6 +769,7 @@ dependencies = [
  "helm-adapters",
  "helm-protocol",
  "helm-store",
+ "nix",
  "regex",
  "serde",
  "serde_json",
