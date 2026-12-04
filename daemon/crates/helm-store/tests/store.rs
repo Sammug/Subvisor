@@ -136,3 +136,40 @@ async fn agents_without_terminal_state_uses_last_state_event() {
     assert_eq!(got[0].provider, "p");
     assert_eq!(got[0].model.as_deref(), Some("m"));
 }
+
+#[tokio::test]
+async fn ended_is_a_terminal_state() {
+    let store = Store::open_memory().await.unwrap();
+    for (a, s) in [
+        ("T", "created"),
+        ("T", "running"),
+        ("T", "ended"),
+        ("I", "idle"),
+    ] {
+        store.append(state_draft(a, s)).await.unwrap();
+    }
+    let got = store.agents_without_terminal_state().await.unwrap();
+    let ids: Vec<&str> = got.iter().map(|a| a.agent_id.as_str()).collect();
+    assert_eq!(ids, vec!["I"]);
+}
+
+#[tokio::test]
+async fn settings_get_and_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(store.get_setting("k").await.unwrap(), None);
+        store.set_setting("k", "1").await.unwrap();
+        store.set_setting("k", "2").await.unwrap();
+        store.set_setting("other", "x").await.unwrap();
+        assert_eq!(store.get_setting("k").await.unwrap().as_deref(), Some("2"));
+    }
+    // Persisted across reopen.
+    let store = Store::open(&path).await.unwrap();
+    assert_eq!(store.get_setting("k").await.unwrap().as_deref(), Some("2"));
+    assert_eq!(
+        store.get_setting("other").await.unwrap().as_deref(),
+        Some("x")
+    );
+}

@@ -13,10 +13,10 @@ use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
 use helm_adapters::fake::FakeAdapter;
 use helm_client::discovery;
 use helm_core::bus::EventBus;
-use helm_core::supervisor::{Supervisor, SupervisorConfig};
-use helm_protocol::{DaemonInfo, EventKind};
+use helm_core::supervisor::{Supervisor, SupervisorConfig, reconcile};
+use helm_protocol::DaemonInfo;
 use helm_server::{AppState, bind, router};
-use helm_store::{EventDraft, Store};
+use helm_store::Store;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -81,13 +81,16 @@ async fn main() -> anyhow::Result<ExitCode> {
         .await
         .context("opening store")?;
     let bus = Arc::new(
-        EventBus::open(store.clone(), 1024)
+        EventBus::open(store, 1024)
             .await
             .context("reading event log")?,
     );
-    reconcile(&store, &bus)
+    for agent in reconcile(&bus)
         .await
-        .context("reconciling unfinished agents")?;
+        .context("reconciling unfinished agents")?
+    {
+        tracing::warn!(%agent, "agent from previous run: marked ended (terminal) or failed");
+    }
 
     match find_claude(cli.claude_bin.as_deref()) {
         Some(bin) => {
@@ -191,26 +194,6 @@ fn prepare_plugin(home: &std::path::Path) -> Option<PathBuf> {
             None
         }
     }
-}
-
-/// Agents left non-terminal by an unclean exit can never finish: mark them failed so
-/// `tail` terminates and the history is consistent.
-async fn reconcile(store: &Store, bus: &EventBus) -> anyhow::Result<()> {
-    let orphans = store.agents_without_terminal_state().await?;
-    for o in orphans {
-        tracing::warn!(agent = %o.agent_id, "marking agent from previous run as failed");
-        bus.publish(EventDraft {
-            agent_id: o.agent_id,
-            task_id: o.task_id,
-            provider: o.provider,
-            model: o.model,
-            kind: EventKind::State,
-            payload: serde_json::json!({"state": "failed", "reason": "daemon restarted"}),
-            usage: None,
-        })
-        .await?;
-    }
-    Ok(())
 }
 
 async fn shutdown_signal() {

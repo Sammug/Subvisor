@@ -249,7 +249,8 @@ fn result_text(content: Option<&Value>) -> String {
     }
 }
 
-fn truncate(s: &str) -> String {
+/// `s` cut to 2048 chars plus `"…"` (tool output in event payloads).
+pub fn truncate(s: &str) -> String {
     if s.chars().count() <= OUTPUT_LIMIT {
         return s.to_string();
     }

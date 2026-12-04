@@ -9,9 +9,12 @@
 //! resolvers have exactly one winner; the losers get
 //! [`ApprovalError::AlreadyResolved`].
 //!
-//! Only the requester ([`ApprovalBroker::request`]) publishes events: one
-//! `approval.requested` before it waits and one `approval.resolved` after, so
-//! the log holds exactly one of each per approval.
+//! Only the requester publishes events: one `approval.requested` before it
+//! waits and one `approval.resolved` after, so the log holds exactly one of
+//! each per approval, in that order, even if the requester is dropped
+//! mid-wait. [`ApprovalBroker::request`] does both steps;
+//! [`ApprovalBroker::register`] and [`RegisteredApproval::wait`] split them for
+//! callers that must know the approval id before anyone can answer it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,6 +36,11 @@ use crate::redact::redact;
 /// How long a resolved approval is remembered, so a late answer gets
 /// `APPROVAL_RESOLVED` rather than `APPROVAL_NOT_FOUND`.
 const RETENTION: Duration = Duration::from_secs(10 * 60);
+
+/// Claude Code's deny message when Helm stops an agent with a pending (or new)
+/// permission request.
+pub const AGENT_STOPPING_MESSAGE: &str =
+    "Helm is ending this agent; no further actions are allowed.";
 
 /// Tools whose `tool_input.file_path` names the file they change.
 const FILE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
@@ -172,41 +180,43 @@ fn outcome_of(entries: &Entries, id: &str) -> Option<ApprovalOutcome> {
     lock(entries).get(id).and_then(|e| e.outcome.clone())
 }
 
-/// Publish `approval.resolved` with the approval's final outcome, in a
-/// detached task so a dropped requester cannot cut the publish short.
-fn publish_resolved(
-    bus: &Arc<EventBus>,
-    stamp: &Stamp,
-    id: &str,
-    outcome: &ApprovalOutcome,
-) -> Option<tokio::task::JoinHandle<()>> {
+fn resolved_draft(stamp: &Stamp, id: &str, outcome: &ApprovalOutcome) -> EventDraft {
     let payload = ApprovalResolvedPayload {
         approval_id: id.to_string(),
         decision: outcome.decision,
         by: outcome.by,
         message: outcome.message.clone(),
     };
-    let draft = stamp.draft(
+    stamp.draft(
         EventKind::ApprovalResolved,
         serde_json::to_value(&payload).unwrap_or(Value::Null),
-    );
-    let bus = bus.clone();
-    let handle = tokio::runtime::Handle::try_current().ok()?;
-    Some(handle.spawn(async move {
-        if let Err(e) = bus.publish(draft).await {
-            eprintln!("approvals: failed to publish approval.resolved: {e}");
-        }
-    }))
+    )
 }
 
-/// Armed while a requester waits. If the requester is dropped first, the
-/// approval is resolved as `hookDisconnected` and its `approval.resolved`
-/// event is still published.
+async fn publish_logged(bus: &EventBus, draft: EventDraft) {
+    let kind = draft.kind;
+    if let Err(e) = bus.publish(draft).await {
+        eprintln!("approvals: failed to publish {kind:?}: {e}");
+    }
+}
+
+/// Where the approval's `approval.requested` event is.
+enum Requested {
+    NotPublished(EventDraft),
+    /// Publishing in a detached task, so a dropped requester cannot cut it short.
+    Publishing(tokio::task::JoinHandle<()>),
+    Published,
+}
+
+/// Armed until the requester has decided the outcome. If the requester is
+/// dropped first, the approval is resolved as `hookDisconnected`, and both
+/// events are still published, `approval.requested` first.
 struct Pending {
     bus: Arc<EventBus>,
     entries: Entries,
     stamp: Stamp,
     id: String,
+    requested: Requested,
     armed: bool,
 }
 
@@ -224,9 +234,88 @@ impl Drop for Pending {
                 message: None,
             },
         );
-        if let Some(outcome) = outcome_of(&self.entries, &self.id) {
-            publish_resolved(&self.bus, &self.stamp, &self.id, &outcome);
+        let Some(outcome) = outcome_of(&self.entries, &self.id) else {
+            return;
+        };
+        let resolved = resolved_draft(&self.stamp, &self.id, &outcome);
+        let requested = std::mem::replace(&mut self.requested, Requested::Published);
+        let bus = self.bus.clone();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        rt.spawn(async move {
+            match requested {
+                Requested::NotPublished(draft) => publish_logged(&bus, draft).await,
+                Requested::Publishing(h) => {
+                    let _ = h.await;
+                }
+                Requested::Published => {}
+            }
+            publish_logged(&bus, resolved).await;
+        });
+    }
+}
+
+/// An approval the broker knows (it is listed, and can be answered) whose
+/// requester has not started waiting yet. See [`ApprovalBroker::register`].
+pub struct RegisteredApproval {
+    woken: oneshot::Receiver<()>,
+    guard: Pending,
+}
+
+impl RegisteredApproval {
+    pub fn id(&self) -> &str {
+        &self.guard.id
+    }
+
+    /// Publish `approval.requested`, wait per `wait` (or until `cancel`
+    /// fires: `hookDisconnected`), publish `approval.resolved` and return the
+    /// outcome. An answer given before this was called still wins.
+    pub async fn wait(mut self, wait: WaitPolicy, cancel: CancellationToken) -> ApprovalOutcome {
+        if let Requested::NotPublished(draft) =
+            std::mem::replace(&mut self.guard.requested, Requested::Published)
+        {
+            let bus = self.guard.bus.clone();
+            self.guard.requested = Requested::Publishing(tokio::spawn(async move {
+                // Still answerable through `approvals.list` if this fails.
+                publish_logged(&bus, draft).await;
+            }));
         }
+        if let Requested::Publishing(h) = &mut self.guard.requested {
+            let _ = h.await;
+        }
+        self.guard.requested = Requested::Published;
+
+        let woken = &mut self.woken;
+        let fallback = match wait {
+            WaitPolicy::NoWait => Some(ApprovalResolver::TimedOut),
+            WaitPolicy::UntilAnswered => tokio::select! {
+                biased;
+                _ = woken => None,
+                () = cancel.cancelled() => Some(ApprovalResolver::HookDisconnected),
+            },
+            WaitPolicy::AtMost(d) => tokio::select! {
+                biased;
+                _ = woken => None,
+                () = cancel.cancelled() => Some(ApprovalResolver::HookDisconnected),
+                () = tokio::time::sleep(d) => Some(ApprovalResolver::TimedOut),
+            },
+        };
+        let fallback = ApprovalOutcome {
+            decision: ApprovalDecision::None,
+            by: fallback.unwrap_or(ApprovalResolver::HookDisconnected),
+            message: None,
+        };
+        let g = &mut self.guard;
+        // A no-op if someone resolved it first; their outcome wins.
+        let _ = settle(&g.entries, &g.id, fallback.clone());
+        let outcome = outcome_of(&g.entries, &g.id).unwrap_or(fallback);
+        g.armed = false;
+        // Detached, so a dropped requester cannot cut the publish short.
+        let bus = g.bus.clone();
+        let draft = resolved_draft(&g.stamp, &g.id, &outcome);
+        let _ = tokio::spawn(async move { publish_logged(&bus, draft).await }).await;
+        outcome
     }
 }
 
@@ -247,6 +336,14 @@ impl ApprovalBroker {
         wait: WaitPolicy,
         cancel: CancellationToken,
     ) -> ApprovalOutcome {
+        self.register(req).wait(wait, cancel).await
+    }
+
+    /// Register an approval without waiting: from now on it is listed and can
+    /// be answered or resolved. Nothing is published until
+    /// [`RegisteredApproval::wait`]; dropping the result instead resolves it
+    /// as `hookDisconnected` (both events are still published).
+    pub fn register(&self, req: NewApproval) -> RegisteredApproval {
         let mut tool_input = req.tool_input;
         redact(&mut tool_input);
         let file_path = req
@@ -268,7 +365,18 @@ impl ApprovalBroker {
             provider: req.provider,
             model: req.model,
         };
-        let (wake, mut woken) = oneshot::channel();
+        let requested = ApprovalRequestedPayload {
+            approval_id: id.clone(),
+            tool_name: req.tool_name,
+            tool_input,
+            file_path,
+            origin: req.origin,
+        };
+        let requested = stamp.draft(
+            EventKind::ApprovalRequested,
+            serde_json::to_value(&requested).unwrap_or(Value::Null),
+        );
+        let (wake, woken) = oneshot::channel();
         {
             let mut map = lock(&self.entries);
             prune(&mut map);
@@ -282,58 +390,17 @@ impl ApprovalBroker {
                 },
             );
         }
-        let mut pending = Pending {
-            bus: self.bus.clone(),
-            entries: self.entries.clone(),
-            stamp: stamp.clone(),
-            id: id.clone(),
-            armed: true,
-        };
-
-        // Registered first, so a client reacting to this event finds it.
-        let requested = ApprovalRequestedPayload {
-            approval_id: id.clone(),
-            tool_name: req.tool_name,
-            tool_input,
-            file_path,
-            origin: req.origin,
-        };
-        let draft = stamp.draft(
-            EventKind::ApprovalRequested,
-            serde_json::to_value(&requested).unwrap_or(Value::Null),
-        );
-        if let Err(e) = self.bus.publish(draft).await {
-            // Still answerable through `approvals.list`.
-            eprintln!("approvals: failed to publish approval.requested: {e}");
-        }
-
-        let fallback = match wait {
-            WaitPolicy::NoWait => Some(ApprovalResolver::TimedOut),
-            WaitPolicy::UntilAnswered => tokio::select! {
-                biased;
-                _ = &mut woken => None,
-                () = cancel.cancelled() => Some(ApprovalResolver::HookDisconnected),
+        RegisteredApproval {
+            woken,
+            guard: Pending {
+                bus: self.bus.clone(),
+                entries: self.entries.clone(),
+                stamp,
+                id,
+                requested: Requested::NotPublished(requested),
+                armed: true,
             },
-            WaitPolicy::AtMost(d) => tokio::select! {
-                biased;
-                _ = &mut woken => None,
-                () = cancel.cancelled() => Some(ApprovalResolver::HookDisconnected),
-                () = tokio::time::sleep(d) => Some(ApprovalResolver::TimedOut),
-            },
-        };
-        let fallback = ApprovalOutcome {
-            decision: ApprovalDecision::None,
-            by: fallback.unwrap_or(ApprovalResolver::HookDisconnected),
-            message: None,
-        };
-        // A no-op if someone resolved it first; their outcome wins.
-        let _ = settle(&self.entries, &id, fallback.clone());
-        let outcome = outcome_of(&self.entries, &id).unwrap_or(fallback);
-        pending.armed = false;
-        if let Some(h) = publish_resolved(&self.bus, &stamp, &id, &outcome) {
-            let _ = h.await;
         }
-        outcome
     }
 
     /// A client's answer. `decision` is `Allow` or `Deny` (the server rejects `None`).
@@ -389,23 +456,29 @@ impl ApprovalBroker {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
-    /// Deny every pending approval of `agent_id` (`agentStopped`).
+    /// Resolve every pending approval of `agent_id` as `agentStopped`: denied
+    /// with [`AGENT_STOPPING_MESSAGE`] for Helm-run agents; without a decision
+    /// for terminal sessions, whose own prompt stays in charge.
     pub fn cancel_agent(&self, agent_id: &str) {
-        let ids: Vec<String> = lock(&self.entries)
+        let pending: Vec<(String, AgentOrigin)> = lock(&self.entries)
             .iter()
             .filter(|(_, e)| e.outcome.is_none() && e.approval.agent_id == agent_id)
-            .map(|(id, _)| id.clone())
+            .map(|(id, e)| (id.clone(), e.approval.origin))
             .collect();
-        for id in ids {
-            let _ = settle(
-                &self.entries,
-                &id,
-                ApprovalOutcome {
+        for (id, origin) in pending {
+            let outcome = match origin {
+                AgentOrigin::Helm => ApprovalOutcome {
                     decision: ApprovalDecision::Deny,
+                    by: ApprovalResolver::AgentStopped,
+                    message: Some(AGENT_STOPPING_MESSAGE.to_string()),
+                },
+                AgentOrigin::Terminal => ApprovalOutcome {
+                    decision: ApprovalDecision::None,
                     by: ApprovalResolver::AgentStopped,
                     message: None,
                 },
-            );
+            };
+            let _ = settle(&self.entries, &id, outcome);
         }
     }
 }
@@ -450,6 +523,107 @@ mod tests {
             resolved_at: resolved_ago.and_then(|d| Instant::now().checked_sub(d)),
             wake: None,
         }
+    }
+
+    fn new_approval() -> NewApproval {
+        NewApproval {
+            agent_id: "ag".into(),
+            tool_name: "Bash".into(),
+            tool_input: json!({"command": "ls"}),
+            file_path: None,
+            origin: AgentOrigin::Helm,
+            task_id: None,
+            provider: "claude-code".into(),
+            model: None,
+        }
+    }
+
+    async fn kinds_when_settled(bus: &EventBus) -> Vec<(EventKind, Value)> {
+        for _ in 0..200 {
+            let evs = bus.store().events_after(None, 0, 100).await.unwrap();
+            if evs.iter().any(|e| e.kind == EventKind::ApprovalResolved) {
+                return evs.into_iter().map(|e| (e.kind, e.payload)).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("approval.resolved never published");
+    }
+
+    /// A requester dropped before or while waiting still leaves exactly one
+    /// `approval.requested` followed by one `approval.resolved`.
+    #[tokio::test]
+    async fn dropped_requester_records_both_events_in_order() {
+        // Dropped before `wait`.
+        let bus = Arc::new(EventBus::new(
+            helm_store::Store::open_memory().await.unwrap(),
+            16,
+        ));
+        let broker = ApprovalBroker::new(bus.clone());
+        let registered = broker.register(new_approval());
+        assert_eq!(broker.pending().len(), 1);
+        drop(registered);
+        let evs = kinds_when_settled(&bus).await;
+        assert_eq!(
+            evs.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![EventKind::ApprovalRequested, EventKind::ApprovalResolved]
+        );
+        assert_eq!(evs[1].1["by"], "hookDisconnected");
+        assert!(broker.pending().is_empty());
+
+        // Dropped mid-wait.
+        let bus = Arc::new(EventBus::new(
+            helm_store::Store::open_memory().await.unwrap(),
+            16,
+        ));
+        let broker = Arc::new(ApprovalBroker::new(bus.clone()));
+        let waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker
+                    .request(
+                        new_approval(),
+                        WaitPolicy::UntilAnswered,
+                        CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        for _ in 0..200 {
+            if !broker.pending().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        waiter.abort();
+        let evs = kinds_when_settled(&bus).await;
+        assert_eq!(
+            evs.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![EventKind::ApprovalRequested, EventKind::ApprovalResolved]
+        );
+        assert_eq!(evs[1].1["by"], "hookDisconnected");
+    }
+
+    /// An answer given between `register` and `wait` wins.
+    #[tokio::test]
+    async fn answer_before_wait_wins() {
+        let bus = Arc::new(EventBus::new(
+            helm_store::Store::open_memory().await.unwrap(),
+            16,
+        ));
+        let broker = ApprovalBroker::new(bus.clone());
+        let registered = broker.register(new_approval());
+        let id = registered.id().to_string();
+        broker.resolve_external(&id, ApprovalResolver::AnsweredInTerminal);
+        let out = registered
+            .wait(
+                WaitPolicy::AtMost(Duration::from_secs(5)),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(out.by, ApprovalResolver::AnsweredInTerminal);
+        let evs = bus.store().events_after(None, 0, 100).await.unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].kind, EventKind::ApprovalRequested);
     }
 
     #[test]

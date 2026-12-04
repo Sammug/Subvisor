@@ -293,8 +293,8 @@ async fn approval_cancelled_when_agent_finished() {
     sup.finish(&id).await.unwrap();
     let output = finish_hook(hook).await.unwrap();
     assert_eq!(
-        output["hookSpecificOutput"]["decision"]["behavior"],
-        json!("deny")
+        output["hookSpecificOutput"]["decision"],
+        json!({"behavior": "deny", "message": "Helm is ending this agent; no further actions are allowed."})
     );
     let resolved = resolved_events(&bus, &id).await;
     assert_eq!(resolved.len(), 1);
@@ -587,6 +587,44 @@ async fn approval_tool_input_is_redacted() {
     assert_eq!(
         req.payload["toolInput"],
         json!({"command": "curl -H 'x: [REDACTED]'"})
+    );
+    sup.kill(&id).await.unwrap();
+}
+
+/// A one-shot agent (`finishAfterFirstResult`) is not "finishing" in the
+/// sense of `agent.finish`: its permission requests still go to a human.
+#[tokio::test]
+async fn one_shot_agent_still_asks() {
+    let (sup, bus) = setup().await;
+    let id = sup
+        .dispatch(DispatchParams {
+            prompt: "hi".into(),
+            provider: "fake".into(),
+            model: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: true,
+            resume_session_id: None,
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    for _ in 0..500 {
+        if states(&events(&bus, &id).await).contains(&AgentState::Running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let hook = spawn_hook(&sup, &id, ctx());
+    let ap = pending_id(&sup).await;
+    sup.approvals()
+        .respond(&ap, ApprovalDecision::Allow, None)
+        .unwrap();
+    let output = finish_hook(hook).await.unwrap();
+    assert_eq!(
+        output["hookSpecificOutput"]["decision"]["behavior"],
+        json!("allow")
     );
     sup.kill(&id).await.unwrap();
 }

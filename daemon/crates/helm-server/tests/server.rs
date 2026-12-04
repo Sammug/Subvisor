@@ -105,6 +105,17 @@ impl Client {
         assert!(r.get("result").is_some(), "hello failed: {r}");
     }
 
+    /// `session.hello` as a client that answers approvals (the IDE).
+    async fn hello_approvals(&mut self) {
+        let r = self
+            .call(
+                "session.hello",
+                json!({"client": "ide", "protocol": 1, "approvals": true}),
+            )
+            .await;
+        assert!(r.get("result").is_some(), "hello failed: {r}");
+    }
+
     async fn send_raw(&mut self, text: &str) {
         self.ws.send(Message::text(text)).await.unwrap();
     }
@@ -615,4 +626,88 @@ async fn hook_disconnect_resolves_helm_approval() {
     assert_eq!(resolved.len(), 1, "{resolved:?}");
     assert_eq!(resolved[0]["by"], "hookDisconnected");
     assert_eq!(resolved[0]["decision"], "none");
+}
+
+#[tokio::test]
+async fn settings_over_rpc() {
+    let s = start(fake(10, None), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    let r = c.call("settings.get", json!({})).await;
+    assert_eq!(
+        r["result"],
+        json!({"terminalApprovalTimeoutSecs": 30, "approvalsAvailable": false}),
+        "{r}"
+    );
+    let r = c
+        .call("settings.set", json!({"terminalApprovalTimeoutSecs": 5000}))
+        .await;
+    assert_eq!(r["result"]["terminalApprovalTimeoutSecs"], 3600, "{r}");
+    let r = c.call("settings.get", json!({})).await;
+    assert_eq!(r["result"]["terminalApprovalTimeoutSecs"], 3600, "{r}");
+    let r = c.call("settings.set", json!({})).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+}
+
+fn terminal_permission(id: i64) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": "hook.report", "params": {
+        "event": "PermissionRequest",
+        "claudePid": 4242,
+        "payload": {"session_id": "s-1", "cwd": "/tmp", "transcript_path": "/tmp/t.jsonl",
+                    "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                    "tool_input": {"command": "ls"}, "permission_suggestions": []},
+    }})
+    .to_string()
+}
+
+/// The IDE (hello with `approvals: true`) gets a terminal session's request
+/// first; once it disconnects, requests no longer wait for it.
+#[tokio::test]
+async fn terminal_approval_over_rpc() {
+    let s = start(fake(10, None), 1024).await;
+    let mut ide = Client::connect(s.port).await;
+    ide.hello_approvals().await;
+    let mut hook = Client::connect(s.port).await;
+    hook.hello().await;
+    hook.send_raw(&terminal_permission(7)).await;
+
+    let mut approval = Value::Null;
+    for _ in 0..200 {
+        let r = ide.call("approvals.list", json!({})).await;
+        if let Some(a) = r["result"]["approvals"].as_array().and_then(|a| a.first()) {
+            approval = a.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(approval["agentId"], "term_s-1", "{approval}");
+    assert_eq!(approval["origin"], "terminal");
+    let r = ide.call("agents.list", json!({})).await;
+    let summary = &r["result"]["agents"][0];
+    assert_eq!(summary["origin"], "terminal", "{r}");
+    assert_eq!(summary["hasPid"], true, "{r}");
+    assert_eq!(summary["sessionId"], "s-1", "{r}");
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": approval["approvalId"], "decision": "allow"}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    let resp = hook.read_json().await;
+    assert_eq!(resp["id"], 7);
+    assert_eq!(
+        resp["result"]["output"]["hookSpecificOutput"]["decision"],
+        json!({"behavior": "allow"}),
+        "{resp}"
+    );
+
+    // No approvals-capable client any more: no wait, no output.
+    drop(ide);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let params = serde_json::from_str::<Value>(&terminal_permission(0)).unwrap()["params"].clone();
+    let r = tokio::time::timeout(Duration::from_secs(2), hook.call("hook.report", params))
+        .await
+        .expect("request kept waiting for a closed IDE");
+    assert_eq!(r["result"], json!({}), "{r}");
 }

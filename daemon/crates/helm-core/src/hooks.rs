@@ -2,18 +2,27 @@
 //!
 //! Helm-run agents (`helmAgentId` set) only need the hook for approvals: their
 //! stream-json output already carries everything else. Terminal sessions
-//! (`helmAgentId` absent) are registered and driven from their hooks.
+//! (`helmAgentId` absent) are registered and driven from their hooks, and
+//! their permission requests go to the IDE first while the terminal prompt
+//! stays open (ADR-0003 decision 2).
+//!
+//! Each hook's work runs in a detached task: the server may abort a request
+//! whose connection closed, and that must not cut a state change or an
+//! approval's events short.
 
 use std::sync::Arc;
 
+use helm_adapters::claude_code::mapper::{risk_for, truncate};
+use helm_protocol::payloads::{ToolCallPayload, ToolResultPayload};
 use helm_protocol::rpc::{HookReportParams, HookReportResult};
-use helm_protocol::{AgentOrigin, ApprovalDecision};
+use helm_protocol::{AgentOrigin, ApprovalDecision, ApprovalResolver, EventKind};
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::RequestCtx;
 use crate::approvals::{ApprovalOutcome, NewApproval, WaitPolicy};
-use crate::supervisor::Supervisor;
+use crate::supervisor::{ApprovalGate, Supervisor, TerminalInfo, ToolUse, valid_session_id};
 
 const PERMISSION_REQUEST: &str = "PermissionRequest";
 /// The deny message when the client gave none.
@@ -24,83 +33,79 @@ pub async fn handle_hook(
     p: HookReportParams,
     ctx: RequestCtx,
 ) -> HookReportResult {
-    let output = match p.helm_agent_id.clone() {
-        Some(agent_id) => helm_agent_hook(sup, &agent_id, p, ctx).await,
-        None => terminal_hook(sup, p, ctx).await,
+    let Some(sup) = sup.arc() else {
+        return HookReportResult { output: None };
+    };
+    // Stops a detached wait if this request is dropped (e.g. aborted after its
+    // connection closed); the detached flow still cleans up after itself.
+    let cancel = CancellationToken::new();
+    let _stop_on_drop = cancel.clone().drop_guard();
+    let flow = match p.helm_agent_id.clone() {
+        Some(agent_id) => tokio::spawn(helm_agent_hook(sup, agent_id, p, ctx, cancel)),
+        None => tokio::spawn(terminal_hook(sup, p, ctx, cancel)),
+    };
+    let output = match flow.await {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("hooks: hook handler failed: {e}");
+            None
+        }
     };
     HookReportResult { output }
 }
 
-/// Terminal sessions: not handled yet, so Claude Code proceeds as if Helm
-/// were absent.
-async fn terminal_hook(_sup: &Supervisor, _p: HookReportParams, _ctx: RequestCtx) -> Option<Value> {
-    None
+fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// `tool_name`, `tool_input` and (if present) `tool_use_id` of a tool hook.
+fn tool_use(payload: &Value) -> Option<ToolUse> {
+    Some(ToolUse {
+        id: str_field(payload, "tool_use_id").map(str::to_string),
+        name: str_field(payload, "tool_name")?.to_string(),
+        input: payload
+            .get("tool_input")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    })
 }
 
 async fn helm_agent_hook(
-    sup: &Supervisor,
-    agent_id: &str,
+    sup: Arc<Supervisor>,
+    agent_id: String,
     p: HookReportParams,
     ctx: RequestCtx,
+    cancel: CancellationToken,
 ) -> Option<Value> {
     if p.event != PERMISSION_REQUEST {
         return None;
     }
-    let tool_name = p.payload.get("tool_name")?.as_str()?.to_string();
-    let tool_input = p
-        .payload
-        .get("tool_input")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let sup = sup.arc()?;
-    // Stops the wait if this request is dropped (e.g. aborted after its
-    // connection closed); the detached flow still restores the agent's state.
-    let cancel = CancellationToken::new();
-    let _stop_on_drop = cancel.clone().drop_guard();
-    let flow = tokio::spawn(permission_flow(
-        sup,
-        agent_id.to_string(),
-        tool_name,
-        tool_input,
-        ctx.conn_closed,
-        cancel,
-    ));
-    flow.await.ok().flatten()
-}
-
-/// `running → awaitingApproval`, wait for the answer (until the hook's
-/// connection closes, the agent is stopped, or a client answers), then back.
-async fn permission_flow(
-    sup: Arc<Supervisor>,
-    agent_id: String,
-    tool_name: String,
-    tool_input: Value,
-    conn_closed: CancellationToken,
-    cancel: CancellationToken,
-) -> Option<Value> {
-    let target = sup.begin_approval(&agent_id).await?;
-    let watcher = tokio::spawn({
-        let cancel = cancel.clone();
-        let agent = target.cancel.clone();
-        async move {
-            tokio::select! {
-                () = conn_closed.cancelled() => {}
-                () = agent.cancelled() => {}
-                () = cancel.cancelled() => {}
-            }
-            cancel.cancel();
-        }
-    });
+    let tool = tool_use(&p.payload)?;
+    let gate = sup.begin_approval(&agent_id).await?;
+    let (target, stopping) = match gate {
+        ApprovalGate::Ask(t) => (t, false),
+        ApprovalGate::Stopping(t) => (t, true),
+    };
     let req = NewApproval {
         agent_id: agent_id.clone(),
-        tool_name,
-        tool_input,
+        tool_name: tool.name,
+        tool_input: tool.input,
         file_path: None,
         origin: AgentOrigin::Helm,
-        task_id: Some(target.task_id),
+        task_id: target.task_id,
         provider: target.provider,
         model: target.model,
     };
+    if stopping {
+        // Recorded like any request, and denied with the stopping message.
+        let registered = sup.approvals().register(req);
+        sup.approvals().cancel_agent(&agent_id);
+        let outcome = registered.wait(WaitPolicy::NoWait, cancel).await;
+        return permission_output(&outcome);
+    }
+    // `running → awaitingApproval`, wait for the answer (until the hook's
+    // connection closes, the agent is stopped, or a client answers), then back.
+    let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
     let outcome = sup
         .approvals()
         .request(req, WaitPolicy::UntilAnswered, cancel.clone())
@@ -109,6 +114,165 @@ async fn permission_flow(
     watcher.abort();
     sup.end_approval(&agent_id).await;
     permission_output(&outcome)
+}
+
+/// Fire `cancel` when the hook's connection closes or the agent is stopped.
+/// A stopped agent's approvals are resolved as `agentStopped` first, so the
+/// waiting hook does not see a mere disconnect.
+fn watch(
+    sup: &Arc<Supervisor>,
+    agent_id: &str,
+    conn_closed: CancellationToken,
+    agent: CancellationToken,
+    cancel: &CancellationToken,
+) -> JoinHandle<()> {
+    let sup = sup.clone();
+    let agent_id = agent_id.to_string();
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = conn_closed.cancelled() => {}
+            () = agent.cancelled() => sup.approvals().cancel_agent(&agent_id),
+            () = cancel.cancelled() => {}
+        }
+        cancel.cancel();
+    })
+}
+
+/// A terminal session's hook: register the session if needed, record the
+/// event, and broker a `PermissionRequest` IDE-first.
+async fn terminal_hook(
+    sup: Arc<Supervisor>,
+    p: HookReportParams,
+    ctx: RequestCtx,
+    cancel: CancellationToken,
+) -> Option<Value> {
+    let payload = &p.payload;
+    let session_id = str_field(payload, "session_id").filter(|s| valid_session_id(s))?;
+    let info = TerminalInfo {
+        cwd: str_field(payload, "cwd").unwrap_or_default().to_string(),
+        transcript_path: str_field(payload, "transcript_path").map(str::to_string),
+        pid: p.claude_pid,
+        model: (p.event == "SessionStart")
+            .then(|| str_field(payload, "model").map(str::to_string))
+            .flatten(),
+    };
+    let agent_id = sup.terminal_session(session_id, info).await?;
+    match p.event.as_str() {
+        "UserPromptSubmit" => {
+            let prompt = str_field(payload, "prompt").unwrap_or_default();
+            sup.terminal_prompt(&agent_id, prompt).await;
+        }
+        "PreToolUse" => {
+            let tool = tool_use(payload)?;
+            sup.terminal_pre_tool(&agent_id, tool.clone());
+            sup.terminal_activity(&agent_id).await;
+            sup.terminal_event(&agent_id, EventKind::ToolCallRequested, tool_call(&tool))
+                .await;
+        }
+        "PostToolUse" => {
+            let tool = tool_use(payload)?;
+            sup.terminal_tool_settled(&agent_id, &tool);
+            sup.terminal_activity(&agent_id).await;
+            let result = ToolResultPayload {
+                call_id: tool.id.unwrap_or_default(),
+                tool: tool.name,
+                ok: true,
+                output: tool_output(payload.get("tool_response")),
+            };
+            sup.terminal_event(&agent_id, EventKind::ToolCallCompleted, to_value(&result))
+                .await;
+        }
+        "PermissionDenied" => {
+            let tool = tool_use(payload)?;
+            sup.terminal_tool_settled(&agent_id, &tool);
+            sup.terminal_activity(&agent_id).await;
+            sup.terminal_event(&agent_id, EventKind::ToolCallDenied, tool_call(&tool))
+                .await;
+        }
+        PERMISSION_REQUEST => {
+            let tool = tool_use(payload)?;
+            return terminal_permission(sup, agent_id, tool, ctx, cancel).await;
+        }
+        "Stop" => sup.terminal_stop(&agent_id).await,
+        "SessionEnd" => {
+            let reason = str_field(payload, "reason").unwrap_or("other");
+            sup.terminal_end(&agent_id, reason).await;
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Ask the IDE (see [`Supervisor::terminal_wait_policy`]) while the terminal
+/// prompt is also open. Only an IDE answer produces output; on timeout, an
+/// answer in the terminal or a dropped connection the hook returns nothing
+/// and Claude Code's own prompt decides.
+async fn terminal_permission(
+    sup: Arc<Supervisor>,
+    agent_id: String,
+    tool: ToolUse,
+    ctx: RequestCtx,
+    cancel: CancellationToken,
+) -> Option<Value> {
+    sup.terminal_activity(&agent_id).await;
+    let wait = sup.terminal_wait_policy().await;
+    let ApprovalGate::Ask(target) = sup.begin_approval(&agent_id).await? else {
+        // Only Helm-run agents finish; nothing to pair with `end_approval`.
+        return None;
+    };
+    let req = NewApproval {
+        agent_id: agent_id.clone(),
+        tool_name: tool.name.clone(),
+        tool_input: tool.input.clone(),
+        file_path: None,
+        origin: AgentOrigin::Terminal,
+        task_id: target.task_id,
+        provider: target.provider,
+        model: target.model,
+    };
+    let Some(registered) = sup.terminal_register_approval(&agent_id, req, tool) else {
+        sup.end_approval(&agent_id).await;
+        return None;
+    };
+    let approval_id = registered.id().to_string();
+    let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
+    let outcome = registered.wait(wait, cancel.clone()).await;
+    cancel.cancel();
+    watcher.abort();
+    sup.terminal_approval_done(&agent_id, &approval_id);
+    sup.end_approval(&agent_id).await;
+    if outcome.by == ApprovalResolver::Client {
+        permission_output(&outcome)
+    } else {
+        None
+    }
+}
+
+fn tool_call(tool: &ToolUse) -> Value {
+    to_value(&ToolCallPayload {
+        call_id: tool.id.clone().unwrap_or_default(),
+        tool: tool.name.clone(),
+        args: tool.input.clone(),
+        risk: risk_for(&tool.name),
+    })
+}
+
+/// `tool_response` as text (JSON unless it is a string), redacted before it
+/// is cut to 2048 chars so no secret is split past the redactor.
+fn tool_output(response: Option<&Value>) -> String {
+    let mut v = response.cloned().unwrap_or(Value::Null);
+    crate::redact::redact(&mut v);
+    let text = match v {
+        Value::Null => String::new(),
+        Value::String(s) => s,
+        other => other.to_string(),
+    };
+    truncate(&text)
+}
+
+fn to_value<T: serde::Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
 /// The `PermissionRequest` hook output for `outcome` (ADR-0003 finding 2).

@@ -7,12 +7,16 @@
 //! Non-terminal transitions (`running ⇄ idle`) and terminal ones are decided and
 //! published under one async lock (`transitions`), so the log's state order
 //! always matches the order the decisions were made in.
+//!
+//! Terminal sessions (the developer's own `claude`, origin `terminal`) are
+//! registered and moved through the same states from their hooks (see
+//! [`crate::hooks`]); Helm never owns their process.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::Duration;
@@ -20,9 +24,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use helm_adapters::{Adapter, AdapterError, AdapterInput, EventSink, RunContext};
-use helm_protocol::payloads::{ErrorPayload, MessagePayload, StatePayload};
-use helm_protocol::rpc::{AgentSummary, DispatchParams, DispatchResult, InjectDelivery, codes};
-use helm_protocol::{AgentOrigin, AgentState, Event, EventKind, Usage};
+use helm_protocol::payloads::{
+    ErrorPayload, MessagePayload, SessionEndedPayload, SessionStartedPayload, StatePayload,
+    TurnCompletedPayload,
+};
+use helm_protocol::rpc::{
+    AgentSummary, DispatchParams, DispatchResult, InjectDelivery, Settings, codes,
+};
+use helm_protocol::{AgentOrigin, AgentState, ApprovalResolver, Event, EventKind, Usage};
 use helm_store::{EventDraft, StoreError};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -30,7 +39,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::approvals::ApprovalBroker;
+use crate::approvals::{ApprovalBroker, NewApproval, RegisteredApproval, WaitPolicy};
 use crate::bus::EventBus;
 use crate::fsm::can_transition;
 
@@ -41,6 +50,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Undelivered messages an agent's inbox holds before `inject` is refused.
 const INBOX_CAPACITY: usize = 64;
 const TITLE_CHARS: usize = 80;
+/// A terminal session's agent id is this plus its Claude Code session id.
+pub const TERMINAL_AGENT_PREFIX: &str = "term_";
+/// Terminal sessions are Claude Code sessions.
+const TERMINAL_PROVIDER: &str = "claude-code";
+/// `settings` key of [`Settings::terminal_approval_timeout_secs`].
+const TERMINAL_TIMEOUT_KEY: &str = "terminalApprovalTimeoutSecs";
+/// How long a terminal session's permission request waits for the IDE by default.
+pub const DEFAULT_TERMINAL_APPROVAL_TIMEOUT_SECS: u32 = 30;
+/// The longest IDE-first wait that can be set.
+pub const MAX_TERMINAL_APPROVAL_TIMEOUT_SECS: u32 = 3600;
 
 /// Daemon-wide settings for Helm-run agents.
 #[derive(Debug, Clone)]
@@ -97,7 +116,8 @@ impl SupervisorError {
 
 struct AgentEntry {
     state: AgentState,
-    task_id: String,
+    /// `None` for terminal sessions.
+    task_id: Option<String>,
     provider: String,
     model: Option<String>,
     cancel: CancellationToken,
@@ -117,6 +137,9 @@ struct AgentEntry {
     inbox: Option<mpsc::Sender<AdapterInput>>,
     /// `Finish` was requested (or the agent is one-shot): no more messages, never idle.
     finishing: bool,
+    /// [`Supervisor::finish`] (or the idle timeout) is ending the agent: new
+    /// permission requests are denied. Unlike `finishing`, not set for one-shot agents.
+    finish_requested: bool,
     /// `reason` of the terminal state when the agent ends normally (e.g. idle timeout).
     finish_reason: Option<String>,
     /// Messages sent whose turn has not completed yet.
@@ -127,15 +150,74 @@ struct AgentEntry {
     idle_timer: Option<AbortHandle>,
     /// `PermissionRequest` hooks in progress; `awaitingApproval` while non-zero.
     awaiting: u32,
+    /// The `claude` process of a terminal session, as reported by `helm hook`.
+    pid: Option<u32>,
+    /// Hook correlation state; `Some` exactly for terminal sessions.
+    terminal: Option<TerminalSession>,
+}
+
+/// One tool call as a hook reports it.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolUse {
+    /// `tool_use_id`: absent from `PermissionRequest` (ADR-0003 #8).
+    pub(crate) id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) input: Value,
+}
+
+impl ToolUse {
+    /// The same call: equal ids when both have one, else equal name and input.
+    fn same_call(&self, other: &ToolUse) -> bool {
+        match (&self.id, &other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.name == other.name && self.input == other.input,
+        }
+    }
+}
+
+/// What a terminal session's hooks need to correlate a `PermissionRequest`
+/// with the tool call it is about (ADR-0003 decisions 2 and 3).
+#[derive(Default)]
+struct TerminalSession {
+    /// The latest `PreToolUse`.
+    last_pre_tool: Option<ToolUse>,
+    /// Approvals Helm is waiting on, with the call each is about.
+    pending: Vec<(String, ToolUse)>,
+}
+
+/// Facts about a terminal session from one of its hooks.
+pub(crate) struct TerminalInfo {
+    pub(crate) cwd: String,
+    pub(crate) transcript_path: Option<String>,
+    pub(crate) pid: Option<u32>,
+    /// From `SessionStart`.
+    pub(crate) model: Option<String>,
+}
+
+/// Counts a connected client that can answer approvals while it is alive.
+pub struct ApprovalsClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ApprovalsClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What a `PermissionRequest` hook needs to broker an agent's approval.
 pub(crate) struct ApprovalTarget {
-    pub(crate) task_id: String,
+    pub(crate) task_id: Option<String>,
     pub(crate) provider: String,
     pub(crate) model: Option<String>,
     /// The agent's own cancel token (fired by kill).
     pub(crate) cancel: CancellationToken,
+}
+
+/// Whether a `PermissionRequest` may ask a human.
+pub(crate) enum ApprovalGate {
+    /// Ask. Pair with [`Supervisor::end_approval`].
+    Ask(ApprovalTarget),
+    /// A Helm-run agent being finished: deny at once (no state change).
+    Stopping(ApprovalTarget),
 }
 
 struct AbortOnDrop(AbortHandle);
@@ -165,8 +247,9 @@ fn title_of(prompt: &str) -> String {
         .collect()
 }
 
-/// Session ids are passed as an argv value too (`--resume <id>`).
-fn valid_session_id(id: &str) -> bool {
+/// Session ids are passed as an argv value too (`--resume <id>`), and a
+/// terminal session's id is part of its agent id.
+pub(crate) fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
         && id
@@ -186,6 +269,8 @@ pub struct Supervisor {
     shutting_down: AtomicBool,
     /// Held while a state change is decided and published (see module docs).
     transitions: tokio::sync::Mutex<()>,
+    /// Connected clients whose `session.hello` said `approvals: true`.
+    approvals_capable_clients: Arc<AtomicUsize>,
     /// For timers spawned from `&self` methods.
     me: Weak<Supervisor>,
     /// Test hook: delay (ms) between deciding a terminal state and publishing it.
@@ -268,6 +353,7 @@ impl Supervisor {
             config,
             shutting_down: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
+            approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
             me: me.clone(),
             #[cfg(test)]
             conclude_delay_ms: std::sync::atomic::AtomicU64::new(0),
@@ -300,21 +386,17 @@ impl Supervisor {
     }
 
     /// A `PermissionRequest` hook for a live agent starts: `running →
-    /// awaitingApproval` (if running). Returns `None` if the agent is unknown
-    /// or already terminal. Every `Some` must be paired with
-    /// [`Supervisor::end_approval`].
-    pub(crate) async fn begin_approval(&self, agent_id: &str) -> Option<ApprovalTarget> {
+    /// awaitingApproval` (if running). Returns `None` if the agent is unknown,
+    /// already terminal or being stopped (its cancel token fired), and
+    /// [`ApprovalGate::Stopping`] while a Helm-run agent is being finished. Every
+    /// [`ApprovalGate::Ask`] must be paired with [`Supervisor::end_approval`].
+    pub(crate) async fn begin_approval(&self, agent_id: &str) -> Option<ApprovalGate> {
         let _t = self.transitions.lock().await;
         let (target, publish) = {
             let mut agents = self.lock();
             let e = agents.get_mut(agent_id)?;
-            if e.state.is_terminal() {
+            if e.state.is_terminal() || e.cancel.is_cancelled() {
                 return None;
-            }
-            e.awaiting += 1;
-            let publish = e.state == AgentState::Running;
-            if publish {
-                e.state = AgentState::AwaitingApproval;
             }
             let target = ApprovalTarget {
                 task_id: e.task_id.clone(),
@@ -322,6 +404,14 @@ impl Supervisor {
                 model: e.model.clone(),
                 cancel: e.cancel.clone(),
             };
+            if e.finish_requested {
+                return Some(ApprovalGate::Stopping(target));
+            }
+            e.awaiting += 1;
+            let publish = e.state == AgentState::Running;
+            if publish {
+                e.state = AgentState::AwaitingApproval;
+            }
             (target, publish)
         };
         if publish
@@ -331,7 +421,7 @@ impl Supervisor {
         {
             eprintln!("supervisor: failed to publish awaitingApproval for {agent_id}: {e}");
         }
-        Some(target)
+        Some(ApprovalGate::Ask(target))
     }
 
     /// A `PermissionRequest` hook ended. When it was the last one, leave
@@ -383,7 +473,7 @@ impl Supervisor {
                 branch: None,
                 worktree_path: None,
                 session_id: e.session_id.clone(),
-                has_pid: false,
+                has_pid: e.pid.is_some(),
                 pending_approvals: self.approvals.pending_for(id),
                 queued_messages: 0,
                 last_activity: e
@@ -444,7 +534,7 @@ impl Supervisor {
                     agent_id.clone(),
                     AgentEntry {
                         state: AgentState::Created,
-                        task_id: task_id.clone(),
+                        task_id: Some(task_id.clone()),
                         provider: p.provider.clone(),
                         model: p.model.clone(),
                         cancel: cancel.clone(),
@@ -459,11 +549,14 @@ impl Supervisor {
                         usage: None,
                         inbox: Some(inbox_tx),
                         finishing: p.finish_after_first_result,
+                        finish_requested: false,
                         finish_reason: None,
                         outstanding: 1,
                         idle_epoch: 0,
                         idle_timer: None,
                         awaiting: 0,
+                        pid: None,
+                        terminal: None,
                     },
                 );
             }
@@ -659,6 +752,7 @@ impl Supervisor {
                 }
             }
             e.finishing = true;
+            e.finish_requested = true;
             if e.finish_reason.is_none() {
                 e.finish_reason = reason.map(str::to_string);
             }
@@ -708,7 +802,15 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Helm-run agents only: a terminal session's idle spell is the developer's.
     fn start_idle_timer(&self, agent_id: &str, epoch: u64) {
+        if self
+            .lock()
+            .get(agent_id)
+            .is_none_or(|e| e.origin != AgentOrigin::Helm)
+        {
+            return;
+        }
         let me = self.me.clone();
         let id = agent_id.to_string();
         let after = self.config.idle_timeout;
@@ -837,14 +939,16 @@ impl Supervisor {
             .await
     }
 
-    /// Refuse new dispatches, then kill every non-terminal agent concurrently.
+    /// Refuse new dispatches and terminal-session registrations, then kill
+    /// every non-terminal Helm-run agent concurrently. Terminal sessions are
+    /// the developer's and keep running; the next start marks them ended.
     pub async fn shutdown(self: &Arc<Self>) {
         let ids: Vec<String> = {
             let agents = self.lock();
             self.shutting_down.store(true, Ordering::SeqCst);
             agents
                 .iter()
-                .filter(|(_, e)| !e.state.is_terminal())
+                .filter(|(_, e)| !e.state.is_terminal() && e.origin == AgentOrigin::Helm)
                 .map(|(id, _)| id.clone())
                 .collect()
         };
@@ -976,7 +1080,7 @@ impl Supervisor {
             .bus
             .publish(EventDraft {
                 agent_id: agent_id.to_string(),
-                task_id: Some(task_id),
+                task_id,
                 provider,
                 model,
                 kind,
@@ -987,6 +1091,370 @@ impl Supervisor {
         self.record(&ev);
         Ok(())
     }
+}
+
+/// Clients that can answer approvals, and daemon settings.
+impl Supervisor {
+    /// Count a connected client whose `session.hello` said `approvals: true`
+    /// until the returned guard is dropped (when its connection closes).
+    pub fn approvals_client_connected(&self) -> ApprovalsClientGuard {
+        self.approvals_capable_clients
+            .fetch_add(1, Ordering::SeqCst);
+        ApprovalsClientGuard(self.approvals_capable_clients.clone())
+    }
+
+    pub fn approvals_capable_clients(&self) -> usize {
+        self.approvals_capable_clients.load(Ordering::SeqCst)
+    }
+
+    /// `settings.get`.
+    pub async fn settings(&self) -> Result<Settings, SupervisorError> {
+        Ok(Settings {
+            terminal_approval_timeout_secs: self.terminal_approval_timeout_secs().await?,
+            approvals_available: self.config.plugin_dir.is_some(),
+        })
+    }
+
+    /// `settings.set`: stores the timeout (capped at 3600 s) and returns the
+    /// resulting settings. `approvalsAvailable` is read-only and ignored.
+    pub async fn set_settings(&self, s: Settings) -> Result<Settings, SupervisorError> {
+        let secs = s
+            .terminal_approval_timeout_secs
+            .min(MAX_TERMINAL_APPROVAL_TIMEOUT_SECS);
+        self.bus
+            .store()
+            .set_setting(TERMINAL_TIMEOUT_KEY, &secs.to_string())
+            .await?;
+        self.settings().await
+    }
+
+    async fn terminal_approval_timeout_secs(&self) -> Result<u32, SupervisorError> {
+        let stored = self.bus.store().get_setting(TERMINAL_TIMEOUT_KEY).await?;
+        Ok(stored
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(DEFAULT_TERMINAL_APPROVAL_TIMEOUT_SECS, |v| {
+                v.min(MAX_TERMINAL_APPROVAL_TIMEOUT_SECS)
+            }))
+    }
+
+    /// How long a terminal session's `PermissionRequest` waits for the IDE:
+    /// not at all with no approvals-capable client connected or a timeout of
+    /// 0, else the configured timeout. The terminal prompt is visible meanwhile.
+    pub(crate) async fn terminal_wait_policy(&self) -> WaitPolicy {
+        if self.approvals_capable_clients() == 0 {
+            return WaitPolicy::NoWait;
+        }
+        let secs = self
+            .terminal_approval_timeout_secs()
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("supervisor: reading settings: {e}");
+                DEFAULT_TERMINAL_APPROVAL_TIMEOUT_SECS
+            });
+        match secs {
+            0 => WaitPolicy::NoWait,
+            s => WaitPolicy::AtMost(Duration::from_secs(u64::from(s))),
+        }
+    }
+}
+
+/// Terminal sessions: the developer's own `claude`, observed through its hooks.
+impl Supervisor {
+    /// The agent id of terminal session `session_id`, registering it first if
+    /// it is unknown or ended (`state created`, then `session.started`). A
+    /// re-registered session keeps its agent id, so its history continues.
+    /// `None` while shutting down.
+    pub(crate) async fn terminal_session(
+        &self,
+        session_id: &str,
+        info: TerminalInfo,
+    ) -> Option<String> {
+        let agent_id = format!("{TERMINAL_AGENT_PREFIX}{session_id}");
+        let _t = self.transitions.lock().await;
+        let started = {
+            let mut agents = self.lock();
+            if let Some(e) = agents.get_mut(&agent_id)
+                && !e.state.is_terminal()
+            {
+                if e.pid.is_none() {
+                    e.pid = info.pid;
+                }
+                if e.model.is_none() {
+                    e.model = info.model;
+                }
+                return Some(agent_id);
+            }
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return None;
+            }
+            agents.insert(
+                agent_id.clone(),
+                AgentEntry {
+                    state: AgentState::Created,
+                    task_id: None,
+                    provider: TERMINAL_PROVIDER.to_string(),
+                    model: info.model.clone(),
+                    cancel: CancellationToken::new(),
+                    handle: None,
+                    done: None,
+                    adapter_abort: None,
+                    origin: AgentOrigin::Terminal,
+                    title: String::new(),
+                    cwd: info.cwd.clone(),
+                    session_id: Some(session_id.to_string()),
+                    last_activity: Utc::now(),
+                    usage: None,
+                    inbox: None,
+                    finishing: false,
+                    finish_requested: false,
+                    finish_reason: None,
+                    outstanding: 0,
+                    idle_epoch: 0,
+                    idle_timer: None,
+                    awaiting: 0,
+                    pid: info.pid,
+                    terminal: Some(TerminalSession::default()),
+                },
+            );
+            SessionStartedPayload {
+                session_id: session_id.to_string(),
+                model: info.model,
+                cwd: info.cwd,
+                tools: Vec::new(),
+                cli_version: None,
+                origin: AgentOrigin::Terminal,
+                pid: info.pid,
+                transcript_path: info.transcript_path,
+            }
+        };
+        let published = async {
+            self.publish_state(&agent_id, AgentState::Created, None)
+                .await?;
+            self.publish(&agent_id, EventKind::SessionStarted, to_value(&started))
+                .await
+        };
+        if let Err(e) = published.await {
+            eprintln!("supervisor: failed to record terminal session {agent_id}: {e}");
+        }
+        Some(agent_id)
+    }
+
+    /// Publish an event of a terminal session as is.
+    pub(crate) async fn terminal_event(&self, agent_id: &str, kind: EventKind, payload: Value) {
+        if let Err(e) = self.publish(agent_id, kind, payload).await {
+            eprintln!("supervisor: failed to publish {kind:?} for {agent_id}: {e}");
+        }
+    }
+
+    /// `created`/`idle → running`, under `transitions`. Returns whether it moved.
+    async fn terminal_running(&self, agent_id: &str) -> bool {
+        let moved = {
+            let mut agents = self.lock();
+            match agents.get_mut(agent_id) {
+                Some(e) if matches!(e.state, AgentState::Created | AgentState::Idle) => {
+                    e.state = AgentState::Running;
+                    e.outstanding = 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if moved
+            && let Err(e) = self
+                .publish_state(agent_id, AgentState::Running, None)
+                .await
+        {
+            eprintln!("supervisor: failed to publish running for {agent_id}: {e}");
+        }
+        moved
+    }
+
+    /// `UserPromptSubmit`: `message.user`, then `running`. The first prompt
+    /// names the session.
+    pub(crate) async fn terminal_prompt(&self, agent_id: &str, prompt: &str) {
+        let _t = self.transitions.lock().await;
+        if let Some(e) = self.lock().get_mut(agent_id)
+            && e.title.is_empty()
+        {
+            e.title = title_of(prompt);
+        }
+        let msg = to_value(&MessagePayload {
+            text: prompt.to_string(),
+        });
+        self.terminal_event(agent_id, EventKind::MessageUser, msg)
+            .await;
+        self.terminal_running(agent_id).await;
+    }
+
+    /// A tool event: the session is working, whatever was missed before (e.g.
+    /// helmd started mid-turn).
+    pub(crate) async fn terminal_activity(&self, agent_id: &str) {
+        let _t = self.transitions.lock().await;
+        self.terminal_running(agent_id).await;
+    }
+
+    /// `PreToolUse`: remember the call. Any approval still pending was
+    /// settled in the terminal, since Claude Code has moved on.
+    pub(crate) fn terminal_pre_tool(&self, agent_id: &str, tool: ToolUse) {
+        let answered = {
+            let mut agents = self.lock();
+            let Some(t) = agents.get_mut(agent_id).and_then(|e| e.terminal.as_mut()) else {
+                return;
+            };
+            t.last_pre_tool = Some(tool);
+            std::mem::take(&mut t.pending)
+        };
+        self.answered_in_terminal(answered);
+    }
+
+    /// `PostToolUse`/`PermissionDenied`: the developer answered this call's
+    /// prompt in the terminal.
+    pub(crate) fn terminal_tool_settled(&self, agent_id: &str, tool: &ToolUse) {
+        let answered = {
+            let mut agents = self.lock();
+            let Some(t) = agents.get_mut(agent_id).and_then(|e| e.terminal.as_mut()) else {
+                return;
+            };
+            let (hit, keep) = std::mem::take(&mut t.pending)
+                .into_iter()
+                .partition(|(_, call)| call.same_call(tool));
+            t.pending = keep;
+            hit
+        };
+        self.answered_in_terminal(answered);
+    }
+
+    fn answered_in_terminal(&self, approvals: Vec<(String, ToolUse)>) {
+        for (id, _) in approvals {
+            self.approvals
+                .resolve_external(&id, ApprovalResolver::AnsweredInTerminal);
+        }
+    }
+
+    /// Register a terminal session's approval for `tool` (which has no id:
+    /// `PermissionRequest` carries none). It takes the id of the latest
+    /// `PreToolUse` with the same name and input (ADR-0003 decision 3). Done
+    /// under the registry lock, so a terminal answer arriving at any point
+    /// after this finds the approval.
+    pub(crate) fn terminal_register_approval(
+        &self,
+        agent_id: &str,
+        req: NewApproval,
+        mut tool: ToolUse,
+    ) -> Option<RegisteredApproval> {
+        let mut agents = self.lock();
+        let t = agents.get_mut(agent_id)?.terminal.as_mut()?;
+        if let Some(pre) = &t.last_pre_tool
+            && pre.name == tool.name
+            && pre.input == tool.input
+        {
+            tool.id.clone_from(&pre.id);
+        }
+        let registered = self.approvals.register(req);
+        t.pending.push((registered.id().to_string(), tool));
+        Some(registered)
+    }
+
+    /// The approval's hook has its answer: stop correlating it.
+    pub(crate) fn terminal_approval_done(&self, agent_id: &str, approval_id: &str) {
+        if let Some(t) = self
+            .lock()
+            .get_mut(agent_id)
+            .and_then(|e| e.terminal.as_mut())
+        {
+            t.pending.retain(|(id, _)| id != approval_id);
+        }
+    }
+
+    /// `Stop`: pending approvals were settled in the terminal; `turn.completed`,
+    /// then `idle` (once no `PermissionRequest` hook is still running).
+    pub(crate) async fn terminal_stop(&self, agent_id: &str) {
+        let answered = self
+            .lock()
+            .get_mut(agent_id)
+            .and_then(|e| e.terminal.as_mut())
+            .map(|t| std::mem::take(&mut t.pending))
+            .unwrap_or_default();
+        self.answered_in_terminal(answered);
+        let _t = self.transitions.lock().await;
+        let done = to_value(&TurnCompletedPayload {
+            ok: true,
+            subtype: "stop".into(),
+        });
+        self.terminal_event(agent_id, EventKind::TurnCompleted, done)
+            .await;
+        let idle = {
+            let mut agents = self.lock();
+            match agents.get_mut(agent_id) {
+                Some(e) => {
+                    e.outstanding = 0;
+                    let idle = matches!(e.state, AgentState::Created | AgentState::Running);
+                    if idle {
+                        e.state = AgentState::Idle;
+                        e.idle_epoch += 1;
+                    }
+                    idle
+                }
+                None => false,
+            }
+        };
+        if idle && let Err(e) = self.publish_state(agent_id, AgentState::Idle, None).await {
+            eprintln!("supervisor: failed to publish idle for {agent_id}: {e}");
+        }
+    }
+
+    /// `SessionEnd`: `session.ended {reason}`, then `ended`.
+    pub(crate) async fn terminal_end(&self, agent_id: &str, reason: &str) {
+        let ended = to_value(&SessionEndedPayload {
+            reason: reason.to_string(),
+            taken_over_by: None,
+        });
+        self.terminal_event(agent_id, EventKind::SessionEnded, ended)
+            .await;
+        if let Err(e) = self
+            .conclude(agent_id, AgentState::Ended, Some(reason), None)
+            .await
+        {
+            eprintln!("supervisor: failed to record ended for {agent_id}: {e}");
+        }
+        if let Some(e) = self.lock().get(agent_id)
+            && e.state.is_terminal()
+        {
+            e.cancel.cancel();
+        }
+    }
+}
+
+/// At daemon start: agents a previous run left non-terminal can never finish
+/// under this one. Terminal sessions (`term_*`) become `ended` (a later hook
+/// re-registers them), Helm-run agents `failed`, both with reason
+/// `"daemon restarted"`. Returns the agent ids changed.
+pub async fn reconcile(bus: &EventBus) -> Result<Vec<String>, StoreError> {
+    let orphans = bus.store().agents_without_terminal_state().await?;
+    let mut changed = Vec::with_capacity(orphans.len());
+    for o in orphans {
+        let state = if o.agent_id.starts_with(TERMINAL_AGENT_PREFIX) {
+            AgentState::Ended
+        } else {
+            AgentState::Failed
+        };
+        let payload = StatePayload {
+            state,
+            reason: Some("daemon restarted".into()),
+        };
+        bus.publish(EventDraft {
+            agent_id: o.agent_id.clone(),
+            task_id: o.task_id,
+            provider: o.provider,
+            model: o.model,
+            kind: EventKind::State,
+            payload: to_value(&payload),
+            usage: None,
+        })
+        .await?;
+        changed.push(o.agent_id);
+    }
+    Ok(changed)
 }
 
 /// Resolves once the agent task has ended (its `done` sender is dropped).
@@ -1054,6 +1522,48 @@ mod tests {
         }
     }
 
+    /// Ignores cancel and never ends by itself (only an abort stops it).
+    struct DeafAdapter;
+
+    #[async_trait]
+    impl Adapter for DeafAdapter {
+        fn provider(&self) -> &'static str {
+            "deaf"
+        }
+        async fn run(&self, _ctx: RunContext) -> Result<(), AdapterError> {
+            std::future::pending().await
+        }
+    }
+
+    /// A running agent whose cancel token can fire while it stays live, as
+    /// between a kill's cancel and the adapter stopping.
+    async fn deaf_agent() -> (Arc<Supervisor>, Arc<EventBus>, String) {
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let sup = Supervisor::with_kill_grace(
+            bus.clone(),
+            vec![Arc::new(DeafAdapter)],
+            SupervisorConfig::default(),
+            Duration::from_millis(100),
+        );
+        let id = sup
+            .dispatch(DispatchParams {
+                prompt: "p".into(),
+                provider: "deaf".into(),
+                model: None,
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                context: None,
+                worktree: false,
+                finish_after_first_result: false,
+                resume_session_id: None,
+            })
+            .await
+            .unwrap()
+            .agent_id;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        (sup, bus, id)
+    }
+
     async fn waiting_agent() -> (Arc<Supervisor>, Arc<EventBus>, String) {
         let store = Store::open_memory().await.unwrap();
         let bus = Arc::new(EventBus::new(store, 64));
@@ -1100,7 +1610,7 @@ mod tests {
         let task_id = sup.lock().get(id).unwrap().task_id.clone();
         EventDraft {
             agent_id: id.to_string(),
-            task_id: Some(task_id),
+            task_id,
             provider: "wait".into(),
             model: None,
             kind: EventKind::TurnCompleted,
@@ -1156,6 +1666,122 @@ mod tests {
         sup.end_approval(&id).await;
         assert_eq!(sup.state(&id), Some(AgentState::Completed));
         assert!(sup.begin_approval(&id).await.is_none());
+    }
+
+    fn permission_request(agent_id: &str) -> helm_protocol::rpc::HookReportParams {
+        helm_protocol::rpc::HookReportParams {
+            event: "PermissionRequest".into(),
+            payload: serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            helm_agent_id: Some(agent_id.to_string()),
+            claude_pid: None,
+        }
+    }
+
+    fn hook_ctx() -> crate::RequestCtx {
+        crate::RequestCtx {
+            conn_closed: CancellationToken::new(),
+            approvals_capable: false,
+        }
+    }
+
+    async fn resolved(bus: &EventBus, id: &str) -> Vec<Value> {
+        bus.store()
+            .events_after(Some(id), 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EventKind::ApprovalResolved)
+            .map(|e| e.payload)
+            .collect()
+    }
+
+    /// A Helm-run agent whose cancel token fired is not asked anything.
+    #[tokio::test]
+    async fn permission_request_after_cancel_is_refused() {
+        let (sup, bus, id) = deaf_agent().await;
+        let cancel = sup.lock().get(&id).unwrap().cancel.clone();
+        cancel.cancel();
+        let out = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::hooks::handle_hook(&sup, permission_request(&id), hook_ctx()),
+        )
+        .await
+        .expect("must not wait");
+        assert_eq!(out.output, None);
+        assert!(sup.approvals().pending().is_empty());
+        assert!(resolved(&bus, &id).await.is_empty());
+        assert_eq!(sup.state(&id), Some(AgentState::Running));
+        sup.kill(&id).await.unwrap();
+    }
+
+    /// The agent's cancel firing while a hook waits resolves it as `agentStopped`.
+    #[tokio::test]
+    async fn agent_cancel_while_waiting_is_agent_stopped() {
+        let (sup, bus, id) = deaf_agent().await;
+        let h = {
+            let sup = sup.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                crate::hooks::handle_hook(&sup, permission_request(&id), hook_ctx()).await
+            })
+        };
+        for _ in 0..500 {
+            if !sup.approvals().pending().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let cancel = sup.lock().get(&id).unwrap().cancel.clone();
+        cancel.cancel();
+        let out = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .unwrap()
+            .unwrap()
+            .output
+            .unwrap();
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        let r = resolved(&bus, &id).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["by"], "agentStopped");
+        sup.kill(&id).await.unwrap();
+    }
+
+    /// While a Helm-run agent is finishing, new permission requests are
+    /// denied at once with an agent-stopping message.
+    #[tokio::test]
+    async fn permission_request_while_finishing_is_denied() {
+        let (sup, bus, id) = waiting_agent().await;
+        // `WaitAdapter` ignores `Finish`, so the agent stays finishing.
+        let finishing = {
+            let sup = sup.clone();
+            let id = id.clone();
+            tokio::spawn(async move { sup.finish(&id).await })
+        };
+        for _ in 0..500 {
+            if sup.lock().get(&id).unwrap().finish_requested {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let out = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::hooks::handle_hook(&sup, permission_request(&id), hook_ctx()),
+        )
+        .await
+        .expect("must not wait")
+        .output
+        .unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["decision"],
+            serde_json::json!({"behavior": "deny",
+                "message": "Helm is ending this agent; no further actions are allowed."})
+        );
+        let r = resolved(&bus, &id).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["by"], "agentStopped");
+        assert_eq!(r[0]["decision"], "deny");
+        sup.kill(&id).await.unwrap();
+        let _ = finishing.await;
     }
 
     /// The agent task decides `completed` before the kill grace ends but is still

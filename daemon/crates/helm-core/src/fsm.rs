@@ -7,7 +7,8 @@ pub fn can_transition(from: AgentState, to: AgentState) -> bool {
     matches!(
         (from, to),
         // Created -> Idle: a terminal session's first event may be `Stop`.
-        (Created, Running | Idle | Failed | Killed)
+        // Created -> Ended: a terminal session may close before any prompt.
+        (Created, Running | Idle | Failed | Killed | Ended)
             | (
                 Running,
                 AwaitingApproval | Paused | Idle | Completed | Failed | Killed | Ended
@@ -61,6 +62,7 @@ mod tests {
             (Running, Ended),
             (AwaitingApproval, Ended),
             (Created, Idle),
+            (Created, Ended),
         ];
         for from in ALL {
             for to in ALL {

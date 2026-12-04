@@ -1,4 +1,4 @@
-//! SQLite persistence (sqlx): append-only event log.
+//! SQLite persistence (sqlx): append-only event log and daemon settings.
 //!
 //! See PLAN.md §3.3.
 
@@ -199,7 +199,30 @@ impl Store {
         u64::try_from(seq).map_err(|_| StoreError::Corrupt(format!("negative seq {seq}")))
     }
 
-    /// Agents whose LAST `state` event is not `completed`, `failed` or `killed`
+    /// The value stored under `key`, if any.
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Store `value` under `key`, replacing any previous value.
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Agents whose LAST `state` event is not `completed`, `failed`, `killed` or `ended`
     /// (ordered by first appearance). Used to reconcile after an unclean exit.
     pub async fn agents_without_terminal_state(&self) -> Result<Vec<UnfinishedAgent>, StoreError> {
         let rows = sqlx::query(
@@ -216,7 +239,7 @@ impl Store {
             let v: Value = serde_json::from_str(&payload)?;
             let terminal = matches!(
                 v.get("state").and_then(Value::as_str),
-                Some("completed" | "failed" | "killed")
+                Some("completed" | "failed" | "killed" | "ended")
             );
             if !terminal {
                 out.push(UnfinishedAgent {

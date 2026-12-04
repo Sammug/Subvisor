@@ -12,14 +12,14 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use helm_core::RequestCtx;
 use helm_core::approvals::ApprovalError;
-use helm_core::supervisor::SupervisorError;
+use helm_core::supervisor::{ApprovalsClientGuard, SupervisorError};
 use helm_protocol::Event;
 use helm_protocol::rpc::{codes, methods};
 use helm_protocol::{
     AgentIdParams, AgentStateResult, AgentsListResult, ApprovalDecision, ApprovalRespondParams,
     ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams, InjectParams,
     InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError, RpcRequest,
-    RpcResponse, SubscribeParams,
+    RpcResponse, Settings, SubscribeParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -186,6 +186,7 @@ pub(crate) async fn run(socket: WebSocket, state: AppState) {
         out,
         hello_done: false,
         approvals_capable: false,
+        approvals_client: None,
         sub: None,
         pending_sub: None,
         conn_closed: conn_closed.clone(),
@@ -260,6 +261,8 @@ struct Conn {
     hello_done: bool,
     /// From the last successful `session.hello`.
     approvals_capable: bool,
+    /// Counts this connection as able to answer approvals (dropped with it).
+    approvals_client: Option<ApprovalsClientGuard>,
     sub: Option<JoinHandle<()>>,
     /// Set by `events.subscribe`; spawned only after the response is queued so
     /// the response always precedes the first notification.
@@ -385,6 +388,12 @@ impl Conn {
                 }
                 self.hello_done = true;
                 self.approvals_capable = p.approvals;
+                if !p.approvals {
+                    self.approvals_client = None;
+                } else if self.approvals_client.is_none() {
+                    self.approvals_client =
+                        Some(self.state.supervisor.approvals_client_connected());
+                }
                 to_result(&HelloResult {
                     daemon_version: self.state.version.to_string(),
                     protocol: PROTOCOL_VERSION,
@@ -481,6 +490,11 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
         methods::APPROVALS_LIST => to_result(&ApprovalsListResult {
             approvals: state.supervisor.approvals().pending(),
         }),
+        methods::SETTINGS_GET => to_result(&state.supervisor.settings().await.map_err(sup_err)?),
+        methods::SETTINGS_SET => {
+            let p: Settings = parse_params(req.params)?;
+            to_result(&state.supervisor.set_settings(p).await.map_err(sup_err)?)
+        }
         #[cfg(test)]
         m if m.starts_with("test.") => tests::call(m, req.params, &ctx).await,
         other => Err(rpc_err(
