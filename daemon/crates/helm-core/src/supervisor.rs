@@ -284,12 +284,36 @@ impl GitInfo {
         }
         let root = helm_worktree::repo_root(cwd)?;
         let wt = helm_worktree::add(&root, agent_id)?;
+        let run_cwd = Self::worktree_cwd(cwd, &root, &wt);
         Ok(Self {
             repo_root: Some(s(&root)),
             branch: Some(format!("helm/{agent_id}")),
             worktree_path: Some(s(&wt)),
-            run_cwd: Some(wt),
+            run_cwd: Some(run_cwd),
         })
+    }
+
+    /// Where a worktree agent runs: `cwd`'s place in the worktree, so an IDE
+    /// project in a subdirectory of the repository (and paths relative to it)
+    /// maps onto the same subdirectory. Created if git doesn't track it (e.g.
+    /// an empty or ignored directory); the worktree root when `cwd` can't be
+    /// placed in the repository or the directory can't be created.
+    fn worktree_cwd(cwd: &Path, root: &Path, wt: &Path) -> PathBuf {
+        // `git rev-parse --show-toplevel` resolves symlinks; `cwd` may not have.
+        let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let (cwd, root) = (canonical(cwd), canonical(root));
+        let Ok(rel) = cwd.strip_prefix(&root) else {
+            return wt.to_path_buf();
+        };
+        if rel.as_os_str().is_empty() {
+            return wt.to_path_buf();
+        }
+        let dir = wt.join(rel);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            dir
+        } else {
+            wt.to_path_buf()
+        }
     }
 }
 
@@ -2378,6 +2402,58 @@ mod tests {
         let wt = list[0].worktree_path.clone().expect("worktree recorded");
         assert!(Path::new(&wt).is_dir());
         sup.kill(&list[0].agent_id).await.unwrap();
+    }
+
+    /// A worktree agent dispatched from a subdirectory of the repository runs
+    /// in the same subdirectory of its worktree (created when git doesn't
+    /// track it), not at the worktree's root.
+    #[tokio::test]
+    async fn worktree_agent_runs_in_the_matching_subdirectory() {
+        let (d, root) = git_repo();
+        std::fs::create_dir_all(root.join("app/src")).unwrap();
+        std::fs::write(root.join("app/src/m.kt"), "m").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "app"]);
+        std::fs::create_dir_all(root.join("untracked")).unwrap();
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let sup = Supervisor::new(
+            bus,
+            vec![Arc::new(WaitAdapter)],
+            SupervisorConfig::default(),
+        );
+        // Through the temp dir's non-canonical path when there is one (macOS: /var -> /private/var).
+        let via = d.path().to_path_buf();
+        for (sub, from) in [("app", &via), ("untracked", &via), ("", &root)] {
+            let id = sup
+                .dispatch(DispatchParams {
+                    prompt: "p".into(),
+                    provider: "wait".into(),
+                    model: None,
+                    cwd: from.join(sub).to_string_lossy().into_owned(),
+                    context: None,
+                    worktree: true,
+                    finish_after_first_result: false,
+                    resume_session_id: None,
+                })
+                .await
+                .unwrap()
+                .agent_id;
+            let a = sup.list().into_iter().find(|a| a.agent_id == id).unwrap();
+            let wt = PathBuf::from(a.worktree_path.clone().expect("worktree"));
+            let expected = if sub.is_empty() {
+                wt.clone()
+            } else {
+                wt.join(sub)
+            };
+            assert_eq!(PathBuf::from(&a.cwd), expected, "cwd for {sub:?}");
+            assert!(expected.is_dir(), "{expected:?} exists");
+            assert_eq!(
+                a.repo_root.as_deref(),
+                Some(root.to_string_lossy().as_ref())
+            );
+            sup.kill(&id).await.unwrap();
+        }
     }
 
     #[tokio::test]
