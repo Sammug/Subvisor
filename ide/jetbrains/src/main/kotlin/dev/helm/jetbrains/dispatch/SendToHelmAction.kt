@@ -26,6 +26,7 @@ import dev.helm.jetbrains.daemon.DaemonLauncher
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.RpcException
+import dev.helm.jetbrains.rpc.RpcTimeout
 import dev.helm.jetbrains.rpc.call
 import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.jetbrains.toolwindow.AgentActions
@@ -35,6 +36,8 @@ import dev.helm.jetbrains.toolwindow.showAgent
 import dev.helm.jetbrains.ui.notifyStartFailed
 import dev.helm.protocol.DispatchParams
 import dev.helm.protocol.DispatchResult
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +45,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 /**
  * *Send to Helm…* (editor, Project view and Problems view popups): starts a Claude Code agent in the project's base
@@ -60,7 +61,11 @@ class SendToHelmAction : AnAction(), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val problem = (e.getData(PlatformCoreDataKeys.SELECTED_ITEM) as? ProblemNode)?.problem
-        sendToHelm(project, e.getData(CommonDataKeys.EDITOR), e.getData(CommonDataKeys.VIRTUAL_FILE), problem)
+        val editor = e.getData(CommonDataKeys.EDITOR)
+        val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
+        // The agent reads the file from disk.
+        ContextCollector.saveTarget(editor, file, problem)
+        sendToHelm(project, editor, file, problem)
     }
 }
 
@@ -69,11 +74,18 @@ private val LOG = logger<SendToHelmAction>()
 /** `task.dispatch` can create a git worktree first. */
 private val DISPATCH_TIMEOUT = 60.seconds
 
-/** Start Helm if needed, collect the context, ask for the instruction, dispatch, show the new agent. */
+/**
+ * Collect the context, start Helm if needed, ask for the instruction, dispatch, show the new agent. The context is
+ * taken first: the selection and the diagnostics are what the developer saw when choosing *Send to Helm…*, not what
+ * the editor shows after the "start Helm?" question.
+ */
 private fun sendToHelm(project: Project, editor: Editor?, file: VirtualFile?, problem: Problem?) {
     val connection = service<HelmConnection>()
     val launcher = service<DaemonLauncher>()
+    val base = project.basePath ?: return
     project.service<HelmProjectScope>().cs.launch {
+        val context = readAction { if (project.isDisposed) null else ContextCollector.collect(project, editor, file, problem, cwd = base) }
+            ?: return@launch
         val gate = DaemonGate(
             state = connection.state,
             starting = { launcher.starting.value },
@@ -87,10 +99,6 @@ private fun sendToHelm(project: Project, editor: Editor?, file: VirtualFile?, pr
             is DaemonGate.Outcome.StartFailed -> return@launch notifyStartFailed(project, outcome.message)
             DaemonGate.Outcome.TimedOut -> return@launch notifyFailed(project, HelmBundle.message("dispatch.notConnected"))
         }
-        val base = project.basePath ?: return@launch
-
-        val context = readAction { if (project.isDisposed) null else ContextCollector.collect(project, editor, file, problem, cwd = base) }
-            ?: return@launch
         val roots = withContext(Dispatchers.IO) {
             HelmGitInfo.repoRoot(project)?.let { setOfNotNull(it, realPath(it)) }.orEmpty()
         }
@@ -118,7 +126,7 @@ private fun sendToHelm(project: Project, editor: Editor?, file: VirtualFile?, pr
             throw e
         } catch (e: Exception) {
             LOG.info("task.dispatch failed: ${e.message}")
-            notifyFailed(project, AgentActions.describe(e))
+            notifyDispatchFailure(project, dispatchFailure(e))
             null
         } ?: return@launch
         onEdt(project) { showAgent(project, result.agentId) }
@@ -149,15 +157,28 @@ private fun askRunWithoutWorktree(project: Project): Boolean = Messages.showYesN
     Messages.getWarningIcon(),
 ) == Messages.YES
 
-private fun notifyFailed(project: Project, reason: String) {
+private fun notifyFailed(project: Project, reason: String) = notifyDispatchFailure(project, DispatchFailure(reason, error = true))
+
+private fun notifyDispatchFailure(project: Project, f: DispatchFailure) {
     NotificationGroupManager.getInstance().getNotificationGroup("Helm")
         .createNotification(
-            HelmBundle.message("dispatch.failed.title"),
-            StringUtil.escapeXmlEntities(reason),
-            NotificationType.ERROR,
+            HelmBundle.message(if (f.error) "dispatch.failed.title" else "dispatch.title"),
+            StringUtil.escapeXmlEntities(f.message),
+            if (f.error) NotificationType.ERROR else NotificationType.INFORMATION,
         )
         .notify(project)
 }
+
+/** What to tell the developer when `task.dispatch` threw; [error] false when it may well have worked. */
+internal data class DispatchFailure(val message: String, val error: Boolean)
+
+/**
+ * No reply within the timeout doesn't mean the dispatch failed (creating a worktree can be slow): say so, and don't
+ * invite a retry, which would start a second agent.
+ */
+internal fun dispatchFailure(e: Throwable): DispatchFailure =
+    if (e is RpcTimeout) DispatchFailure(HelmBundle.message("dispatch.timeout"), error = false)
+    else DispatchFailure(AgentActions.describe(e), error = true)
 
 /**
  * Makes sure Helm is connected before dispatching (PLAN.md §3.4): when it is stopped, asks "Helm isn't running —

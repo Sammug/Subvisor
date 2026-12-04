@@ -33,6 +33,14 @@ class ApprovalNotifierTest {
         assertEquals("app", balloonProject(projects, shows = { false }, lists = { false }, lastFocused = "closed"))
     }
 
+    /** The balloon shows what the card shows: the command (escaped) and, for Bash, its description. */
+    @Test
+    fun balloon_body_has_target_and_bash_description() {
+        assertEquals("rm -rf build &amp;&amp; ls<br>Clean the build", balloonContent(CardText("t", "rm -rf build && ls", "Clean the build")))
+        assertEquals("/p/A.kt", balloonContent(CardText("t", "/p/A.kt", null)))
+        assertEquals("ls", balloonContent(CardText("t", "ls", "")))
+    }
+
     @Test
     fun seen_once_per_approval() {
         val seen = SeenOnce(max = 2)

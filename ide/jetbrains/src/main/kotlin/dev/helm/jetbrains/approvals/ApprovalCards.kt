@@ -7,25 +7,32 @@ import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.RpcException
 import dev.helm.jetbrains.rpc.call
 import dev.helm.jetbrains.toolwindow.AgentActions
+import dev.helm.jetbrains.toolwindow.str
+import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
+import dev.helm.protocol.ApprovalResolver
 import dev.helm.protocol.ApprovalRespondParams
+import dev.helm.protocol.Event
+import dev.helm.protocol.EventKind
+import java.time.Instant
+import java.time.format.DateTimeParseException
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
-import java.time.Instant
-import java.util.concurrent.ConcurrentHashMap
-import java.time.format.DateTimeParseException
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 /** Where a card is in answering its approval. Only [Pending] and [Failed] cards can be answered. */
 sealed interface CardStatus {
@@ -39,6 +46,12 @@ sealed interface CardStatus {
 
     /** The daemon said `APPROVAL_NOT_FOUND` (e.g. it restarted). Shown briefly. */
     data object NoLongerPending : CardStatus
+
+    /**
+     * A terminal session's approval timed out (no IDE answer within the daemon's timeout): Claude Code shows its
+     * terminal prompt now. Shown for a while, also when it was being answered here.
+     */
+    data object AnswerInTerminal : CardStatus
 
     /** [attempt] counts this card's failures, so two failures in a row never compare equal (and are both rendered). */
     data class Failed(val reason: String, val attempt: Int = 1) : CardStatus
@@ -54,7 +67,7 @@ data class CardModel(val approval: Approval, val status: CardStatus, val inputRe
     val canApprove: Boolean get() = actionable && inputReady
 }
 
-enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, Failed }
+enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, AnswerInTerminal, Failed }
 
 /**
  * The approval cards: one per pending approval of [approvals] (`HelmConnection.approvals`, the connection's fold of
@@ -64,6 +77,9 @@ enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, Fai
  * A card goes when the connection folds `approval.resolved`, whoever answered. Answering a card that is no longer
  * pending, or that is being answered, sends nothing. An `APPROVAL_RESOLVED` reply (it was answered elsewhere just
  * before) shows "Already answered" for [linger], then the card goes even if the event hasn't arrived yet.
+ *
+ * A terminal session's approval resolved as `timedOut` ([resolutions]) shows "No longer pending — answer in the
+ * terminal" for [terminalLinger] instead of just going (spec §5.4), and so does a late answer to it.
  */
 @Service(Service.Level.APP)
 class ApprovalCards internal constructor(
@@ -74,6 +90,9 @@ class ApprovalCards internal constructor(
     private val linger: Duration = DEFAULT_LINGER,
     /** How long Approve waits for the raw input before allowing it anyway. */
     private val inputGate: Duration = DEFAULT_INPUT_GATE,
+    /** `HelmConnection.liveEvents`: `approval.resolved` events, emitted after [approvals] dropped the approval. */
+    private val resolutions: Flow<Event> = emptyFlow(),
+    private val terminalLinger: Duration = DEFAULT_TERMINAL_LINGER,
     private val send: suspend (ApprovalRespondParams) -> Unit,
 ) {
     /** Used by the platform. */
@@ -83,6 +102,8 @@ class ApprovalCards internal constructor(
         service<HelmConnection>().redactedApprovals,
         DEFAULT_LINGER,
         DEFAULT_INPUT_GATE,
+        service<HelmConnection>().liveEvents,
+        DEFAULT_TERMINAL_LINGER,
         { p -> service<HelmConnection>().call<ApprovalRespondParams, JsonObject>("approval.respond", p) },
     )
 
@@ -122,7 +143,24 @@ class ApprovalCards internal constructor(
         (shown + brief).sortedWith(compareBy({ requestedAt(it.approval) }, { it.approval.approvalId }))
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    /** Approvals seen pending, so a card can still be shown once [approvals] dropped one (bounded). */
+    private val seen = object : LinkedHashMap<String, Approval>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Approval>) = size > MAX_OVERRIDES
+    }
+
+    /** Terminal approvals resolved as `timedOut` (bounded). */
+    private val timedOut = object : LinkedHashMap<String, Unit>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>) = size > MAX_OVERRIDES
+    }
+
     init {
+        scope.launch {
+            approvals.collect { m -> synchronized(seen) { seen.putAll(m) } }
+        }
+        scope.launch {
+            // Never suspends per event (liveEvents drops the oldest for a slow collector).
+            resolutions.collect { ev -> if (ev.kind == EventKind.ApprovalResolved) onResolved(ev) }
+        }
         scope.launch {
             val timed = HashSet<String>()
             redacted.collect { ids ->
@@ -167,9 +205,11 @@ class ApprovalCards internal constructor(
             local.update { it - approvalId }
             throw e
         } catch (e: RpcException) {
-            when (e.code) {
-                APPROVAL_RESOLVED -> brief(approval, CardStatus.AlreadyAnswered).let { RespondOutcome.AlreadyAnswered }
-                APPROVAL_NOT_FOUND -> brief(approval, CardStatus.NoLongerPending).let { RespondOutcome.NoLongerPending }
+            when {
+                e.code == APPROVAL_RESOLVED && isTimedOut(approvalId) ->
+                    show(approval, CardStatus.AnswerInTerminal, terminalLinger).let { RespondOutcome.AnswerInTerminal }
+                e.code == APPROVAL_RESOLVED -> show(approval, CardStatus.AlreadyAnswered, linger).let { RespondOutcome.AlreadyAnswered }
+                e.code == APPROVAL_NOT_FOUND -> show(approval, CardStatus.NoLongerPending, linger).let { RespondOutcome.NoLongerPending }
                 else -> failed(approval, e)
             }
         } catch (e: Exception) {
@@ -177,16 +217,32 @@ class ApprovalCards internal constructor(
         }
     }
 
+    /** A terminal approval that timed out: "answer in the terminal", whatever the card showed. */
+    private fun onResolved(ev: Event) {
+        val p = ev.payload as? JsonObject
+        val id = p.str("approvalId") ?: return
+        if (p.str("by") != ApprovalResolver.TimedOut.value) return
+        val approval = approvals.value[id] ?: synchronized(seen) { seen[id] } ?: return
+        if (approval.origin != AgentOrigin.Terminal) return
+        synchronized(timedOut) { timedOut[id] = Unit }
+        if (local.value[id] == Local.Dismissed) return
+        show(approval, CardStatus.AnswerInTerminal, terminalLinger)
+    }
+
+    private fun isTimedOut(id: String) = synchronized(timedOut) { id in timedOut }
+
     private fun capped(m: Map<String, Local>): Map<String, Local> =
         if (m.size <= MAX_OVERRIDES) m else m.entries.drop(m.size - MAX_OVERRIDES).associate { it.toPair() }
 
-    private fun brief(approval: Approval, status: CardStatus) {
+    /** Shows [approval]'s card with a brief [status] for [duration], then hides it for good. */
+    private fun show(approval: Approval, status: CardStatus, duration: Duration) {
         val id = approval.approvalId
-        local.update { it + (id to Local.Shown(approval, status)) }
+        val shown = Local.Shown(approval, status)
+        local.update { capped(it + (id to shown)) }
         scope.launch {
-            delay(linger)
-            // Hidden for good, also if approval.resolved hasn't arrived yet.
-            local.update { m -> m + (id to Local.Dismissed) }
+            delay(duration)
+            // Hidden for good, also if approval.resolved hasn't arrived yet; unless another status replaced this one.
+            local.update { m -> if (m[id] == shown) m + (id to Local.Dismissed) else m }
         }
     }
 
@@ -208,7 +264,8 @@ class ApprovalCards internal constructor(
         Instant.EPOCH
     }
 
-    private fun CardStatus.isBrief() = this == CardStatus.AlreadyAnswered || this == CardStatus.NoLongerPending
+    private fun CardStatus.isBrief() =
+        this == CardStatus.AlreadyAnswered || this == CardStatus.NoLongerPending || this == CardStatus.AnswerInTerminal
 
     companion object {
         private val LOG = logger<ApprovalCards>()
@@ -217,5 +274,8 @@ class ApprovalCards internal constructor(
         private val DEFAULT_LINGER = 2.seconds
         private const val MAX_OVERRIDES = 1000
         private val DEFAULT_INPUT_GATE = 1.seconds
+
+        /** Long enough to be read by someone who looks over after the timeout. */
+        private val DEFAULT_TERMINAL_LINGER = 10.seconds
     }
 }

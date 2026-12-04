@@ -20,7 +20,7 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <notificationGroup id="Helm" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group"/>
-        <notificationGroup id="Helm approvals" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group.approvals"/>
+        <notificationGroup id="Helm approvals" displayType="STICKY_BALLOON" bundle="messages.HelmBundle" key="notification.group.approvals"/>
         <statusBarWidgetFactory id="dev.helm.jetbrains.status" implementation="dev.helm.jetbrains.ui.HelmStatusBarWidgetFactory"/>
         <applicationConfigurable parentId="tools" instance="dev.helm.jetbrains.settings.HelmConfigurable"
                                  id="dev.helm.jetbrains.settings" bundle="messages.HelmBundle" key="settings.display"/>

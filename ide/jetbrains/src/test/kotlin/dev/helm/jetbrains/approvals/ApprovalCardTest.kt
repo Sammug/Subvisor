@@ -12,6 +12,11 @@ import dev.helm.protocol.ApprovalDecision
 import dev.helm.protocol.ApprovalRespondParams
 import dev.helm.protocol.Event
 import dev.helm.protocol.EventKind
+import java.util.Collections
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -20,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -36,11 +42,6 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.util.Collections
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 class ApprovalCardTest {
     @get:Rule
@@ -169,6 +170,80 @@ class ApprovalCardTest {
         approvals.value = mapOf("ap_2" to approval("ap_2"))
         assertEquals(listOf("ap_2"), awaitCards(cards) { it.size == 1 }.map { it.approval.approvalId })
     }
+
+    /**
+     * A terminal session's approval that timed out (the terminal prompt is showing now): its card says to answer in
+     * the terminal, briefly, instead of just vanishing. A Helm-run agent's (never timed out by the IDE) just goes.
+     */
+    @Test
+    fun terminal_timeout_shows_answer_in_terminal(): Unit = runBlocking {
+        val term = approval("ap_t").copy(origin = AgentOrigin.Terminal)
+        val approvals = MutableStateFlow(mapOf("ap_t" to term, "ap_h" to approval("ap_h")))
+        val resolved = MutableSharedFlow<Event>(extraBufferCapacity = 16)
+        val cards = ApprovalCards(scope, approvals, linger = 300.milliseconds, resolutions = resolved, terminalLinger = 300.milliseconds) {}
+        awaitCards(cards) { it.size == 2 }
+
+        // As HelmConnection does: the approval leaves `approvals`, then the event is emitted.
+        approvals.value = emptyMap()
+        resolved.emit(resolvedEvent("ap_t", "timedOut"))
+        resolved.emit(resolvedEvent("ap_h", "timedOut"))
+        val shown = awaitCards(cards) { it.singleOrNull()?.status == CardStatus.AnswerInTerminal }
+        assertEquals("ap_t", shown.single().approval.approvalId)
+        assertEquals(RespondOutcome.Ignored, cards.respond("ap_t", ApprovalDecision.Allow))
+        awaitCards(cards) { it.isEmpty() }
+    }
+
+    /** A late click on it: `APPROVAL_RESOLVED` reads "answer in the terminal", not "Already answered". */
+    @Test
+    fun late_answer_to_timed_out_terminal_approval_says_answer_in_terminal(): Unit = runBlocking {
+        val term = approval("ap_t").copy(origin = AgentOrigin.Terminal)
+        val approvals = MutableStateFlow(mapOf("ap_t" to term))
+        val resolved = MutableSharedFlow<Event>(extraBufferCapacity = 16)
+        val reply = CompletableDeferred<Unit>()
+        val cards = ApprovalCards(scope, approvals, linger = 2.seconds, resolutions = resolved) {
+            reply.await()
+            throw RpcException(ApprovalCards.APPROVAL_RESOLVED, "approval already resolved", null)
+        }
+        awaitCards(cards) { it.size == 1 }
+        val outcome = async { cards.respond("ap_t", ApprovalDecision.Allow) }
+        awaitCards(cards) { it.singleOrNull()?.status == CardStatus.Sending }
+        // The timeout resolves it while the answer is on its way.
+        resolved.emit(resolvedEvent("ap_t", "timedOut"))
+        awaitCards(cards) { it.singleOrNull()?.status == CardStatus.AnswerInTerminal }
+        reply.complete(Unit)
+        assertEquals(RespondOutcome.AnswerInTerminal, outcome.await())
+        assertEquals(CardStatus.AnswerInTerminal, cards.cards.value.single().status)
+    }
+
+    /** The reply came first ("Already answered"); the timeout event that follows corrects it. */
+    @Test
+    fun timeout_event_after_already_answered_corrects_the_status(): Unit = runBlocking {
+        val term = approval("ap_t").copy(origin = AgentOrigin.Terminal)
+        val approvals = MutableStateFlow(mapOf("ap_t" to term))
+        val resolved = MutableSharedFlow<Event>(extraBufferCapacity = 16)
+        val cards = ApprovalCards(scope, approvals, linger = 2.seconds, resolutions = resolved) {
+            throw RpcException(ApprovalCards.APPROVAL_RESOLVED, "approval already resolved", null)
+        }
+        awaitCards(cards) { it.size == 1 }
+        assertEquals(RespondOutcome.AlreadyAnswered, cards.respond("ap_t", ApprovalDecision.Allow))
+        approvals.value = emptyMap()
+        resolved.emit(resolvedEvent("ap_t", "timedOut"))
+        awaitCards(cards) { it.singleOrNull()?.status == CardStatus.AnswerInTerminal }
+    }
+
+    private fun resolvedEvent(approvalId: String, by: String) = Event(
+        agentId = "ag_1",
+        kind = EventKind.ApprovalResolved,
+        payload = buildJsonObject {
+            put("approvalId", approvalId)
+            put("by", by)
+            put("decision", "none")
+        },
+        provider = "claude-code",
+        seq = 1,
+        ts = "2026-12-04T10:00:30Z",
+        v = 1,
+    )
 
     @Test
     fun buttons_disable_while_sending(): Unit = runBlocking {

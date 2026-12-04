@@ -1,6 +1,7 @@
 package dev.helm.jetbrains.approvals
 
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import dev.helm.jetbrains.toolwindow.CardsScrollPane
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
@@ -78,6 +79,27 @@ class ApprovalCardUiTest : BasePlatformTestCase() {
         assertEquals("Showing masked input — the full input hasn't arrived", card.maskedNote.text)
         card.update(CardModel(approval, CardStatus.Pending), "Agent", null)
         assertFalse(card.maskedNote.isVisible)
+    }
+
+    /** Many cards scroll inside a capped area: they can't squeeze the agent's output to nothing. */
+    fun testCardsAreaHeightIsCapped() {
+        val tall = javax.swing.JPanel().apply { preferredSize = java.awt.Dimension(300, 5000) }
+        val pane = CardsScrollPane(tall)
+        val parent = javax.swing.JPanel(null).apply { setSize(400, 1000); add(pane) }
+        assertTrue(pane.preferredSize.height <= parent.height * 0.4 + 1)
+        assertEquals(pane.preferredSize.height, pane.maximumSize.height)
+        // A short list takes only what it needs.
+        val short = CardsScrollPane(javax.swing.JPanel().apply { preferredSize = java.awt.Dimension(300, 80) })
+        javax.swing.JPanel(null).apply { setSize(400, 1000); add(short) }
+        assertTrue(short.preferredSize.height in 80..120)
+    }
+
+    fun testOriginHintOnCard() {
+        val card = card(CardModel(approval, CardStatus.Pending))
+        assertEquals("The agent waits for your answer.", card.hint.text)
+        val term = approval.copy(origin = AgentOrigin.Terminal)
+        card.update(CardModel(term, CardStatus.Pending), "Agent", null, timeoutSecs = 30)
+        assertEquals("The terminal prompt appears after 30 s if you don't answer here.", card.hint.text)
     }
 
     fun testApproveDisabledUntilRawInput() {

@@ -33,7 +33,7 @@ class BalloonCoordinatorTest {
         executor.shutdownNow()
     }
 
-    class Balloon(val project: String, val approvalId: String) {
+    class Balloon(val project: String, val approvalId: String, val canApprove: Boolean = true) {
         var expired = false
     }
 
@@ -48,7 +48,8 @@ class BalloonCoordinatorTest {
         override fun isOpen(project: String) = project in open
         override fun shows(project: String, agentId: String) = shown == project to agentId
         override fun lastFocused() = focused
-        override fun post(project: String, approval: Approval, agent: AgentSummary?) = Balloon(project, approval.approvalId).also { posted += it }
+        override fun post(project: String, approval: Approval, agent: AgentSummary?, canApprove: Boolean) =
+            Balloon(project, approval.approvalId, canApprove).also { posted += it }
         override fun expire(balloon: Balloon) {
             balloon.expired = true
         }
@@ -95,6 +96,19 @@ class BalloonCoordinatorTest {
         settle()
         assertEquals(listOf("ap_1"), platform.posted.map { it.approvalId })
         assertEquals("app", platform.posted.single().project)
+    }
+
+    /** The balloon offers Approve only when the card could: not while the input shown is still the masked copy. */
+    @Test
+    fun masked_input_posts_balloon_without_approve(): Unit = runBlocking {
+        coordinator.start()
+        approvals.value = mapOf("ap_1" to approval("ap_1"), "ap_2" to approval("ap_2"))
+        cards.value = listOf(
+            CardModel(approval("ap_1"), CardStatus.Pending, inputReady = true, inputMasked = true),
+            CardModel(approval("ap_2"), CardStatus.Pending, inputReady = true),
+        )
+        awaitPosts(2)
+        assertEquals(mapOf("ap_1" to false, "ap_2" to true), platform.posted.associate { it.approvalId to it.canApprove })
     }
 
     @Test

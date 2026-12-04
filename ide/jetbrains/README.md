@@ -24,22 +24,41 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 
 - Start/Stop Helm (status bar, Tools | Helm) launch `helmd` through `/bin/sh`, so they are **not supported on Windows**.
 - A `helmd` started from the IDE is not tied to the IDE process, but it shares the IDE's process group; its output goes to `$HELM_HOME/helmd.log` (default `~/.helm/helmd.log`).
-- Stop signals only a process whose executable is named `helmd`, so a stale `daemon.json` with a reused pid is ignored.
+- Stop signals only a process whose executable is named `helmd`, so a stale `daemon.json` with a reused pid is ignored; the status bar then reads **Helm: Stopped** and Start works.
+- The status bar reads **Helm: Starting…** while the plugin starts `helmd` (until it is connected) and **Helm: Connecting…** while it connects to a daemon it didn't start, or reconnects. If a running daemon can't be synced with (an older or incompatible `helmd`), the status-bar tooltip says why, and one notification per distinct error offers **Stop Helm**.
+- Stopping Helm asks for confirmation when Helm-run agents are active (it ends them). Terminal sessions don't count: they keep running.
+
+## The agent list and projects
+
+- The list shows this project's agents: those whose `cwd` or repository root is under the project directory, or whose repository root is the project's git repository root (as Git4Idea reports it). **Show agents from all projects** (Settings | Tools | Helm) lists every agent.
+- Whatever the filter, an agent with a pending approval is listed, and so is any agent opened from an approval balloon's **Review**, after *Send to Helm…* or after Take over. Rows outside this project are marked "other project".
+- **Clear Finished** hides finished agents in this window only.
+
+## Worktrees
+
+- *Send to Helm…* with **Isolate in a git worktree** makes the daemon create `<repo>/.helm/worktrees/<agentId>` on a branch `helm/<agentId>` (`.helm/` is added to the repository's `.git/info/exclude`, not to `.gitignore`).
+- The plugin excludes `<repo>/.helm` from indexing (a `directoryIndexExcludePolicy`), so worktrees don't double the indexes and search results. The repository is the nearest directory with `.git` at or above the project directory.
+- **Projects in a subdirectory of the repository** (for example the repository root is `~/src/mono` and the Android Studio project is `~/src/mono/app`): the dispatch `cwd` is the project directory, and the daemon runs a worktree agent at the same place inside its worktree (`<repo>/.helm/worktrees/<agentId>/app`). The context's `File:` path is relative to the dispatch `cwd`, so it names the worktree's copy of the file. Such agents are listed through the repository-root match above, since their `cwd` is outside the project directory.
+- Remove a finished agent's worktree with **Remove Worktree…** (its branch is kept).
 
 ## Connecting terminal sessions
 
-Helm can also follow and govern Claude Code sessions you start in a terminal. Use **Connect terminal sessions...** (status bar popup or Tools | Helm; also a link in the empty tool window). It explains what it does, then runs `helm hooks install`, which registers a small Claude Code plugin (`claude plugin marketplace add` + `claude plugin install`). **Disconnect terminal sessions** runs `helm hooks uninstall`.
+Helm can also follow and govern Claude Code sessions you start in a terminal. Use **Connect Terminal Sessions…** (status bar popup or Tools | Helm; also a link in the empty tool window). It explains what it does, then runs `helm hooks install`, which registers a small Claude Code plugin (`claude plugin marketplace add` + `claude plugin install`). **Disconnect Terminal Sessions** runs `helm hooks uninstall`.
 
 - `helm` is looked up next to the configured `helmd` (Settings | Tools | Helm), then on `PATH`.
 - If the install fails, the dialog shows the manual commands, with a Copy button.
-- If the `helm` binary moved since the install, the entry reads **Repair terminal-session hooks**. If your organization's Claude Code policy blocks plugin hooks, it is disabled and the tooltip names the setting (`helm hooks status --json`, `blockedByPolicy`).
+- If the `helm` binary moved since the install, the entry reads **Repair Terminal-Session Hooks**. If your organization's Claude Code policy blocks plugin hooks, it is disabled and the tooltip names the setting (`helm hooks status --json`, `blockedByPolicy`).
 - Restart running Claude Code sessions after connecting; only new sessions load the plugin.
+- The connection status (`helm hooks status`, which runs `claude plugin list`) is refreshed when the Helm tool window is shown, when the Helm menu opens (at most every 5 minutes) and after connecting or disconnecting; never on a timer.
 - Without installing anything permanently, one session can load the plugin directly: `claude --plugin-dir ~/.helm/claude-plugin` (the directory exists after a first `helm hooks install`).
 
 ## Known limitations
 
 - Start/Stop Helm is **not supported on Windows** (see above).
-- Approvals go to the IDE first. If nobody answers within the timeout (Settings | Tools | Helm, default 30 s, 0 = off), the normal terminal prompt appears; answering in the terminal closes the IDE card. If `helmd` is not running, hooks fail open and the terminal prompt appears at once.
+- Approvals go to the IDE first. If nobody answers within the timeout (Settings | Tools | Helm, default 30 s, 0 = off), the normal terminal prompt appears and the card reads "No longer pending — answer in the terminal" for a few seconds; answering in the terminal closes the IDE card. If `helmd` is not running, hooks fail open and the terminal prompt appears at once. Each card says which applies: a Helm-run agent waits for your answer; a terminal session falls back to its prompt.
+- Approval balloons are sticky (they stay until the approval is settled or you close them). **Approve** is offered in the balloon only once the card could approve too (not while it shows the masked input).
+- When the daemon reports that approvals are unavailable (no hooks plugin for Helm-run agents), the tool window shows a banner: actions that need approval are refused. The daemon doesn't report why.
+- Approving an edit saves the file's unsaved changes first, and *Send to Helm…* saves the target file before collecting its context: the agent works on the file on disk.
 - With Claude Code's `auto` permission mode fewer actions need approval, so fewer reach Helm.
 - Stop on a terminal session is soft (takes effect at its next tool call).
 - Claude Code asks you to trust a folder the first time; accept it or hooks never fire there.

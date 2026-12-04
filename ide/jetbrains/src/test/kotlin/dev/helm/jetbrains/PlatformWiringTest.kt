@@ -2,6 +2,7 @@ package dev.helm.jetbrains
 
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.notification.NotificationDisplayType
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.openapi.application.ApplicationManager
 import dev.helm.jetbrains.approvals.ApprovalCards
@@ -28,7 +29,11 @@ class PlatformWiringTest : BasePlatformTestCase() {
         assertNotNull(app.getService(ApprovalCards::class.java))
         assertNotNull(app.getService(EditRefresher::class.java))
         assertNotNull(app.getService(ApprovalNotifier::class.java))
-        assertNotNull(NotificationGroupManager.getInstance().getNotificationGroup("Helm approvals"))
+        // Sticky: an approval waits for an answer, it shouldn't fade away after a few seconds.
+        assertEquals(
+            NotificationDisplayType.STICKY_BALLOON,
+            NotificationGroupManager.getInstance().getNotificationGroup("Helm approvals")!!.displayType,
+        )
     }
 
     fun testSendToHelmIsInThePopupsAndGitInfoIsRegistered() {

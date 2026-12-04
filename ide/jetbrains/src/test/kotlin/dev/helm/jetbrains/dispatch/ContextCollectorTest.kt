@@ -25,6 +25,20 @@ class ContextCollectorTest : BasePlatformTestCase() {
         }.get(30, TimeUnit.SECONDS)
     }
 
+    /** The agent reads the file from disk: Send to Helm saves the target's unsaved changes first (on the EDT). */
+    fun test_target_document_is_saved_before_collecting() {
+        myFixture.configureByText("Notes.txt", text)
+        val document = myFixture.editor.document
+        com.intellij.openapi.command.WriteCommandAction.runWriteCommandAction(project) { document.insertString(0, "zero\n") }
+        val fdm = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance()
+        assertTrue(fdm.isDocumentUnsaved(document))
+
+        ContextCollector.saveTarget(myFixture.editor, myFixture.file.virtualFile, null)
+
+        assertFalse(fdm.isDocumentUnsaved(document))
+        assertEquals("zero\n" + text, String(myFixture.file.virtualFile.contentsToByteArray()))
+    }
+
     /** `file` is relative to the dispatch `cwd`, which the daemon maps into a worktree agent's worktree. */
     fun test_file_is_relative_to_the_dispatch_cwd() {
         myFixture.configureByText("Notes.txt", text)

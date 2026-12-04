@@ -98,9 +98,18 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
             }
         }
         cs.launch {
-            for (text in inbox) {
-                handle(text)
-                ws?.request(1)
+            try {
+                for (text in inbox) {
+                    handle(text)
+                    ws?.request(1)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // Unexpected (handle() skips what doesn't decode): without the reader nothing would ever be read
+                // again and requests would only time out, so end the connection; the owner reconnects.
+                LOG.warn("helmd connection reader failed", e)
+                shutdown(NotConnected("connection to helmd failed", e))
             }
         }
         // The owner's scope was cancelled.

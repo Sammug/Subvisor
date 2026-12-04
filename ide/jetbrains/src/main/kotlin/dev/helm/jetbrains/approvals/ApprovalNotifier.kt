@@ -25,17 +25,17 @@ import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
 import dev.helm.jetbrains.toolwindow.HelmToolWindowHost
 import dev.helm.jetbrains.toolwindow.displayTitle
+import dev.helm.jetbrains.toolwindow.inThisProject
 import dev.helm.jetbrains.toolwindow.realPath
 import dev.helm.jetbrains.toolwindow.showAgent
-import dev.helm.jetbrains.toolwindow.inThisProject
 import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Starts the approval notifications and the VFS refresh after agents' edits (once, on the first project). */
 class HelmApprovalsStartup : ProjectActivity {
@@ -61,10 +61,15 @@ internal fun <P> balloonProject(projects: List<P>, shows: (P) -> Boolean, lists:
     return lastFocused?.takeIf { it in candidates } ?: candidates.first()
 }
 
+/** A balloon's body (HTML): what the card shows, the target (path, command…) and, for `Bash`, its description. */
+internal fun balloonContent(text: CardText): String =
+    listOf(text.target, text.detail).filter { !it.isNullOrEmpty() }.joinToString("<br>") { StringUtil.escapeXmlEntities(it!!) }
+
 /**
  * One balloon in the `Helm approvals` group per approval id, across all open projects: for a new approval whose agent
- * isn't shown in any open Helm tool window, in the project chosen by [balloonProject]. *Review* opens that project's
- * tool window on the agent; *Approve* answers. The balloon is posted once the raw input is in (or the input gate has
+ * isn't shown in any open Helm tool window, in the project chosen by [balloonProject]. Sticky: it stays until the
+ * approval is settled or the developer closes it. *Review* opens that project's tool window on the agent; *Approve*
+ * answers, and is offered only when the card could approve (not while it shows the masked input). The balloon is posted once the raw input is in (or the input gate has
  * passed, see [ApprovalCards]), and expires when the approval is no longer pending. The decisions are made by a
  * [BalloonCoordinator] on the EDT.
  */
@@ -113,16 +118,18 @@ class ApprovalNotifier(scope: CoroutineScope) {
 
         override fun lastFocused(): Project? = IdeFocusManager.getGlobalInstance().lastFocusedFrame?.project
 
-        override fun post(project: Project, approval: Approval, agent: AgentSummary?): Notification {
+        override fun post(project: Project, approval: Approval, agent: AgentSummary?, canApprove: Boolean): Notification {
             val text = cardText(approval, agent?.let(::displayTitle) ?: approval.agentId)
             val n = NotificationGroupManager.getInstance().getNotificationGroup(GROUP)
                 .createNotification(
                     StringUtil.escapeXmlEntities(HelmBundle.message("approval.notification.title", text.title)),
-                    StringUtil.escapeXmlEntities(text.target),
+                    balloonContent(text),
                     NotificationType.INFORMATION,
                 )
             n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.notification.review")) { showAgent(project, approval.agentId) })
-            n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.card.approve")) { approve(project, approval) })
+            if (canApprove) {
+                n.addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("approval.card.approve")) { approve(project, approval) })
+            }
             n.notify(project)
             return n
         }
@@ -151,6 +158,7 @@ class ApprovalNotifier(scope: CoroutineScope) {
                 RespondOutcome.Sent, RespondOutcome.Ignored -> return@answer
                 RespondOutcome.AlreadyAnswered -> HelmBundle.message("approval.card.alreadyAnswered")
                 RespondOutcome.NoLongerPending -> HelmBundle.message("approval.card.noLongerPending")
+                RespondOutcome.AnswerInTerminal -> HelmBundle.message("approval.card.answerInTerminal")
                 RespondOutcome.Failed -> {
                     val status = cards.cards.value.find { it.approval.approvalId == a.approvalId }?.status
                     HelmBundle.message("approval.card.failed", (status as? CardStatus.Failed)?.reason.orEmpty())

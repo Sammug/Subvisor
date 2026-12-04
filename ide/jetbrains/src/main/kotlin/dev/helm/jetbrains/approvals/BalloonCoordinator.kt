@@ -19,7 +19,8 @@ internal interface BalloonPlatform<P : Any, B : Any> {
     fun isOpen(project: P): Boolean
     fun shows(project: P, agentId: String): Boolean
     fun lastFocused(): P?
-    fun post(project: P, approval: Approval, agent: AgentSummary?): B
+    /** [canApprove]: offer *Approve* (the card could approve: raw input in, not the masked copy). */
+    fun post(project: P, approval: Approval, agent: AgentSummary?, canApprove: Boolean): B
     fun expire(balloon: B)
     fun isExpired(balloon: B): Boolean
 }
@@ -124,14 +125,16 @@ internal class BalloonCoordinator<P : Any, B : Any>(
             cards.first { l -> id !in approvals.value || l.any { it.approval.approvalId == id && it.inputReady } }
         }
         if (id !in approvals.value) return settled(id)
-        val approval = ready?.find { it.approval.approvalId == id }?.approval ?: approvals.value[id] ?: return settled(id)
+        val card = ready?.find { it.approval.approvalId == id }
+        val approval = card?.approval ?: approvals.value[id] ?: return settled(id)
+        val canApprove = card != null && card.inputReady && !card.inputMasked
         val (projects, listing) = platform.projects(agent)
         if (id !in approvals.value) return settled(id)
         if (id in balloons) return
         val open = projects.filter { it != exclude && platform.isOpen(it) }
         if (open.isEmpty()) return // not done: considered again when a project opens
         val target = balloonProject(open, { platform.shows(it, first.agentId) }, { it in listing }, platform.lastFocused())
-        if (target != null) balloons[id] = target to platform.post(target, approval, agent)
+        if (target != null) balloons[id] = target to platform.post(target, approval, agent, canApprove)
         done.firstTime(id) // posted, or shown in an open tool window
     }
 

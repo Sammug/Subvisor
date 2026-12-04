@@ -95,8 +95,9 @@ class AgentActionsTest {
 
     @Test
     fun stop_label_depends_on_origin() {
-        assertEquals("Stop (kill)", AgentActions.stopLabel(helm(AgentState.Running)))
-        assertEquals("Stop at next tool call", AgentActions.stopLabel(term(AgentState.Running)))
+        // Buttons in title case (IntelliJ UI guidelines), like End Session… and Take Over….
+        assertEquals("Stop (Kill)", AgentActions.stopLabel(helm(AgentState.Running)))
+        assertEquals("Stop at Next Tool Call", AgentActions.stopLabel(term(AgentState.Running)))
     }
 
     /** While (re)connecting the daemon may well be running: say what is true. */

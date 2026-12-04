@@ -59,7 +59,7 @@ object ContextCollector {
         ApplicationManager.getApplication().assertReadAccessAllowed()
         val liveEditor = editor?.takeIf { !it.isDisposed }
         val editorFile = liveEditor?.let { FileDocumentManager.getInstance().getFile(it.document) }
-        val target = (problem as? FileProblem)?.file ?: file ?: editorFile
+        val target = target(editor, file, problem)
         val document = target?.takeIf { it.isValid && !it.isDirectory }?.let { FileDocumentManager.getInstance().getCachedDocument(it) }
 
         val selection = liveEditor?.takeIf { target != null && editorFile == target }?.let { selection(it) }
@@ -71,6 +71,20 @@ object ContextCollector {
             file = target?.let { relativePath(cwd, it.path) },
             selection = selection,
         )
+    }
+
+    /** The file the context is about: [problem]'s, else [file], else the one [editor] shows. */
+    fun target(editor: Editor?, file: VirtualFile?, problem: Problem?): VirtualFile? =
+        (problem as? FileProblem)?.file ?: file ?: editor?.takeIf { !it.isDisposed }?.let { FileDocumentManager.getInstance().getFile(it.document) }
+
+    /**
+     * Saves the [target]'s unsaved changes: the agent reads the file from disk, and the selection's lines and the
+     * diagnostics refer to the document. EDT (write-safe context), before [collect].
+     */
+    fun saveTarget(editor: Editor?, file: VirtualFile?, problem: Problem?) {
+        val target = target(editor, file, problem)?.takeIf { it.isValid && !it.isDirectory } ?: return
+        val fdm = FileDocumentManager.getInstance()
+        fdm.getCachedDocument(target)?.takeIf { fdm.isDocumentUnsaved(it) }?.let(fdm::saveDocument)
     }
 
     /** Errors first, then warnings, each by line; duplicates dropped; at most [MAX_DIAGNOSTICS]. */

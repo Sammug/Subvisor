@@ -45,6 +45,17 @@ import dev.helm.protocol.InjectResult
 import dev.helm.protocol.TakeOverParams
 import dev.helm.protocol.TakeOverResult
 import dev.helm.protocol.WorktreeRemoveParams
+import java.awt.BorderLayout
+import java.awt.CardLayout
+import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.datatransfer.StringSelection
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,16 +71,6 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import java.awt.BorderLayout
-import java.awt.CardLayout
-import java.awt.FlowLayout
-import java.awt.datatransfer.StringSelection
-import javax.swing.BoxLayout
-import javax.swing.JButton
-import javax.swing.JComponent
-import javax.swing.JPanel
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 /**
  * The selected agent: header (title, cwd, branch/worktree), live output, its pending approval cards ([ApprovalCard]),
@@ -114,6 +115,9 @@ internal class AgentDetailPanel(
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
         isVisible = false
     }
+
+    /** [approvalSlot], scrolling within a capped height so cards never squeeze the output to nothing. */
+    private val cardsPane = CardsScrollPane(approvalSlot).apply { isVisible = false }
 
     private val message = JBTextField().apply {
         emptyText.text = HelmBundle.message("detail.message.placeholder")
@@ -189,8 +193,9 @@ internal class AgentDetailPanel(
             v.cards.forEach { c -> approvalSlot.add(cardViews.getValue(c.approval.approvalId).component.apply { alignmentX = JComponent.LEFT_ALIGNMENT }) }
         }
         approvalSlot.isVisible = v.cards.isNotEmpty()
-        approvalSlot.revalidate()
-        approvalSlot.repaint()
+        cardsPane.isVisible = v.cards.isNotEmpty()
+        cardsPane.revalidate()
+        cardsPane.repaint()
     }
 
     private fun agentPanel(): JComponent {
@@ -211,7 +216,7 @@ internal class AgentDetailPanel(
         val bottom = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             border = JBUI.Borders.empty(4, 8, 6, 8)
-            listOf(approvalSlot, messageRow, hint, buttonRow).forEach {
+            listOf(cardsPane, messageRow, hint, buttonRow).forEach {
                 it.alignmentX = JComponent.LEFT_ALIGNMENT
                 add(it)
             }
@@ -522,5 +527,30 @@ internal class AgentDetailPanel(
         /** `agent.endSession` waits up to 2 × 5 s; Take over that plus the new agent's start. */
         val END_TIMEOUT = 30.seconds
         val TAKE_OVER_TIMEOUT = 60.seconds
+    }
+}
+
+/**
+ * Scrolls [view] (the approval cards) vertically, at most [MAX_SHARE] of its parent's height (never less than
+ * [MIN_HEIGHT]), and only as tall as the cards need. Its maximum size is its preferred size, so a vertical box layout
+ * doesn't stretch it either.
+ */
+internal class CardsScrollPane(view: JComponent) : JBScrollPane(view, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER) {
+    init {
+        border = JBUI.Borders.empty()
+        viewportBorder = null
+    }
+
+    override fun getPreferredSize(): Dimension {
+        val p = super.getPreferredSize()
+        val cap = maxOf(JBUI.scale(MIN_HEIGHT), ((parent?.height ?: 0) * MAX_SHARE).toInt())
+        return Dimension(p.width, minOf(p.height, cap))
+    }
+
+    override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
+
+    private companion object {
+        const val MAX_SHARE = 0.4
+        const val MIN_HEIGHT = 120
     }
 }

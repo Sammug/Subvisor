@@ -75,9 +75,9 @@ class DaemonLauncherTest {
         awaitConnected = awaitConnected,
     )
 
-    private fun agent(state: AgentState) = AgentSummary(
-        agentId = "a_${state.value}", cwd = "/x", hasPid = false, lastActivity = "2026-01-01T00:00:00Z",
-        origin = AgentOrigin.Helm, pendingApprovals = 0, queuedMessages = 0, state = state, title = "t",
+    private fun agent(state: AgentState, origin: AgentOrigin = AgentOrigin.Helm) = AgentSummary(
+        agentId = "a_${state.value}_${origin.value}", cwd = "/x", hasPid = false, lastActivity = "2026-01-01T00:00:00Z",
+        origin = origin, pendingApprovals = 0, queuedMessages = 0, state = state, title = "t",
     )
 
     /** Writes the discovery file after [delay] seconds, then stays alive like a daemon. */
@@ -153,6 +153,24 @@ class DaemonLauncherTest {
         l.stop(confirmIfAgents = false) // no confirmation asked
         assertEquals(1, asked)
         assertFalse(ProcessHandle.of(pid).map { it.isAlive }.orElse(false))
+    }
+
+    /** Stopping Helm doesn't end terminal sessions: only Helm-run agents count for the confirmation. */
+    @Test
+    fun stop_confirmation_counts_helm_run_agents_only() = runBlocking {
+        val asked = mutableListOf<Int>()
+        val helmd = writesDiscoveryAfter(0)
+        val terminalOnly = launcher(helmd, timeout = 10.seconds,
+            agents = listOf(agent(AgentState.Running, AgentOrigin.Terminal)), confirm = { asked += it; false })
+        assertTrue(terminalOnly.start().isSuccess)
+        terminalOnly.stop(confirmIfAgents = true)
+        assertEquals("no confirmation for terminal sessions", emptyList<Int>(), asked)
+
+        val both = launcher(helmd, timeout = 10.seconds,
+            agents = listOf(agent(AgentState.Running, AgentOrigin.Terminal), agent(AgentState.Idle)), confirm = { asked += it; false })
+        assertTrue(both.start().isSuccess)
+        both.stop(confirmIfAgents = true)
+        assertEquals(listOf(1), asked)
     }
 
     @Test

@@ -34,6 +34,16 @@ class DispatchDialogTest : BasePlatformTestCase() {
 
     private val roots = setOf("/p/app")
 
+    /** `task.dispatch` timing out doesn't mean it failed: don't invite a retry (it would start a second agent). */
+    fun test_dispatch_timeout_copy() {
+        val timeout = dispatchFailure(dev.helm.jetbrains.rpc.RpcTimeout("task.dispatch", kotlin.time.Duration.parse("60s")))
+        assertEquals("Helm is still working; the agent will appear in the Helm tool window", timeout.message)
+        assertFalse(timeout.error)
+        val other = dispatchFailure(RpcException(-32006, "invalid cwd", null))
+        assertEquals("invalid cwd", other.message)
+        assertTrue(other.error)
+    }
+
     fun test_worktree_default_on_when_other_agent_active() {
         assertTrue(worktreeDefault(listOf(agent()), roots))
         assertTrue("idle counts as active", worktreeDefault(listOf(agent(state = AgentState.Idle)), roots))

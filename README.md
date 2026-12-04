@@ -39,7 +39,7 @@ VS Code tasks (`daemon: run|test|lint`, `protocol: export schema`) and LLDB laun
 
 ### Android Studio
 
-Build the plugin (`cd ide/jetbrains && ./gradlew build`, JDK 21), then Settings | Plugins | Install Plugin from Disk... and pick `build/distributions/helm-jetbrains-*.zip` (supports IntelliJ-platform builds 251-253, including Android Studio). Start Helm from the status bar, then use **Connect terminal sessions...** to include your terminal Claude Code sessions. Details and limitations: [ide/jetbrains/README.md](ide/jetbrains/README.md).
+Build the plugin (`cd ide/jetbrains && ./gradlew build`, JDK 21), then Settings | Plugins | Install Plugin from Disk... and pick `build/distributions/helm-jetbrains-*.zip` (supports IntelliJ-platform builds 251-253, including Android Studio). Start Helm from the status bar, then use **Connect Terminal Sessions…** to include your terminal Claude Code sessions. Details and limitations: [ide/jetbrains/README.md](ide/jetbrains/README.md).
 
 Notes:
 

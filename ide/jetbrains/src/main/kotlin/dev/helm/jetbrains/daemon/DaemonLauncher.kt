@@ -8,14 +8,20 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.ui.Messages
 import dev.helm.jetbrains.HelmBundle
-import dev.helm.jetbrains.rpc.Discovery
 import dev.helm.jetbrains.rpc.DaemonDiscovery
+import dev.helm.jetbrains.rpc.Discovery
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.isHelmdProcess
 import dev.helm.jetbrains.settings.HelmSettings
+import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.DaemonInfo
+import java.io.File
+import java.nio.file.Files
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,11 +33,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.nio.file.Files
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 /** Agent states after which an agent no longer does anything. */
 internal val TERMINAL_STATES = setOf(AgentState.Completed, AgentState.Failed, AgentState.Killed, AgentState.Ended)
@@ -127,11 +128,12 @@ class DaemonLauncher internal constructor(
     }
 
     /**
-     * Sends SIGTERM to the daemon (it shuts down gracefully). With [confirmIfAgents], asks first when any agent
-     * is not in a terminal state; declining leaves the daemon running.
+     * Sends SIGTERM to the daemon (it shuts down gracefully). With [confirmIfAgents], asks first when any Helm-run
+     * agent is not in a terminal state (stopping Helm ends those; terminal sessions keep running); declining leaves
+     * the daemon running.
      */
     suspend fun stop(confirmIfAgents: Boolean) {
-        val active = agents().count { it.state !in TERMINAL_STATES }
+        val active = agents().count { it.origin == AgentOrigin.Helm && it.state !in TERMINAL_STATES }
         if (confirmIfAgents && active > 0 && !confirmStop(active)) return
         withContext(Dispatchers.IO) {
             // Never signal a pid that is not helmd: a stale file's pid may belong to an unrelated process now.

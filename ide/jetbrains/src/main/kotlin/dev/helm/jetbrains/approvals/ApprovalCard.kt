@@ -7,10 +7,12 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -20,12 +22,22 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.NamedColorUtil
 import com.intellij.util.ui.UIUtil
 import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.toolwindow.HelmProjectScope
 import dev.helm.jetbrains.toolwindow.str
 import dev.helm.jetbrains.toolwindow.summarizeArgs
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
+import java.awt.BorderLayout
+import java.awt.FlowLayout
+import java.awt.Font
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import javax.swing.BoxLayout
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,15 +46,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import java.awt.BorderLayout
-import java.awt.Font
-import java.awt.FlowLayout
-import java.nio.file.InvalidPathException
-import java.nio.file.Path
-import javax.swing.BoxLayout
-import javax.swing.JButton
-import javax.swing.JComponent
-import javax.swing.JPanel
 
 /** A card's text: "<tool> · <agent>", then what it acts on (path, command, …) and, for `Bash`, its description. */
 internal data class CardText(val title: String, val target: String, val detail: String?)
@@ -70,6 +73,26 @@ internal fun originHint(origin: AgentOrigin, timeoutSecs: Long?): String = when 
     else -> HelmBundle.message("approval.hint.terminal", timeoutSecs.toString())
 }
 
+/**
+ * Before allowing an edit tool (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`), saves the file's unsaved changes:
+ * Claude Code edits the file on disk, and would otherwise edit (and the IDE then reload over) something other than
+ * what the developer sees. Relative paths resolve against [cwd], the agent's. Returns whether it saved. EDT; looks the
+ * file up in the VFS only (no refresh): a file that isn't loaded has no document to save.
+ */
+internal fun saveEditedFile(approval: Approval, cwd: String?): Boolean {
+    if (approval.toolName !in EDIT_TOOLS) return false
+    val input = approval.toolInput as? JsonObject
+    val raw = approval.filePath ?: input.str("file_path") ?: input.str("notebook_path") ?: return false
+    val path = resolvePath(raw, cwd) ?: return false
+    val file = LocalFileSystem.getInstance().findFileByNioFile(path) ?: return false
+    val fdm = FileDocumentManager.getInstance()
+    val document = fdm.getCachedDocument(file)?.takeIf { fdm.isDocumentUnsaved(it) } ?: return false
+    fdm.saveDocument(document)
+    return true
+}
+
+private val EDIT_TOOLS = setOf("Edit", "MultiEdit", "Write", "NotebookEdit")
+
 /** How a card answers: [answer] in production; tests pass their own. */
 internal typealias Answer = (project: Project, approvalId: String, decision: ApprovalDecision, message: String?, onOutcome: (RespondOutcome) -> Unit) -> Unit
 
@@ -84,6 +107,10 @@ internal fun answer(
     message: String? = null,
     onOutcome: (RespondOutcome) -> Unit = {},
 ) {
+    if (decision == ApprovalDecision.Allow) {
+        val connection = service<HelmConnection>()
+        connection.approvals.value[approvalId]?.let { saveEditedFile(it, connection.agents.value[it.agentId]?.cwd?.ifEmpty { null }) }
+    }
     project.service<HelmProjectScope>().cs.launch {
         val outcome = service<ApprovalCards>().respond(approvalId, decision, message)
         withContext(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
@@ -194,6 +221,7 @@ internal class ApprovalCard(
             CardStatus.Sending -> HelmBundle.message("approval.card.sending")
             CardStatus.AlreadyAnswered -> HelmBundle.message("approval.card.alreadyAnswered")
             CardStatus.NoLongerPending -> HelmBundle.message("approval.card.noLongerPending")
+            CardStatus.AnswerInTerminal -> HelmBundle.message("approval.card.answerInTerminal")
             is CardStatus.Failed -> HelmBundle.message("approval.card.failed", s.reason)
         }
     }
