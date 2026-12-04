@@ -14,6 +14,7 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.ControlFlowException
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbAware
@@ -63,8 +64,13 @@ class SendToHelmAction : AnAction(), DumbAware {
         val problem = (e.getData(PlatformCoreDataKeys.SELECTED_ITEM) as? ProblemNode)?.problem
         val editor = e.getData(CommonDataKeys.EDITOR)
         val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        // The agent reads the file from disk.
-        ContextCollector.saveTarget(editor, file, problem)
+        // The agent reads the file from disk. Best effort: a file that can't be saved is sent as it is on disk.
+        try {
+            ContextCollector.saveTarget(editor, file, problem)
+        } catch (ex: Exception) {
+            if (ex is ControlFlowException) throw ex
+            LOG.warn("cannot save the file before Send to Helm", ex)
+        }
         sendToHelm(project, editor, file, problem)
     }
 }

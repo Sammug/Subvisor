@@ -7,6 +7,8 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.ControlFlowException
+import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
@@ -93,6 +95,8 @@ internal fun saveEditedFile(approval: Approval, cwd: String?): Boolean {
 
 private val EDIT_TOOLS = setOf("Edit", "MultiEdit", "Write", "NotebookEdit")
 
+private val LOG = logger<ApprovalCard>()
+
 /** How a card answers: [answer] in production; tests pass their own. */
 internal typealias Answer = (project: Project, approvalId: String, decision: ApprovalDecision, message: String?, onOutcome: (RespondOutcome) -> Unit) -> Unit
 
@@ -109,7 +113,15 @@ internal fun answer(
 ) {
     if (decision == ApprovalDecision.Allow) {
         val connection = service<HelmConnection>()
-        connection.approvals.value[approvalId]?.let { saveEditedFile(it, connection.agents.value[it.agentId]?.cwd?.ifEmpty { null }) }
+        connection.approvals.value[approvalId]?.let { a ->
+            // Best effort: a file that can't be saved must not keep the answer from going out.
+            try {
+                saveEditedFile(a, connection.agents.value[a.agentId]?.cwd?.ifEmpty { null })
+            } catch (e: Exception) {
+                if (e is ControlFlowException) throw e
+                LOG.warn("cannot save ${a.filePath} before approving", e)
+            }
+        }
     }
     project.service<HelmProjectScope>().cs.launch {
         val outcome = service<ApprovalCards>().respond(approvalId, decision, message)

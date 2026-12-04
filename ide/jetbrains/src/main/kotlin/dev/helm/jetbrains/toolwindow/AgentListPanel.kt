@@ -117,7 +117,7 @@ internal class AgentListPanel(
         }
         scope.launch(Dispatchers.IO) {
             // Git4Idea finds the repositories after the project opens: look again until it has, then now and then.
-            while (true) {
+            while (!project.isDisposed) {
                 val root = HelmGitInfo.repoRoot(project)
                 repoRoots.value = listOfNotNull(root, root?.let(::realPath)).distinct()
                 delay(if (root == null) REPO_RETRY else REPO_REFRESH)

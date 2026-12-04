@@ -116,8 +116,11 @@ internal class AgentDetailPanel(
         isVisible = false
     }
 
+    /** The agent view (header, output, cards, message box), once built: [cardsPane]'s height is capped by its height. */
+    private var agentView: JComponent? = null
+
     /** [approvalSlot], scrolling within a capped height so cards never squeeze the output to nothing. */
-    private val cardsPane = CardsScrollPane(approvalSlot).apply { isVisible = false }
+    private val cardsPane = CardsScrollPane(approvalSlot) { agentView?.height ?: 0 }.apply { isVisible = false }
 
     private val message = JBTextField().apply {
         emptyText.text = HelmBundle.message("detail.message.placeholder")
@@ -225,7 +228,7 @@ internal class AgentDetailPanel(
             add(header, BorderLayout.NORTH)
             add(output.component, BorderLayout.CENTER)
             add(bottom, BorderLayout.SOUTH)
-        }
+        }.also { agentView = it }
     }
 
     /** Shows [agentId]'s output from its first event, or the empty state. EDT. */
@@ -531,11 +534,14 @@ internal class AgentDetailPanel(
 }
 
 /**
- * Scrolls [view] (the approval cards) vertically, at most [MAX_SHARE] of its parent's height (never less than
- * [MIN_HEIGHT]), and only as tall as the cards need. Its maximum size is its preferred size, so a vertical box layout
- * doesn't stretch it either.
+ * Scrolls [view] (the approval cards) vertically, at most [MAX_SHARE] of [availableHeight] (the agent view's height;
+ * by default the parent's), never capped below [MIN_HEIGHT], and only as tall as the cards need. Its maximum size is
+ * its preferred size, so a vertical box layout doesn't stretch it either.
  */
-internal class CardsScrollPane(view: JComponent) : JBScrollPane(view, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER) {
+internal class CardsScrollPane(
+    view: JComponent,
+    private val availableHeight: CardsScrollPane.() -> Int = { parent?.height ?: 0 },
+) : JBScrollPane(view, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER) {
     init {
         border = JBUI.Borders.empty()
         viewportBorder = null
@@ -543,7 +549,7 @@ internal class CardsScrollPane(view: JComponent) : JBScrollPane(view, VERTICAL_S
 
     override fun getPreferredSize(): Dimension {
         val p = super.getPreferredSize()
-        val cap = maxOf(JBUI.scale(MIN_HEIGHT), ((parent?.height ?: 0) * MAX_SHARE).toInt())
+        val cap = maxOf(JBUI.scale(MIN_HEIGHT), (availableHeight() * MAX_SHARE).toInt())
         return Dimension(p.width, minOf(p.height, cap))
     }
 
