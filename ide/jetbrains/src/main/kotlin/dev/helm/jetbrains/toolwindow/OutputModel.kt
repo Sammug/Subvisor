@@ -77,7 +77,12 @@ class OutputModel(private val maxLines: Int = 5000) {
             EventKind.SessionStarted -> add(notice(msg("output.session.started")))
             EventKind.SessionEnded -> {
                 val by = p.str("takenOverBy")
-                add(notice(if (by != null) msg("output.session.takenOver", by) else msg("output.session.ended", p.str("reason").orEmpty())))
+                val reason = p.str("reason")
+                add(notice(when {
+                    by != null -> msg("output.session.takenOver", by)
+                    reason.isNullOrBlank() -> msg("output.session.ended")
+                    else -> msg("output.session.ended.reason", reason)
+                }))
             }
             EventKind.ApprovalRequested -> {
                 val id = p.str("approvalId")

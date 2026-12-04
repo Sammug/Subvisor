@@ -21,8 +21,12 @@ import javax.swing.JComponent
 /**
  * A read-only, soft-wrapped editor showing an [OutputModel]'s lines. [show] updates the document incrementally:
  * lines are compared by identity (the model replaces a line when it changes and only appends or drops from the
- * start), so a streaming delta re-renders one line, not the whole buffer. Follows the end while scrolled to the
- * bottom. EDT only.
+ * start), so a streaming delta re-renders one line, not the whole buffer.
+ *
+ * Follows the end while [stickToEnd]: set initially and whenever the user scrolls to the bottom, cleared when the
+ * user scrolls away. Only scrolls the user makes change it: visible-area changes during [show] and [clear] (ours:
+ * the document change, the scroll to the end) are ignored, and that scroll is not animated, so a redraw in the
+ * middle of an animation can't be mistaken for the user scrolling up. EDT only.
  */
 internal class OutputView : Disposable {
     private val document = EditorFactory.getInstance().createDocument("")
@@ -39,6 +43,16 @@ internal class OutputView : Disposable {
     /** The document's text (tests). */
     internal val text: String get() = document.text
 
+    /** The editor (tests). */
+    internal val editorForTests: EditorEx get() = editor
+
+    /** Whether new output scrolls the view to the end. */
+    internal var stickToEnd = true
+        private set
+
+    /** True while we change the document or scroll: visible-area changes then aren't the user's. */
+    private var updating = false
+
     init {
         UndoUtil.disableUndoFor(document)
         editor = EditorFactory.getInstance().createViewer(document) as EditorEx
@@ -54,18 +68,39 @@ internal class OutputView : Disposable {
             additionalColumnsCount = 0
         }
         editor.setBorder(JBUI.Borders.empty())
+        editor.scrollingModel.addVisibleAreaListener({ e ->
+            if (!updating) stickToEnd = e.newRectangle.let { it.y + it.height >= editor.contentComponent.height - editor.lineHeight }
+        }, this)
     }
 
     /** Shows a snapshot of an [OutputModel]: its [lines] and [dropped] count. */
-    fun show(lines: List<OutputLine>, dropped: Long) {
-        val follow = atBottom()
+    fun show(lines: List<OutputLine>, dropped: Long) = ours {
         write { sync(lines, dropped) }
-        if (follow) EditorUtil.scrollToTheEnd(editor)
+        if (stickToEnd) {
+            val scrolling = editor.scrollingModel
+            scrolling.disableAnimation()
+            try {
+                EditorUtil.scrollToTheEnd(editor)
+            } finally {
+                scrolling.enableAnimation()
+            }
+        }
     }
 
-    fun clear() {
+    /** Empties the view (another agent): follows the end again. */
+    fun clear() = ours {
         write { removeLines(0, shown.size) }
         shownDropped = 0
+        stickToEnd = true
+    }
+
+    private fun ours(block: () -> Unit) {
+        updating = true
+        try {
+            block()
+        } finally {
+            updating = false
+        }
     }
 
     /** Document changes: a write action, outside undo (the document has none). */
@@ -147,11 +182,6 @@ internal class OutputView : Disposable {
         return editor.markupModel.addRangeHighlighter(
             key, offset, offset + length - 1, HighlighterLayer.SYNTAX, HighlighterTargetArea.EXACT_RANGE,
         )
-    }
-
-    private fun atBottom(): Boolean {
-        val bar = editor.scrollPane.verticalScrollBar
-        return bar.value + bar.visibleAmount >= bar.maximum - editor.lineHeight
     }
 
     override fun dispose() {

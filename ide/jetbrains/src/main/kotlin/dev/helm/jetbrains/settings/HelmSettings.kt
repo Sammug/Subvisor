@@ -7,6 +7,9 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.util.xmlb.XmlSerializerUtil
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** IDE-side preferences (`helm.xml`). The daemon's own settings go through `settings.get/set`. */
 @Service(Service.Level.APP)
@@ -22,16 +25,21 @@ class HelmSettings : PersistentStateComponent<HelmSettings.State> {
         /** Model for new agents; empty = Claude Code's default. */
         var defaultModel: String = ""
 
-        /** Show terminal sessions from all projects, not just the open one. */
+        /** List agents (Helm-run and terminal sessions) from all projects, not just the open one. */
         var showAllProjects: Boolean = false
     }
 
     private var state = State()
+    private val _showAllProjects = MutableStateFlow(state.showAllProjects)
+
+    /** [showAllProjects], for views that must follow changes as they are applied. */
+    val showAllProjectsFlow: StateFlow<Boolean> = _showAllProjects.asStateFlow()
 
     override fun getState(): State = state
 
     override fun loadState(state: State) {
         XmlSerializerUtil.copyBean(state, this.state)
+        _showAllProjects.value = this.state.showAllProjects
     }
 
     var helmdPath: String
@@ -45,7 +53,10 @@ class HelmSettings : PersistentStateComponent<HelmSettings.State> {
         set(v) { state.defaultModel = v }
     var showAllProjects: Boolean
         get() = state.showAllProjects
-        set(v) { state.showAllProjects = v }
+        set(v) {
+            state.showAllProjects = v
+            _showAllProjects.value = v
+        }
 
     companion object {
         fun getInstance(): HelmSettings = service()

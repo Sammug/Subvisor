@@ -56,9 +56,25 @@ class AgentListTest {
         assertFalse(inProject(agent("a", AgentState.Idle, cwd = ""), "/work/app"))
 
         val all = listOf(agent("in", AgentState.Idle), agent("out", AgentState.Idle, cwd = "/other"), agent("gone", AgentState.Ended))
-        assertEquals(listOf("in", "gone"), visibleAgents(all, "/work/app", showAll = false, hidden = emptySet()).map { it.agentId })
-        assertEquals(setOf("in", "out", "gone"), visibleAgents(all, "/work/app", showAll = true, hidden = emptySet()).map { it.agentId }.toSet())
-        assertEquals(listOf("in"), visibleAgents(all, "/work/app", showAll = false, hidden = setOf("gone")).map { it.agentId })
+        val base = listOf("/work/app")
+        assertEquals(listOf("in", "gone"), visibleAgents(all, base, showAll = false, hidden = emptySet()).map { it.agentId })
+        assertEquals(setOf("in", "out", "gone"), visibleAgents(all, base, showAll = true, hidden = emptySet()).map { it.agentId }.toSet())
+        assertEquals(listOf("in"), visibleAgents(all, base, showAll = false, hidden = setOf("gone")).map { it.agentId })
+        // The project path as opened and its canonical form (macOS /var -> /private/var) both count.
+        val tmp = agent("tmp", AgentState.Idle, cwd = "/private/var/proj/src")
+        assertEquals(listOf("tmp"), visibleAgents(listOf(tmp), listOf("/var/proj", "/private/var/proj"), false, emptySet()).map { it.agentId })
+        assertEquals(emptyList<String>(), visibleAgents(listOf(tmp), listOf("/var/proj"), false, emptySet()).map { it.agentId })
+        // No base path (default project): everything.
+        assertEquals(listOf("tmp"), visibleAgents(listOf(tmp), emptyList(), false, emptySet()).map { it.agentId })
+    }
+
+    @Test
+    fun empty_texts() {
+        val running = dev.helm.jetbrains.rpc.ConnState.Connected(dev.helm.protocol.DaemonInfo(1, 1, "", "0"), true)
+        assertEquals("No agents yet", emptyListText(running, total = 0))
+        assertEquals("No agents in this project", emptyListText(running, total = 3))
+        assertEquals("Connecting to Helm…", emptyListText(dev.helm.jetbrains.rpc.ConnState.Connecting, total = 0))
+        assertEquals("Helm is not running", emptyListText(dev.helm.jetbrains.rpc.ConnState.Stopped, total = 0))
     }
 
     @Test

@@ -146,6 +146,14 @@ class OutputModelTest {
     }
 
     @Test
+    fun output_session_ended_without_reason() {
+        val m = OutputModel()
+        m.apply(ev(EventKind.SessionEnded, buildJsonObject { put("reason", "") }))
+        m.apply(ev(EventKind.SessionEnded, buildJsonObject { put("reason", "signalled") }))
+        assertEquals(listOf(Notice("Session ended"), Notice("Session ended (signalled)")), m.lines)
+    }
+
+    @Test
     fun resolved_labels_follow_origin() {
         assertEquals("Answered in terminal", resolvedLabel("hookDisconnected", "none", terminal = true))
         assertEquals("Timed out", resolvedLabel("hookDisconnected", "none", terminal = false))

@@ -30,7 +30,6 @@ import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
 import dev.helm.jetbrains.rpc.RpcException
 import dev.helm.jetbrains.rpc.call
-import dev.helm.jetbrains.settings.HelmAppScope
 import dev.helm.jetbrains.toolwindow.AgentActions.Action
 import dev.helm.protocol.AgentIdParams
 import dev.helm.protocol.AgentOrigin
@@ -73,8 +72,9 @@ import kotlin.time.Duration.Companion.seconds
  * The selected agent: header (title, cwd, branch/worktree), live output, a slot for approval cards (Task 5),
  * the message box and the per-agent action buttons ([AgentActions.available]).
  *
- * RPCs run on [HelmAppScope] (so an End session or Take over in flight isn't cancelled when the tool window
- * closes); the UI is only touched on the EDT, and not after [dispose].
+ * RPCs run on the project's scope ([HelmProjectScope]), so an End session or Take over in flight isn't cancelled
+ * when the tool window closes, only with the project they show dialogs for; the UI is only touched on the EDT, and
+ * not after [dispose].
  */
 internal class AgentDetailPanel(
     private val project: Project,
@@ -253,7 +253,7 @@ internal class AgentDetailPanel(
 
     private fun refresh() = render(summary, connection.state.value)
 
-    // --- Actions. Each starts on the EDT (a click) and runs its RPC on the application scope. ---
+    // --- Actions. Each starts on the EDT (a click) and runs its RPC on the project scope. ---
 
     private fun send() {
         val a = summary ?: return
@@ -269,7 +269,16 @@ internal class AgentDetailPanel(
 
     private fun stop() {
         val a = summary ?: return
-        val label = if (a.origin == AgentOrigin.Helm) "action.stop.kill" else "action.stop.soft"
+        val kill = a.origin == AgentOrigin.Helm
+        // agent.stop kills a Helm-run agent: confirm. A terminal session's soft stop is harmless.
+        if (kill) {
+            val ok = MessageDialogBuilder.okCancel(HelmBundle.message("dialog.stop.title"), HelmBundle.message("dialog.stop.message"))
+                .yesText(HelmBundle.message("dialog.stop.ok"))
+                .asWarning()
+                .ask(project)
+            if (!ok) return
+        }
+        val label = if (kill) "action.stop.kill" else "action.stop.soft"
         perform(a, label, { connection.call<AgentIdParams, AgentStateResult>("agent.stop", AgentIdParams(a.agentId)) }) {
             if (a.origin == AgentOrigin.Terminal && selected.value == a.agentId) info(HelmBundle.message("detail.softStopped"))
         }
@@ -368,7 +377,7 @@ internal class AgentDetailPanel(
     }
 
     /**
-     * Runs [call] on the application scope with [a]'s buttons disabled, then [onSuccess] or the error handling on
+     * Runs [call] on the project scope with [a]'s buttons disabled, then [onSuccess] or the error handling on
      * the EDT. [onError] returns true when it handled the error; otherwise it is shown under the message box (or as
      * a notification when another agent is shown by then).
      */
@@ -382,7 +391,7 @@ internal class AgentDetailPanel(
         if (!busy.add(a.agentId)) return
         info("")
         refresh()
-        service<HelmAppScope>().cs.launch {
+        project.service<HelmProjectScope>().cs.launch {
             val result = try {
                 Result.success(call())
             } catch (e: CancellationException) {

@@ -70,6 +70,12 @@ internal class AgentListPanel(
     private var selectedId: String? = null
     private var pendingSelect: String? = null
 
+    /** When [pendingSelect] was asked for (`System.nanoTime`); it is given up after [PENDING_SELECT_TTL]. */
+    private var pendingSince = 0L
+
+    /** The project's base path as opened and, once resolved off the EDT, its canonical form (symlinks resolved). */
+    private val bases = MutableStateFlow(listOfNotNull(project.basePath?.let { path(it)?.toString() }))
+
     val component: JComponent = JPanel(BorderLayout()).apply {
         add(banner, BorderLayout.NORTH)
         add(ScrollPaneFactory.createScrollPane(list, true), BorderLayout.CENTER)
@@ -85,11 +91,21 @@ internal class AgentListPanel(
                 tick.value++
             }
         }
+        scope.launch(Dispatchers.IO) {
+            val real = project.basePath?.let(::realPath) ?: return@launch
+            bases.value = (bases.value + real).distinct()
+        }
         scope.launch {
-            combine(connection.agents, connection.state, tick) { agents, state, _ -> agents to state }
+            combine(
+                connection.agents,
+                connection.state,
+                HelmSettings.getInstance().showAllProjectsFlow,
+                bases,
+                tick,
+            ) { agents, state, showAll, bases, _ -> View(agents, state, showAll, bases) }
                 .conflate()
-                .collect { (agents, state) ->
-                    withContext(Dispatchers.EDT) { render(agents, state) }
+                .collect { v ->
+                    withContext(Dispatchers.EDT) { render(v) }
                     // Agents change on every event (lastActivity): re-sort at most this often.
                     delay(THROTTLE)
                 }
@@ -105,6 +121,7 @@ internal class AgentListPanel(
             list.ensureIndexIsVisible(i)
         } else {
             pendingSelect = agentId
+            pendingSince = System.nanoTime()
         }
     }
 
@@ -114,16 +131,20 @@ internal class AgentListPanel(
         tick.value++
     }
 
-    private fun render(agents: Map<String, AgentSummary>, state: ConnState) {
-        connected = state is ConnState.Connected
+    private class View(
+        val agents: Map<String, AgentSummary>,
+        val state: ConnState,
+        val showAll: Boolean,
+        val bases: List<String>,
+    )
+
+    private fun render(v: View) {
+        val agents = v.agents
+        connected = v.state is ConnState.Connected
         banner.isVisible = !connected && agents.isNotEmpty()
-        list.emptyText.text = when (state) {
-            is ConnState.Connected -> HelmBundle.message("list.empty.connected")
-            ConnState.Connecting -> HelmBundle.message("status.starting")
-            ConnState.Stopped -> HelmBundle.message("list.empty.stopped")
-        }
+        list.emptyText.text = emptyListText(v.state, agents.size)
         hidden.retainAll(agents.keys)
-        val visible = visibleAgents(agents.values, project.basePath, HelmSettings.getInstance().showAllProjects, hidden)
+        val visible = visibleAgents(agents.values, v.bases, v.showAll, hidden)
         if (visible != model.items) {
             updating = true
             try {
@@ -136,7 +157,12 @@ internal class AgentListPanel(
         } else {
             list.repaint() // relative times, greyed state
         }
-        pendingSelect?.let { if (visible.any { a -> a.agentId == it }) select(it) }
+        pendingSelect?.let {
+            when {
+                visible.any { a -> a.agentId == it } -> select(it)
+                System.nanoTime() - pendingSince > PENDING_SELECT_TTL.inWholeNanoseconds -> pendingSelect = null
+            }
+        }
         selectionChanged()
     }
 
@@ -182,6 +208,7 @@ internal class AgentListPanel(
         val TICK = 15.seconds
         val THROTTLE = 250.milliseconds
         const val TITLE_MAX = 60
+        val PENDING_SELECT_TTL = 10.seconds
 
         fun stateIcon(a: AgentSummary): Icon = when {
             a.pendingApprovals > 0 || a.state == AgentState.AwaitingApproval -> AllIcons.General.Warning
@@ -227,28 +254,53 @@ internal fun inProject(a: AgentSummary, basePath: String?): Boolean {
     return listOfNotNull(a.repoRoot, a.cwd).any { p -> p.isNotEmpty() && path(p)?.startsWith(base) == true }
 }
 
+/**
+ * The agents to list, sorted: not [hidden], and in the project (under any of [bases], the project path as opened
+ * and its canonical form) unless [showAll]. Without a base path (the default project) every agent is listed.
+ */
 internal fun visibleAgents(
     agents: Collection<AgentSummary>,
-    basePath: String?,
+    bases: List<String>,
     showAll: Boolean,
     hidden: Set<String>,
-): List<AgentSummary> = sortAgents(agents.filter { it.agentId !in hidden && (showAll || inProject(it, basePath)) })
+): List<AgentSummary> = sortAgents(
+    agents.filter { a -> a.agentId !in hidden && (showAll || bases.isEmpty() || bases.any { inProject(a, it) }) },
+)
+
+/** The list's empty text: why nothing is listed. [total] counts all agents, before the project filter. */
+internal fun emptyListText(state: ConnState, total: Int): String = HelmBundle.message(
+    when (state) {
+        is ConnState.Connected -> if (total == 0) "list.empty.connected" else "list.empty.filtered"
+        ConnState.Connecting -> "list.empty.connecting"
+        ConnState.Stopped -> "list.empty.stopped"
+    },
+)
 
 /** `now`, `12s`, `3m`, `1h`, `2d`; empty when [ts] doesn't parse. */
 internal fun relativeTime(ts: String, now: Instant): String {
     val t = instantOrNull(ts) ?: return ""
     val s = Duration.between(t, now).seconds
+    // Plain strings, not MessageFormat numbers: no locale grouping.
     return when {
-        s < 5 -> "now"
-        s < 60 -> "${s}s"
-        s < 3600 -> "${s / 60}m"
-        s < 86400 -> "${s / 3600}h"
-        else -> "${s / 86400}d"
+        s < 5 -> HelmBundle.message("time.now")
+        s < 60 -> HelmBundle.message("time.seconds", s.toString())
+        s < 3600 -> HelmBundle.message("time.minutes", (s / 60).toString())
+        s < 86400 -> HelmBundle.message("time.hours", (s / 3600).toString())
+        else -> HelmBundle.message("time.days", (s / 86400).toString())
     }
 }
 
 private fun path(s: String): Path? = try {
     Path.of(s).normalize()
+} catch (_: InvalidPathException) {
+    null
+}
+
+/** [p] with symlinks resolved (I/O: not on the EDT), or null when it doesn't exist. */
+private fun realPath(p: String): String? = try {
+    Path.of(p).toRealPath().toString()
+} catch (_: java.io.IOException) {
+    null
 } catch (_: InvalidPathException) {
     null
 }

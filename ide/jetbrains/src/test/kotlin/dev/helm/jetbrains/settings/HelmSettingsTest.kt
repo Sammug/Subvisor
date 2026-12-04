@@ -31,4 +31,16 @@ class HelmSettingsTest {
         assertEquals("opus", b.defaultModel)
         assertEquals(true, b.showAllProjects)
     }
+
+    @Test
+    fun show_all_projects_publishes_changes() {
+        val s = HelmSettings()
+        assertEquals(false, s.showAllProjectsFlow.value)
+        s.showAllProjects = true
+        assertEquals(true, s.showAllProjectsFlow.value)
+
+        val loaded = HelmSettings.State().apply { showAllProjects = false }
+        s.loadState(loaded)
+        assertEquals(false, s.showAllProjectsFlow.value)
+    }
 }

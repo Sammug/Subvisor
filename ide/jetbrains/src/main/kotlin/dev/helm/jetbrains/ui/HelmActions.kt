@@ -13,6 +13,7 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.daemon.DaemonLauncher
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
 
 internal fun notifyStartFailed(project: Project?, message: String) {
     NotificationGroupManager.getInstance().getNotificationGroup("Helm")
@@ -44,15 +45,15 @@ class StopHelmAction : HelmAction() {
     override fun actionPerformed(e: AnActionEvent) = service<DaemonLauncher>().stopInBackground()
 }
 
-/** Shows the Helm tool window ([dev.helm.jetbrains.toolwindow.HelmToolWindowFactory]). */
+/** Shows the Helm tool window ([HelmToolWindowFactory]). */
 class OpenHelmAction : HelmAction() {
     override fun update(e: AnActionEvent) {
         e.presentation.isEnabled = e.project != null &&
-            ToolWindowManager.getInstance(e.project!!).getToolWindow("Helm") != null
+            ToolWindowManager.getInstance(e.project!!).getToolWindow(HelmToolWindowFactory.ID) != null
     }
 
     override fun actionPerformed(e: AnActionEvent) {
-        e.project?.let { ToolWindowManager.getInstance(it).getToolWindow("Helm")?.activate(null) }
+        e.project?.let { ToolWindowManager.getInstance(it).getToolWindow(HelmToolWindowFactory.ID)?.activate(null) }
     }
 }
 
