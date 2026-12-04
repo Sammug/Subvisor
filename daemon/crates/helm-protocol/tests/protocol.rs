@@ -1,19 +1,68 @@
-use helm_protocol::{Event, protocol_dir, render, schemas};
+use helm_protocol::{Event, SCHEMA_FILE, protocol_dir, render, schema};
 
-/// Fails when the committed schemas differ from the Rust types (schema drift).
+/// Fails when the committed schema differs from the Rust types (schema drift).
 #[test]
 fn committed_schemas_match_rust_types() {
     let dir = protocol_dir().join("schemas");
-    for (name, schema) in schemas() {
-        let path = dir.join(format!("{name}.schema.json"));
-        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
-        assert_eq!(
-            on_disk,
-            render(&schema).unwrap(),
-            "{} is stale — run `cargo run -p helm-protocol --bin export-schema`",
-            path.display()
-        );
+    let path = dir.join(SCHEMA_FILE);
+    let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(
+        on_disk,
+        render(&schema()).unwrap(),
+        "{} is stale — run `cargo run -p helm-protocol --bin export-schema`",
+        path.display()
+    );
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".schema.json"))
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [SCHEMA_FILE],
+        "stale schema files — run `cargo run -p helm-protocol --bin export-schema`"
+    );
+}
+
+/// Every type is a named `$defs` entry, and no definition is inlined into
+/// another (that would make the code generators emit structural copies).
+#[test]
+fn bundle_defines_each_type_once_by_rust_name() {
+    let schema = schema();
+    let defs = schema.get("$defs").and_then(|d| d.as_object()).unwrap();
+    for name in [
+        "Event",
+        "AgentSummary",
+        "AgentsListResult",
+        "Usage",
+        "DispatchParams",
+        "DispatchContext",
+        "Selection",
+        "Diagnostic",
+        "Approval",
+        "ApprovalsListResult",
+        "ApprovalRequestedPayload",
+        "RpcResponse",
+        "RpcError",
+    ] {
+        assert!(defs.contains_key(name), "missing $defs/{name}");
     }
+    // Nested types are references, not copies.
+    assert_eq!(
+        defs["AgentsListResult"]["properties"]["agents"]["items"]["$ref"],
+        "#/$defs/AgentSummary"
+    );
+    assert_eq!(
+        defs["DispatchContext"]["properties"]["selection"]["anyOf"][0]["$ref"],
+        "#/$defs/Selection"
+    );
+    let rendered = render(&schema).unwrap();
+    assert_eq!(
+        rendered.matches("\"$defs\"").count(),
+        1,
+        "nested $defs found"
+    );
 }
 
 /// Golden fixtures must round-trip losslessly.

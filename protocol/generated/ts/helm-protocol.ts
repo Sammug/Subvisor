@@ -3,7 +3,7 @@
 /**
  * Params for `agent.stop`, `agent.endSession` and `agent.finish`.
  */
-export interface AgentIDParams {
+export interface AgentIdParams {
     agentId: string;
     [property: string]: unknown;
 }
@@ -25,6 +25,12 @@ export interface AgentStateResult {
  */
 export type AgentState = "created" | "running" | "awaitingApproval" | "paused" | "completed" | "failed" | "killed" | "idle" | "ended";
 
+export interface AgentsListResult {
+    agents:  AgentSummary[];
+    lastSeq: number;
+    [property: string]: unknown;
+}
+
 export interface AgentSummary {
     agentId: string;
     branch?: null | string;
@@ -41,7 +47,7 @@ export interface AgentSummary {
     sessionId?:       null | string;
     state:            AgentState;
     title:            string;
-    usage?:           null | AgentSummarySchema;
+    usage?:           null | Usage;
     worktreePath?:    null | string;
     [property: string]: unknown;
 }
@@ -54,45 +60,7 @@ export type AgentOrigin = "helm" | "terminal";
 /**
  * Token and cost accounting attached to an event.
  */
-export interface AgentSummarySchema {
-    cacheTok: number;
-    inTok:    number;
-    outTok:   number;
-    usd:      number;
-    [property: string]: unknown;
-}
-
-export interface AgentsListResult {
-    agents:  AgentElement[];
-    lastSeq: number;
-    [property: string]: unknown;
-}
-
-export interface AgentElement {
-    agentId: string;
-    branch?: null | string;
-    cwd:     string;
-    hasPid:  boolean;
-    /**
-     * RFC 3339 UTC timestamp.
-     */
-    lastActivity:     string;
-    origin:           AgentOrigin;
-    pendingApprovals: number;
-    queuedMessages:   number;
-    repoRoot?:        null | string;
-    sessionId?:       null | string;
-    state:            AgentState;
-    title:            string;
-    usage?:           null | UsageObject;
-    worktreePath?:    null | string;
-    [property: string]: unknown;
-}
-
-/**
- * Token and cost accounting attached to an event.
- */
-export interface UsageObject {
+export interface Usage {
     cacheTok: number;
     inTok:    number;
     outTok:   number;
@@ -145,26 +113,12 @@ export interface ApprovalRespondParams {
     [property: string]: unknown;
 }
 
-export interface Approval {
-    agentId:    string;
-    approvalId: string;
-    filePath?:  null | string;
-    origin:     AgentOrigin;
-    /**
-     * RFC 3339 UTC timestamp.
-     */
-    requestedAt: string;
-    toolInput:   unknown;
-    toolName:    string;
-    [property: string]: unknown;
-}
-
 export interface ApprovalsListResult {
-    approvals: ApprovalsListResultSchema[];
+    approvals: Approval[];
     [property: string]: unknown;
 }
 
-export interface ApprovalsListResultSchema {
+export interface Approval {
     agentId:    string;
     approvalId: string;
     filePath?:  null | string;
@@ -189,30 +143,8 @@ export interface DaemonInfo {
     [property: string]: unknown;
 }
 
-export interface DispatchContext {
-    branch?:      null | string;
-    diagnostics?: DiagnosticElement[];
-    file?:        null | string;
-    selection?:   null | SelectionObject;
-    [property: string]: unknown;
-}
-
-export interface DiagnosticElement {
-    line:     number;
-    message:  string;
-    severity: string;
-    [property: string]: unknown;
-}
-
-export interface SelectionObject {
-    endLine:   number;
-    startLine: number;
-    text:      string;
-    [property: string]: unknown;
-}
-
 export interface DispatchParams {
-    context?:                null | ContextObject;
+    context?:                null | DispatchContext;
     cwd:                     string;
     finishAfterFirstResult?: boolean;
     model?:                  null | string;
@@ -223,22 +155,22 @@ export interface DispatchParams {
     [property: string]: unknown;
 }
 
-export interface ContextObject {
+export interface DispatchContext {
     branch?:      null | string;
-    diagnostics?: DiagnosticObject[];
+    diagnostics?: Diagnostic[];
     file?:        null | string;
-    selection?:   null | ContextSelection;
+    selection?:   null | Selection;
     [property: string]: unknown;
 }
 
-export interface DiagnosticObject {
+export interface Diagnostic {
     line:     number;
     message:  string;
     severity: string;
     [property: string]: unknown;
 }
 
-export interface ContextSelection {
+export interface Selection {
     endLine:   number;
     startLine: number;
     text:      string;
@@ -263,7 +195,7 @@ export interface ErrorPayload {
  */
 export interface Event {
     agentId:  string;
-    kind:     Kind;
+    kind:     EventKind;
     model?:   null | string;
     payload?: unknown;
     provider: string;
@@ -273,23 +205,12 @@ export interface Event {
      * RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.
      */
     ts:     string;
-    usage?: null | EventSchema;
+    usage?: null | Usage;
     v:      number;
     [property: string]: unknown;
 }
 
-export type Kind = "session.started" | "message.delta" | "reasoning.delta" | "tool_call.requested" | "tool_call.approved" | "tool_call.denied" | "tool_call.completed" | "file_edit.proposed" | "usage" | "state" | "error" | "approval.requested" | "approval.resolved" | "message.user" | "message.injected" | "turn.completed" | "session.ended";
-
-/**
- * Token and cost accounting attached to an event.
- */
-export interface EventSchema {
-    cacheTok: number;
-    inTok:    number;
-    outTok:   number;
-    usd:      number;
-    [property: string]: unknown;
-}
+export type EventKind = "session.started" | "message.delta" | "reasoning.delta" | "tool_call.requested" | "tool_call.approved" | "tool_call.denied" | "tool_call.completed" | "file_edit.proposed" | "usage" | "state" | "error" | "approval.requested" | "approval.resolved" | "message.user" | "message.injected" | "turn.completed" | "session.ended";
 
 export interface HelloParams {
     approvals?: boolean;
@@ -348,14 +269,14 @@ export interface MessagePayload {
     [property: string]: unknown;
 }
 
-export interface RPCNotification {
+export interface RpcNotification {
     jsonrpc: string;
     method:  string;
     params:  unknown;
     [property: string]: unknown;
 }
 
-export interface RPCRequest {
+export interface RpcRequest {
     /**
      * JSON-RPC id: a number or a string (any JSON value in the schema for codegen).
      */
@@ -369,8 +290,8 @@ export interface RPCRequest {
 /**
  * Response envelope. `id` is always emitted (`null` when the request id is unknown).
  */
-export interface RPCResponse {
-    error?: null | RPCResponseSchema;
+export interface RpcResponse {
+    error?: null | RpcError;
     /**
      * JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen).
      */
@@ -380,7 +301,7 @@ export interface RPCResponse {
     [property: string]: unknown;
 }
 
-export interface RPCResponseSchema {
+export interface RpcError {
     code:    number;
     data?:   unknown;
     message: string;

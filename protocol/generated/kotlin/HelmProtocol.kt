@@ -3,25 +3,27 @@
 // To parse the JSON, install kotlin's serialization plugin and do:
 //
 // val json                     = Json { allowStructuredMapKeys = true }
-// val agentIDParams            = json.parse(AgentIDParams.serializer(), jsonString)
+// val agentIdParams            = json.parse(AgentIdParams.serializer(), jsonString)
 // val agentOrigin              = json.parse(AgentOrigin.serializer(), jsonString)
-// val agentStateResult         = json.parse(AgentStateResult.serializer(), jsonString)
 // val agentState               = json.parse(AgentState.serializer(), jsonString)
+// val agentStateResult         = json.parse(AgentStateResult.serializer(), jsonString)
 // val agentSummary             = json.parse(AgentSummary.serializer(), jsonString)
 // val agentsListResult         = json.parse(AgentsListResult.serializer(), jsonString)
+// val approval                 = json.parse(Approval.serializer(), jsonString)
 // val approvalDecision         = json.parse(ApprovalDecision.serializer(), jsonString)
 // val approvalRequestedPayload = json.parse(ApprovalRequestedPayload.serializer(), jsonString)
 // val approvalResolvedPayload  = json.parse(ApprovalResolvedPayload.serializer(), jsonString)
 // val approvalResolver         = json.parse(ApprovalResolver.serializer(), jsonString)
 // val approvalRespondParams    = json.parse(ApprovalRespondParams.serializer(), jsonString)
-// val approval                 = json.parse(Approval.serializer(), jsonString)
 // val approvalsListResult      = json.parse(ApprovalsListResult.serializer(), jsonString)
 // val daemonInfo               = json.parse(DaemonInfo.serializer(), jsonString)
+// val diagnostic               = json.parse(Diagnostic.serializer(), jsonString)
 // val dispatchContext          = json.parse(DispatchContext.serializer(), jsonString)
 // val dispatchParams           = json.parse(DispatchParams.serializer(), jsonString)
 // val dispatchResult           = json.parse(DispatchResult.serializer(), jsonString)
 // val errorPayload             = json.parse(ErrorPayload.serializer(), jsonString)
 // val event                    = json.parse(Event.serializer(), jsonString)
+// val eventKind                = json.parse(EventKind.serializer(), jsonString)
 // val helloParams              = json.parse(HelloParams.serializer(), jsonString)
 // val helloResult              = json.parse(HelloResult.serializer(), jsonString)
 // val hookReportParams         = json.parse(HookReportParams.serializer(), jsonString)
@@ -32,9 +34,12 @@
 // val killParams               = json.parse(KillParams.serializer(), jsonString)
 // val killResult               = json.parse(KillResult.serializer(), jsonString)
 // val messagePayload           = json.parse(MessagePayload.serializer(), jsonString)
-// val rPCNotification          = json.parse(RPCNotification.serializer(), jsonString)
-// val rPCRequest               = json.parse(RPCRequest.serializer(), jsonString)
-// val rPCResponse              = json.parse(RPCResponse.serializer(), jsonString)
+// val risk                     = json.parse(Risk.serializer(), jsonString)
+// val rpcError                 = json.parse(RpcError.serializer(), jsonString)
+// val rpcNotification          = json.parse(RpcNotification.serializer(), jsonString)
+// val rpcRequest               = json.parse(RpcRequest.serializer(), jsonString)
+// val rpcResponse              = json.parse(RpcResponse.serializer(), jsonString)
+// val selection                = json.parse(Selection.serializer(), jsonString)
 // val sessionEndedPayload      = json.parse(SessionEndedPayload.serializer(), jsonString)
 // val sessionStartedPayload    = json.parse(SessionStartedPayload.serializer(), jsonString)
 // val settings                 = json.parse(Settings.serializer(), jsonString)
@@ -46,6 +51,7 @@
 // val toolCallPayload          = json.parse(ToolCallPayload.serializer(), jsonString)
 // val toolResultPayload        = json.parse(ToolResultPayload.serializer(), jsonString)
 // val turnCompletedPayload     = json.parse(TurnCompletedPayload.serializer(), jsonString)
+// val usage                    = json.parse(Usage.serializer(), jsonString)
 // val worktreeRemoveParams     = json.parse(WorktreeRemoveParams.serializer(), jsonString)
 
 package dev.helm.protocol
@@ -59,9 +65,8 @@ import kotlinx.serialization.encoding.*
  * Params for `agent.stop`, `agent.endSession` and `agent.finish`.
  */
 @Serializable
-data class AgentIDParams (
-    @SerialName("agentId")
-    val agentID: String
+data class AgentIdParams (
+    val agentId: String
 )
 
 /**
@@ -93,15 +98,17 @@ enum class AgentState(val value: String) {
 }
 
 @Serializable
-data class AgentSummary (
-    @SerialName("agentId")
-    val agentID: String,
+data class AgentsListResult (
+    val agents: List<AgentSummary>,
+    val lastSeq: Long
+)
 
+@Serializable
+data class AgentSummary (
+    val agentId: String,
     val branch: String? = null,
     val cwd: String,
-
-    @SerialName("hasPid")
-    val hasPID: Boolean,
+    val hasPid: Boolean,
 
     /**
      * RFC 3339 UTC timestamp.
@@ -112,13 +119,10 @@ data class AgentSummary (
     val pendingApprovals: Long,
     val queuedMessages: Long,
     val repoRoot: String? = null,
-
-    @SerialName("sessionId")
-    val sessionID: String? = null,
-
+    val sessionId: String? = null,
     val state: AgentState,
     val title: String,
-    val usage: AgentSummarySchema? = null,
+    val usage: Usage? = null,
     val worktreePath: String? = null
 )
 
@@ -135,54 +139,7 @@ enum class AgentOrigin(val value: String) {
  * Token and cost accounting attached to an event.
  */
 @Serializable
-data class AgentSummarySchema (
-    val cacheTok: Long,
-    val inTok: Long,
-    val outTok: Long,
-    val usd: Double
-)
-
-@Serializable
-data class AgentsListResult (
-    val agents: List<AgentElement>,
-    val lastSeq: Long
-)
-
-@Serializable
-data class AgentElement (
-    @SerialName("agentId")
-    val agentID: String,
-
-    val branch: String? = null,
-    val cwd: String,
-
-    @SerialName("hasPid")
-    val hasPID: Boolean,
-
-    /**
-     * RFC 3339 UTC timestamp.
-     */
-    val lastActivity: String,
-
-    val origin: AgentOrigin,
-    val pendingApprovals: Long,
-    val queuedMessages: Long,
-    val repoRoot: String? = null,
-
-    @SerialName("sessionId")
-    val sessionID: String? = null,
-
-    val state: AgentState,
-    val title: String,
-    val usage: UsageClass? = null,
-    val worktreePath: String? = null
-)
-
-/**
- * Token and cost accounting attached to an event.
- */
-@Serializable
-data class UsageClass (
+data class Usage (
     val cacheTok: Long,
     val inTok: Long,
     val outTok: Long,
@@ -196,12 +153,8 @@ data class UsageClass (
  */
 @Serializable
 data class ApprovalRequestedPayload (
-    @SerialName("agentId")
-    val agentID: String,
-
-    @SerialName("approvalId")
-    val approvalID: String,
-
+    val agentId: String,
+    val approvalId: String,
     val filePath: String? = null,
     val origin: AgentOrigin,
 
@@ -216,9 +169,7 @@ data class ApprovalRequestedPayload (
 
 @Serializable
 data class ApprovalResolvedPayload (
-    @SerialName("approvalId")
-    val approvalID: String,
-
+    val approvalId: String,
     val by: ApprovalResolver,
     val decision: ApprovalDecision,
     val message: String? = null
@@ -249,46 +200,20 @@ enum class ApprovalDecision(val value: String) {
  */
 @Serializable
 data class ApprovalRespondParams (
-    @SerialName("approvalId")
-    val approvalID: String,
-
+    val approvalId: String,
     val decision: ApprovalDecision,
     val message: String? = null
 )
 
 @Serializable
-data class Approval (
-    @SerialName("agentId")
-    val agentID: String,
-
-    @SerialName("approvalId")
-    val approvalID: String,
-
-    val filePath: String? = null,
-    val origin: AgentOrigin,
-
-    /**
-     * RFC 3339 UTC timestamp.
-     */
-    val requestedAt: String,
-
-    val toolInput: JsonElement?,
-    val toolName: String
-)
-
-@Serializable
 data class ApprovalsListResult (
-    val approvals: List<ApprovalsListResultSchema>
+    val approvals: List<Approval>
 )
 
 @Serializable
-data class ApprovalsListResultSchema (
-    @SerialName("agentId")
-    val agentID: String,
-
-    @SerialName("approvalId")
-    val approvalID: String,
-
+data class Approval (
+    val agentId: String,
+    val approvalId: String,
     val filePath: String? = null,
     val origin: AgentOrigin,
 
@@ -313,59 +238,34 @@ data class DaemonInfo (
 )
 
 @Serializable
-data class DispatchContext (
-    val branch: String? = null,
-    val diagnostics: List<DiagnosticElement>? = null,
-    val file: String? = null,
-    val selection: SelectionClass? = null
-)
-
-@Serializable
-data class DiagnosticElement (
-    val line: Long,
-    val message: String,
-    val severity: String
-)
-
-@Serializable
-data class SelectionClass (
-    val endLine: Long,
-    val startLine: Long,
-    val text: String
-)
-
-@Serializable
 data class DispatchParams (
-    val context: ContextClass? = null,
+    val context: DispatchContext? = null,
     val cwd: String,
     val finishAfterFirstResult: Boolean? = null,
     val model: String? = null,
     val prompt: String,
     val provider: String? = null,
-
-    @SerialName("resumeSessionId")
-    val resumeSessionID: String? = null,
-
+    val resumeSessionId: String? = null,
     val worktree: Boolean? = null
 )
 
 @Serializable
-data class ContextClass (
+data class DispatchContext (
     val branch: String? = null,
-    val diagnostics: List<DiagnosticClass>? = null,
+    val diagnostics: List<Diagnostic>? = null,
     val file: String? = null,
-    val selection: ContextSelection? = null
+    val selection: Selection? = null
 )
 
 @Serializable
-data class DiagnosticClass (
+data class Diagnostic (
     val line: Long,
     val message: String,
     val severity: String
 )
 
 @Serializable
-data class ContextSelection (
+data class Selection (
     val endLine: Long,
     val startLine: Long,
     val text: String
@@ -373,11 +273,8 @@ data class ContextSelection (
 
 @Serializable
 data class DispatchResult (
-    @SerialName("agentId")
-    val agentID: String,
-
-    @SerialName("taskId")
-    val taskID: String
+    val agentId: String,
+    val taskId: String
 )
 
 @Serializable
@@ -392,29 +289,25 @@ data class ErrorPayload (
  */
 @Serializable
 data class Event (
-    @SerialName("agentId")
-    val agentID: String,
-
-    val kind: Kind,
+    val agentId: String,
+    val kind: EventKind,
     val model: String? = null,
     val payload: JsonElement? = null,
     val provider: String,
     val seq: Long,
-
-    @SerialName("taskId")
-    val taskID: String? = null,
+    val taskId: String? = null,
 
     /**
      * RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.
      */
     val ts: String,
 
-    val usage: EventSchema? = null,
+    val usage: Usage? = null,
     val v: Long
 )
 
 @Serializable
-enum class Kind(val value: String) {
+enum class EventKind(val value: String) {
     @SerialName("approval.requested") ApprovalRequested("approval.requested"),
     @SerialName("approval.resolved") ApprovalResolved("approval.resolved"),
     @SerialName("error") Error("error"),
@@ -434,17 +327,6 @@ enum class Kind(val value: String) {
     @SerialName("usage") Usage("usage");
 }
 
-/**
- * Token and cost accounting attached to an event.
- */
-@Serializable
-data class EventSchema (
-    val cacheTok: Long,
-    val inTok: Long,
-    val outTok: Long,
-    val usd: Double
-)
-
 @Serializable
 data class HelloParams (
     val approvals: Boolean? = null,
@@ -460,14 +342,9 @@ data class HelloResult (
 
 @Serializable
 data class HookReportParams (
-    @SerialName("claudePid")
-    val claudePID: Long? = null,
-
+    val claudePid: Long? = null,
     val event: String,
-
-    @SerialName("helmAgentId")
-    val helmAgentID: String? = null,
-
+    val helmAgentId: String? = null,
     val payload: JsonElement?
 )
 
@@ -478,9 +355,7 @@ data class HookReportResult (
 
 @Serializable
 data class InjectParams (
-    @SerialName("agentId")
-    val agentID: String,
-
+    val agentId: String,
     val text: String
 )
 
@@ -497,8 +372,7 @@ enum class InjectDelivery(val value: String) {
 
 @Serializable
 data class KillParams (
-    @SerialName("agentId")
-    val agentID: String
+    val agentId: String
 )
 
 @Serializable
@@ -515,14 +389,14 @@ data class MessagePayload (
 )
 
 @Serializable
-data class RPCNotification (
+data class RpcNotification (
     val jsonrpc: String,
     val method: String,
     val params: JsonElement?
 )
 
 @Serializable
-data class RPCRequest (
+data class RpcRequest (
     /**
      * JSON-RPC id: a number or a string (any JSON value in the schema for codegen).
      */
@@ -537,8 +411,8 @@ data class RPCRequest (
  * Response envelope. `id` is always emitted (`null` when the request id is unknown).
  */
 @Serializable
-data class RPCResponse (
-    val error: RPCResponseSchema? = null,
+data class RpcResponse (
+    val error: RpcError? = null,
 
     /**
      * JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen).
@@ -550,7 +424,7 @@ data class RPCResponse (
 )
 
 @Serializable
-data class RPCResponseSchema (
+data class RpcError (
     val code: Long,
     val data: JsonElement? = null,
     val message: String
@@ -569,10 +443,7 @@ data class SessionStartedPayload (
     val model: String? = null,
     val origin: AgentOrigin? = null,
     val pid: Long? = null,
-
-    @SerialName("sessionId")
-    val sessionID: String,
-
+    val sessionId: String,
     val tools: List<String>,
     val transcriptPath: String? = null
 )
@@ -603,23 +474,18 @@ data class StatePayload (
 @Serializable
 data class SubscribeParams (
     val afterSeq: Long? = null,
-
-    @SerialName("agentId")
-    val agentID: String? = null
+    val agentId: String? = null
 )
 
 @Serializable
 data class TakeOverParams (
-    @SerialName("agentId")
-    val agentID: String,
-
+    val agentId: String,
     val message: String? = null
 )
 
 @Serializable
 data class TakeOverResult (
-    @SerialName("newAgentId")
-    val newAgentID: String
+    val newAgentId: String
 )
 
 /**
@@ -633,10 +499,7 @@ data class TextDeltaPayload (
 @Serializable
 data class ToolCallPayload (
     val args: JsonElement?,
-
-    @SerialName("callId")
-    val callID: String,
-
+    val callId: String,
     val risk: Risk,
     val tool: String
 )
@@ -653,9 +516,7 @@ enum class Risk(val value: String) {
  */
 @Serializable
 data class ToolResultPayload (
-    @SerialName("callId")
-    val callID: String,
-
+    val callId: String,
     val ok: Boolean,
     val output: String,
     val tool: String
@@ -672,8 +533,6 @@ data class TurnCompletedPayload (
  */
 @Serializable
 data class WorktreeRemoveParams (
-    @SerialName("agentId")
-    val agentID: String,
-
+    val agentId: String,
     val force: Boolean? = null
 )

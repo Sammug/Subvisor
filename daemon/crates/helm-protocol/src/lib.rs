@@ -8,11 +8,11 @@
 pub mod payloads;
 pub mod rpc;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use schemars::{JsonSchema, Schema, schema_for};
+use schemars::generate::SchemaSettings;
+use schemars::{JsonSchema, Schema, json_schema};
 use serde::{Deserialize, Serialize};
 
 pub use payloads::*;
@@ -145,66 +145,81 @@ pub struct DaemonInfo {
     pub version: String,
 }
 
-/// All exported schemas, keyed by output file stem.
-pub fn schemas() -> BTreeMap<&'static str, Schema> {
-    BTreeMap::from([
-        ("event", schema_for!(Event)),
-        ("agent-state", schema_for!(AgentState)),
-        ("daemon-info", schema_for!(DaemonInfo)),
-        ("rpc-request", schema_for!(RpcRequest)),
-        ("rpc-response", schema_for!(RpcResponse)),
-        ("rpc-notification", schema_for!(RpcNotification)),
-        ("hello-params", schema_for!(HelloParams)),
-        ("hello-result", schema_for!(HelloResult)),
-        ("dispatch-params", schema_for!(DispatchParams)),
-        ("dispatch-result", schema_for!(DispatchResult)),
-        ("kill-params", schema_for!(KillParams)),
-        ("kill-result", schema_for!(KillResult)),
-        ("subscribe-params", schema_for!(SubscribeParams)),
-        ("state-payload", schema_for!(StatePayload)),
-        ("text-delta-payload", schema_for!(TextDeltaPayload)),
-        (
-            "session-started-payload",
-            schema_for!(SessionStartedPayload),
-        ),
-        ("tool-call-payload", schema_for!(ToolCallPayload)),
-        ("tool-result-payload", schema_for!(ToolResultPayload)),
-        ("error-payload", schema_for!(ErrorPayload)),
-        ("agent-origin", schema_for!(AgentOrigin)),
-        ("approval-decision", schema_for!(ApprovalDecision)),
-        ("approval-resolver", schema_for!(ApprovalResolver)),
-        ("inject-delivery", schema_for!(InjectDelivery)),
-        (
-            "approval-requested-payload",
-            schema_for!(ApprovalRequestedPayload),
-        ),
-        (
-            "approval-resolved-payload",
-            schema_for!(ApprovalResolvedPayload),
-        ),
-        ("message-payload", schema_for!(MessagePayload)),
-        ("turn-completed-payload", schema_for!(TurnCompletedPayload)),
-        ("session-ended-payload", schema_for!(SessionEndedPayload)),
-        ("dispatch-context", schema_for!(DispatchContext)),
-        ("agent-summary", schema_for!(AgentSummary)),
-        ("agents-list-result", schema_for!(AgentsListResult)),
-        ("approval", schema_for!(Approval)),
-        ("approvals-list-result", schema_for!(ApprovalsListResult)),
-        ("inject-params", schema_for!(InjectParams)),
-        ("inject-result", schema_for!(InjectResult)),
-        ("agent-id-params", schema_for!(AgentIdParams)),
-        ("agent-state-result", schema_for!(AgentStateResult)),
-        ("take-over-params", schema_for!(TakeOverParams)),
-        ("take-over-result", schema_for!(TakeOverResult)),
-        (
-            "approval-respond-params",
-            schema_for!(ApprovalRespondParams),
-        ),
-        ("worktree-remove-params", schema_for!(WorktreeRemoveParams)),
-        ("hook-report-params", schema_for!(HookReportParams)),
-        ("hook-report-result", schema_for!(HookReportResult)),
-        ("settings", schema_for!(Settings)),
-    ])
+/// File name of the bundled schema in `protocol/schemas/`.
+pub const SCHEMA_FILE: &str = "helm-protocol.schema.json";
+
+/// Every exported type, as one JSON Schema bundle: each type is a `$defs` entry
+/// named after the Rust type, and types that use another type `$ref` it.
+///
+/// One bundle (rather than one file per type, each with its own copy of the
+/// types it uses) lets the code generators emit exactly one type per Rust type.
+pub fn schema() -> Schema {
+    let mut generator = SchemaSettings::default().into_generator();
+    macro_rules! export {
+        ($($ty:ty),* $(,)?) => { $( generator.subschema_for::<$ty>(); )* };
+    }
+    export!(
+        Event,
+        EventKind,
+        Usage,
+        AgentState,
+        AgentOrigin,
+        DaemonInfo,
+        // JSON-RPC envelope and method params/results.
+        RpcRequest,
+        RpcResponse,
+        RpcError,
+        RpcNotification,
+        HelloParams,
+        HelloResult,
+        DispatchParams,
+        DispatchContext,
+        Selection,
+        Diagnostic,
+        DispatchResult,
+        KillParams,
+        KillResult,
+        SubscribeParams,
+        AgentSummary,
+        AgentsListResult,
+        Approval,
+        ApprovalsListResult,
+        InjectDelivery,
+        InjectParams,
+        InjectResult,
+        AgentIdParams,
+        AgentStateResult,
+        TakeOverParams,
+        TakeOverResult,
+        ApprovalRespondParams,
+        WorktreeRemoveParams,
+        HookReportParams,
+        HookReportResult,
+        Settings,
+        // Event payloads.
+        StatePayload,
+        TextDeltaPayload,
+        SessionStartedPayload,
+        Risk,
+        ToolCallPayload,
+        ToolResultPayload,
+        ErrorPayload,
+        ApprovalRequestedPayload,
+        ApprovalDecision,
+        ApprovalResolver,
+        ApprovalResolvedPayload,
+        MessagePayload,
+        TurnCompletedPayload,
+        SessionEndedPayload,
+    );
+    let meta_schema = generator.settings().meta_schema.clone();
+    let definitions = generator.take_definitions(true);
+    json_schema!({
+        "$schema": meta_schema,
+        "title": "HelmProtocol",
+        "description": "Helm wire protocol. Every type is a `$defs` entry; generate code from `#/$defs/<Name>`.",
+        "$defs": definitions,
+    })
 }
 
 /// `<repo>/protocol`, resolved from this crate's location.
