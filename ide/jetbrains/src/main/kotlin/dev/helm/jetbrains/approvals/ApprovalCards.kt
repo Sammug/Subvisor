@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.time.format.DateTimeParseException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -39,11 +40,17 @@ sealed interface CardStatus {
     /** The daemon said `APPROVAL_NOT_FOUND` (e.g. it restarted). Shown briefly. */
     data object NoLongerPending : CardStatus
 
-    data class Failed(val reason: String) : CardStatus
+    /** [attempt] counts this card's failures, so two failures in a row never compare equal (and are both rendered). */
+    data class Failed(val reason: String, val attempt: Int = 1) : CardStatus
 }
 
-data class CardModel(val approval: Approval, val status: CardStatus) {
+/**
+ * A card. [inputReady]: the approval's raw input has arrived from `approvals.list` (or the gate expired); until then
+ * the card shows the redacted event copy and cannot be approved (it can be rejected).
+ */
+data class CardModel(val approval: Approval, val status: CardStatus, val inputReady: Boolean = true) {
     val actionable: Boolean get() = status == CardStatus.Pending || status is CardStatus.Failed
+    val canApprove: Boolean get() = actionable && inputReady
 }
 
 enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, Failed }
@@ -61,13 +68,25 @@ enum class RespondOutcome { Sent, Ignored, AlreadyAnswered, NoLongerPending, Fai
 class ApprovalCards internal constructor(
     private val scope: CoroutineScope,
     private val approvals: StateFlow<Map<String, Approval>>,
+    /** `HelmConnection.redactedApprovals`. */
+    private val redacted: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
     private val linger: Duration = DEFAULT_LINGER,
+    /** How long Approve waits for the raw input before allowing it anyway. */
+    private val inputGate: Duration = DEFAULT_INPUT_GATE,
     private val send: suspend (ApprovalRespondParams) -> Unit,
 ) {
     /** Used by the platform. */
-    constructor(scope: CoroutineScope) : this(scope, service<HelmConnection>().approvals, DEFAULT_LINGER, { p ->
-        service<HelmConnection>().call<ApprovalRespondParams, JsonObject>("approval.respond", p)
-    })
+    constructor(scope: CoroutineScope) : this(
+        scope,
+        service<HelmConnection>().approvals,
+        service<HelmConnection>().redactedApprovals,
+        DEFAULT_LINGER,
+        DEFAULT_INPUT_GATE,
+        { p -> service<HelmConnection>().call<ApprovalRespondParams, JsonObject>("approval.respond", p) },
+    )
+
+    /** Redacted approvals whose [inputGate] has passed since they appeared (bounded). */
+    private val gateExpired = MutableStateFlow<Set<String>>(emptySet())
 
     /**
      * Status overrides by approval id: anything but [CardStatus.Pending], or [Local.Dismissed]. Never removed once the
@@ -85,11 +104,12 @@ class ApprovalCards internal constructor(
     }
 
     /** The cards, oldest request first. */
-    val cards: StateFlow<List<CardModel>> = combine(approvals, local) { pending, overrides ->
+    val cards: StateFlow<List<CardModel>> = combine(approvals, local, redacted, gateExpired) { pending, overrides, _, _ ->
         val shown = pending.values.mapNotNull { a ->
+            val ready = inputReady(a.approvalId)
             when (val o = overrides[a.approvalId]) {
-                null -> CardModel(a, CardStatus.Pending)
-                is Local.Shown -> CardModel(a, o.status)
+                null -> CardModel(a, CardStatus.Pending, ready)
+                is Local.Shown -> CardModel(a, o.status, ready)
                 Local.Dismissed -> null
             }
         }
@@ -100,12 +120,37 @@ class ApprovalCards internal constructor(
         (shown + brief).sortedWith(compareBy({ requestedAt(it.approval) }, { it.approval.approvalId }))
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    init {
+        scope.launch {
+            val timed = HashSet<String>()
+            redacted.collect { ids ->
+                for (id in ids) {
+                    if (!timed.add(id)) continue
+                    launch {
+                        delay(inputGate)
+                        gateExpired.update { s -> (s + id).let { if (it.size > MAX_OVERRIDES) it.drop(it.size - MAX_OVERRIDES).toSet() else it } }
+                    }
+                }
+                if (timed.size > MAX_OVERRIDES) timed.retainAll(ids)
+            }
+        }
+    }
+
+    /**
+     * Whether [approvalId]'s raw input is in [approvals], or [inputGate] has passed. Reads [redacted]'s current value
+     * (it is set before a redacted approval is added and cleared after the raw input is in), so it never says ready
+     * early for a card built from the redacted copy.
+     */
+    private fun inputReady(approvalId: String): Boolean = approvalId !in redacted.value || approvalId in gateExpired.value
+
     /**
      * Answers [approvalId] with [decision] (and [message], the reason for a deny). A no-op ([RespondOutcome.Ignored])
      * unless its card is pending or failed: no stale answer is ever sent for an approval the connection no longer lists.
+     * `allow` is also ignored until the raw input is in ([CardModel.inputReady]).
      */
     suspend fun respond(approvalId: String, decision: ApprovalDecision, message: String? = null): RespondOutcome {
         val approval = approvals.value[approvalId] ?: return RespondOutcome.Ignored
+        if (decision == ApprovalDecision.Allow && !inputReady(approvalId)) return RespondOutcome.Ignored
         var claimed = false
         local.update { m ->
             val current = m[approvalId]
@@ -143,9 +188,15 @@ class ApprovalCards internal constructor(
         }
     }
 
+    /** Failures so far per approval (for [CardStatus.Failed.attempt]). */
+    private val failures = ConcurrentHashMap<String, Int>()
+
     private fun failed(approval: Approval, e: Exception): RespondOutcome {
+        if (failures.size > MAX_OVERRIDES) failures.keys.retainAll(approvals.value.keys)
+        val attempt = failures.merge(approval.approvalId, 1, Int::plus) ?: 1
         LOG.info("approval.respond ${approval.approvalId} failed: ${e.message}")
-        local.update { it + (approval.approvalId to Local.Shown(approval, CardStatus.Failed(AgentActions.describe(e)))) }
+        val failed = CardStatus.Failed(AgentActions.describe(e), attempt)
+        local.update { m -> m + (approval.approvalId to Local.Shown(approval, failed)) }
         return RespondOutcome.Failed
     }
 
@@ -163,5 +214,6 @@ class ApprovalCards internal constructor(
         const val APPROVAL_RESOLVED = -32008
         private val DEFAULT_LINGER = 2.seconds
         private const val MAX_OVERRIDES = 1000
+        private val DEFAULT_INPUT_GATE = 1.seconds
     }
 }

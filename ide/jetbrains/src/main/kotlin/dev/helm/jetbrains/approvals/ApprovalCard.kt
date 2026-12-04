@@ -57,6 +57,9 @@ internal fun cardText(a: Approval, agentTitle: String): CardText {
     }
 }
 
+/** How a card answers: [answer] in production; tests pass their own. */
+internal typealias Answer = (project: Project, approvalId: String, decision: ApprovalDecision, message: String?, onOutcome: (RespondOutcome) -> Unit) -> Unit
+
 /**
  * Answers [approvalId] through [ApprovalCards] on the project's scope (so it isn't cancelled with a tool window), then
  * calls [onOutcome] on the EDT unless the project is gone.
@@ -87,12 +90,16 @@ internal class ApprovalCard(
     private val project: Project,
     private val scope: CoroutineScope,
     model: CardModel,
+    private val send: Answer = ::answer,
 ) {
     private var model: CardModel = model
     private var agentTitle = ""
     private var cwd: String? = null
     private var preview: PreviewResult? = null
     private var previewJob: Job? = null
+
+    /** View Diff was clicked: show the diff when the preview being computed is ready (whichever reload that is). */
+    private var diffRequested = false
 
     private val title = JBLabel().apply { font = JBFont.label().asBold() }
     private val target = JBLabel().apply { font = monospaced() }
@@ -111,8 +118,8 @@ internal class ApprovalCard(
         isVisible = false
         addActionListener { viewDiff() }
     }
-    private val approve = JButton(HelmBundle.message("approval.card.approve")).apply { addActionListener { approve() } }
-    private val reject = JButton(HelmBundle.message("approval.card.reject")).apply { addActionListener { reject() } }
+    internal val approve = JButton(HelmBundle.message("approval.card.approve")).apply { addActionListener { approve() } }
+    internal val reject = JButton(HelmBundle.message("approval.card.reject")).apply { addActionListener { reject() } }
 
     val component: JComponent = JPanel(BorderLayout()).apply {
         border = JBUI.Borders.compound(
@@ -155,13 +162,12 @@ internal class ApprovalCard(
     }
 
     private fun renderStatus() {
-        val actionable = model.actionable
-        approve.isEnabled = actionable
-        reject.isEnabled = actionable
+        approve.isEnabled = model.canApprove
+        reject.isEnabled = model.actionable
         val s = model.status
         status.foreground = if (s is CardStatus.Failed) NamedColorUtil.getErrorForeground() else UIUtil.getContextHelpForeground()
         status.text = when (s) {
-            CardStatus.Pending -> ""
+            CardStatus.Pending -> if (model.inputReady) "" else HelmBundle.message("approval.card.loadingInput")
             CardStatus.Sending -> HelmBundle.message("approval.card.sending")
             CardStatus.AlreadyAnswered -> HelmBundle.message("approval.card.alreadyAnswered")
             CardStatus.NoLongerPending -> HelmBundle.message("approval.card.noLongerPending")
@@ -169,16 +175,20 @@ internal class ApprovalCard(
         }
     }
 
-    private fun refreshPreview(then: (PreviewResult) -> Unit = {}) {
+    /** Recomputes the preview; a newer reload replaces an older one, and a pending View Diff waits for the newest. */
+    private fun refreshPreview() {
         previewJob?.cancel()
         val approval = model.approval
         val dir = cwd
         previewJob = scope.launch(Dispatchers.IO) {
             val p = loadPreview(approval, dir)
             withContext(Dispatchers.EDT) {
-                if (approval != model.approval) return@withContext
+                if (approval != model.approval) return@withContext // a reload for the new one is on its way
                 showPreview(p)
-                then(p)
+                if (diffRequested) {
+                    diffRequested = false
+                    if (p is PreviewResult.Diff) showDiff(p)
+                }
             }
         }
     }
@@ -201,7 +211,8 @@ internal class ApprovalCard(
 
     private fun viewDiff() {
         // Re-read the file: it may have changed since the card was built.
-        refreshPreview { p -> if (p is PreviewResult.Diff) showDiff(p) }
+        diffRequested = true
+        refreshPreview()
     }
 
     private fun showDiff(d: PreviewResult.Diff) {
@@ -220,9 +231,9 @@ internal class ApprovalCard(
     }
 
     private fun approve() {
-        if (!model.actionable) return
+        if (!model.canApprove) return
         disable()
-        answer(project, approvalId, ApprovalDecision.Allow)
+        send(project, approvalId, ApprovalDecision.Allow, null, ::answered)
     }
 
     private fun reject() {
@@ -238,13 +249,30 @@ internal class ApprovalCard(
         ) ?: return
         // If it was answered elsewhere while the dialog was open, ApprovalCards sends nothing.
         disable()
-        answer(project, id, ApprovalDecision.Deny, reason.trim())
+        send(project, id, ApprovalDecision.Deny, reason.trim(), ::answered)
     }
 
     /** Right away on a click; the card's status (Sending, then gone, or Failed) follows from [ApprovalCards]. */
     private fun disable() {
         approve.isEnabled = false
         reject.isEnabled = false
+    }
+
+    /**
+     * After an answer that didn't go through. The panel skips re-rendering a card whose model didn't change, so the
+     * buttons [disable] turned off are restored here rather than waiting for a new model. EDT.
+     */
+    private fun answered(outcome: RespondOutcome) {
+        when (outcome) {
+            // The card can be answered again, whatever model the panel last rendered (it may still be Sending).
+            RespondOutcome.Failed -> {
+                approve.isEnabled = model.inputReady
+                reject.isEnabled = true
+            }
+            RespondOutcome.Ignored -> renderStatus()
+            // Sent: stays disabled until the card goes. Already answered / no longer pending: the card goes.
+            else -> {}
+        }
     }
 
     fun dispose() {

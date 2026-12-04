@@ -24,7 +24,7 @@ class PlatformWiringTest : BasePlatformTestCase() {
         }
         assertNotNull(app.getService(ApprovalCards::class.java))
         assertNotNull(app.getService(EditRefresher::class.java))
-        assertNotNull(project.getService(ApprovalNotifier::class.java))
+        assertNotNull(app.getService(ApprovalNotifier::class.java))
         assertNotNull(NotificationGroupManager.getInstance().getNotificationGroup("Helm approvals"))
     }
 }

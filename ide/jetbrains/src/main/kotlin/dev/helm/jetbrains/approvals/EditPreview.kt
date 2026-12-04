@@ -31,7 +31,9 @@ object EditPreview {
 
     /**
      * The proposed change of [toolName] with [input] to a file whose content is [current] (null: the file doesn't exist).
-     * - `Edit`: `old_string` → `new_string`, all occurrences when `replace_all`, else the first.
+     * A `\r\n` in [current] is read as `\n` (the edits' text uses `\n`; the diff viewer shows separators anyway).
+     * - `Edit`: `old_string` → `new_string`, all occurrences when `replace_all`; else it must occur exactly once, as
+     *   Claude Code requires.
      * - `MultiEdit`: each of `edits[]` in order, on the previous one's result; the first that fails makes it [PreviewResult.Raw].
      * - `Write`: `content` replaces the file.
      * - Anything else: `Raw("")`.
@@ -39,37 +41,52 @@ object EditPreview {
     fun proposed(toolName: String, input: JsonObject, current: String?): PreviewResult {
         if (toolName !in TOOLS) return PreviewResult.Raw("")
         val path = input.str("file_path") ?: return PreviewResult.Raw("")
+        val before = current?.replace("\r\n", "\n")
         val after = when (toolName) {
             "Write" -> input.str("content") ?: return PreviewResult.Raw("")
-            "Edit" -> applyEdit(current, input) ?: return failed(input)
+            "Edit" -> applyEdit(before, input).let { it as? Applied.Ok ?: return it.raw() }.text
             else -> {
                 val edits = input["edits"] as? JsonArray ?: return PreviewResult.Raw("")
-                var text = current
+                var text = before
                 for (e in edits) {
                     val edit = e as? JsonObject ?: return PreviewResult.Raw("")
-                    text = applyEdit(text, edit) ?: return failed(edit)
+                    text = applyEdit(text, edit).let { it as? Applied.Ok ?: return it.raw() }.text
                 }
                 text ?: return PreviewResult.Raw("")
             }
         }
-        return PreviewResult.Diff(current ?: "", after, path)
+        return PreviewResult.Diff(before ?: "", after, path)
     }
 
-    /** [edit] applied to [text]; null when its `old_string` isn't there (or the edit is malformed). */
-    private fun applyEdit(text: String?, edit: JsonObject): String? {
-        val old = edit.str("old_string") ?: return null
-        val new = edit.str("new_string") ?: return null
+    private sealed interface Applied {
+        data class Ok(val text: String) : Applied
+
+        /** Not an edit Helm understands: shown raw, without a reason. */
+        data object Malformed : Applied
+
+        data class Failed(val reasonKey: String) : Applied
+
+        fun raw(): PreviewResult.Raw = when (this) {
+            is Failed -> PreviewResult.Raw(HelmBundle.message(reasonKey))
+            else -> PreviewResult.Raw("")
+        }
+    }
+
+    /** [edit] applied to [text] (null: no file). */
+    private fun applyEdit(text: String?, edit: JsonObject): Applied {
+        val old = edit.str("old_string") ?: return Applied.Malformed
+        val new = edit.str("new_string") ?: return Applied.Malformed
         // An empty old_string creates the file (Claude Code refuses it on a file with content).
-        if (old.isEmpty()) return if (text.isNullOrEmpty()) new else null
-        if (text == null || !text.contains(old)) return null
-        val all = (edit["replace_all"] as? JsonPrimitive)?.booleanOrNull == true
-        return if (all) text.replace(old, new) else text.replaceFirst(old, new)
+        if (old.isEmpty()) return if (text.isNullOrEmpty()) Applied.Ok(new) else Applied.Failed(NOT_FOUND)
+        val first = text?.indexOf(old) ?: -1
+        if (text == null || first < 0) return Applied.Failed(NOT_FOUND)
+        if ((edit["replace_all"] as? JsonPrimitive)?.booleanOrNull == true) return Applied.Ok(text.replace(old, new))
+        if (text.indexOf(old, first + old.length) >= 0) return Applied.Failed(NOT_UNIQUE)
+        return Applied.Ok(text.replaceRange(first, first + old.length, new))
     }
 
-    /** Malformed input is shown raw; well-formed input whose text isn't there says so. */
-    private fun failed(edit: JsonObject): PreviewResult.Raw =
-        if (edit.str("old_string") == null || edit.str("new_string") == null) PreviewResult.Raw("")
-        else PreviewResult.Raw(HelmBundle.message("approval.preview.notFound"))
+    private const val NOT_FOUND = "approval.preview.notFound"
+    private const val NOT_UNIQUE = "approval.preview.notUnique"
 }
 
 /** Larger files aren't previewed. */

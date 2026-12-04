@@ -11,7 +11,6 @@ import dev.helm.protocol.EventKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import java.nio.file.Path
 
@@ -25,11 +24,17 @@ class EditRefresher(scope: CoroutineScope) {
         scope.launch {
             val connection = service<HelmConnection>()
             val tracker = EditTracker()
+            // Never suspends per event (liveEvents drops the oldest for a slow collector): the refresh runs on its own.
             connection.liveEvents.collect { ev ->
-                val path = tracker.onEvent(ev) { id -> connection.agents.value[id]?.cwd }
-                if (path != null) withContext(Dispatchers.IO) { refresh(path) }
+                if (ev.kind !in TOOL_CALL_KINDS) return@collect
+                val path = tracker.onEvent(ev) { id -> connection.agents.value[id]?.cwd } ?: return@collect
+                scope.launch(Dispatchers.IO) { refresh(path) }
             }
         }
+    }
+
+    private companion object {
+        val TOOL_CALL_KINDS = setOf(EventKind.ToolCallRequested, EventKind.ToolCallCompleted, EventKind.ToolCallDenied)
     }
 
     private fun refresh(path: Path) {

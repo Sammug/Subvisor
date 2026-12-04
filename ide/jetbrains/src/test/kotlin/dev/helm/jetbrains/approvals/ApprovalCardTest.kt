@@ -121,7 +121,10 @@ class ApprovalCardTest {
             TestDaemon.connected(conn, info.pid)
             val live = Collections.synchronizedList(mutableListOf<Event>())
             scope.launch(start = CoroutineStart.UNDISPATCHED) { conn.liveEvents.collect { live += it } }
-            val cards = ApprovalCards(scope, conn.approvals) { p -> conn.call<ApprovalRespondParams, JsonObject>("approval.respond", p) }
+            // A long gate: the card can only become approvable through the real approvals.list upgrade.
+            val cards = ApprovalCards(scope, conn.approvals, conn.redactedApprovals, inputGate = 60.seconds) { p ->
+                conn.call<ApprovalRespondParams, JsonObject>("approval.respond", p)
+            }
             val file = tmp.newFile("A.kt").apply { writeText("fun a() = 1\n") }
             val agentId = daemon.dispatch(scope, tmp.root)
             val hook = daemon.permissionRequest(
@@ -130,8 +133,10 @@ class ApprovalCardTest {
                 """{"file_path":"${file.path}","old_string":"= 1","new_string":"= 2"}""",
             )
 
-            val card = withTimeout(10.seconds) { cards.cards.first { l -> l.any { it.approval.agentId == agentId } } }
+            // Approve only once the raw input from approvals.list is in (not the redacted event copy).
+            val card = withTimeout(10.seconds) { cards.cards.first { l -> l.any { it.approval.agentId == agentId && it.inputReady } } }
                 .single { it.approval.agentId == agentId }
+            assertTrue(card.approval.approvalId !in conn.redactedApprovals.value)
             assertEquals(PreviewResult.Diff("fun a() = 1\n", "fun a() = 2\n", file.path), loadPreview(card.approval, cwd = null))
 
             assertEquals(RespondOutcome.Sent, cards.respond(card.approval.approvalId, ApprovalDecision.Allow))
@@ -199,6 +204,48 @@ class ApprovalCardTest {
         assertEquals(RespondOutcome.Failed, cards.respond("ap_1", ApprovalDecision.Allow))
         val status = awaitCards(cards) { it.singleOrNull()?.status is CardStatus.Failed }.single().status
         assertEquals(CardStatus.Failed("Helm is not running"), status)
+        assertEquals(RespondOutcome.Sent, cards.respond("ap_1", ApprovalDecision.Allow))
+    }
+
+    @Test
+    fun repeated_failures_are_distinct(): Unit = runBlocking {
+        // Two identical failures in a row must not compare equal, or a view that skips equal states never re-enables.
+        val approvals = MutableStateFlow(mapOf("ap_1" to approval("ap_1")))
+        val cards = ApprovalCards(scope, approvals) { throw NotConnected() }
+        awaitCards(cards) { it.size == 1 }
+        assertEquals(RespondOutcome.Failed, cards.respond("ap_1", ApprovalDecision.Allow))
+        val first = awaitCards(cards) { it.singleOrNull()?.status is CardStatus.Failed }.single()
+        assertEquals(RespondOutcome.Failed, cards.respond("ap_1", ApprovalDecision.Allow))
+        val second = awaitCards(cards) { (it.singleOrNull()?.status as? CardStatus.Failed)?.attempt == 2 }.single()
+        assertTrue(first != second)
+        assertTrue(second.canApprove)
+    }
+
+    @Test
+    fun approve_waits_for_raw_input(): Unit = runBlocking {
+        val approvals = MutableStateFlow(mapOf("ap_1" to approval("ap_1")))
+        val redacted = MutableStateFlow(setOf("ap_1"))
+        val sent = AtomicInteger()
+        val cards = ApprovalCards(scope, approvals, redacted, inputGate = 30.seconds) { sent.incrementAndGet() }
+        val card = awaitCards(cards) { it.size == 1 }.single()
+        assertEquals(false, card.inputReady)
+        assertEquals(false, card.canApprove)
+        assertEquals("allow is refused on the redacted copy", RespondOutcome.Ignored, cards.respond("ap_1", ApprovalDecision.Allow))
+        assertEquals(0, sent.get())
+
+        redacted.value = emptySet() // approvals.list upgraded it
+        awaitCards(cards) { it.singleOrNull()?.canApprove == true }
+        assertEquals(RespondOutcome.Sent, cards.respond("ap_1", ApprovalDecision.Allow))
+        assertEquals(1, sent.get())
+    }
+
+    @Test
+    fun approve_allowed_after_input_gate(): Unit = runBlocking {
+        // approvals.list never upgrades it (e.g. the refresh failed): Approve is allowed after the gate.
+        val approvals = MutableStateFlow(mapOf("ap_1" to approval("ap_1")))
+        val cards = ApprovalCards(scope, approvals, MutableStateFlow(setOf("ap_1")), inputGate = 200.milliseconds) {}
+        assertEquals(false, awaitCards(cards) { it.size == 1 }.single().inputReady)
+        awaitCards(cards) { it.singleOrNull()?.inputReady == true }
         assertEquals(RespondOutcome.Sent, cards.respond("ap_1", ApprovalDecision.Allow))
     }
 

@@ -27,10 +27,28 @@ class EditPreviewTest {
 
     @Test
     fun edit_preview_replaces_first() {
-        val r = EditPreview.proposed("Edit", edit("a", "b"), "a-a-a")
-        assertEquals(Diff("a-a-a", "b-a-a", "/repo/A.kt"), r)
+        // The only occurrence is replaced.
+        assertEquals(Diff("x-a-y", "x-b-y", "/repo/A.kt"), EditPreview.proposed("Edit", edit("a", "b"), "x-a-y"))
         // replace_all: false is the same as absent.
-        assertEquals(Diff("a-a-a", "b-a-a", "/repo/A.kt"), EditPreview.proposed("Edit", edit("a", "b", false), "a-a-a"))
+        assertEquals(Diff("x-a-y", "x-b-y", "/repo/A.kt"), EditPreview.proposed("Edit", edit("a", "b", false), "x-a-y"))
+    }
+
+    @Test
+    fun edit_preview_old_string_not_unique() {
+        // Claude Code rejects a non-unique old_string without replace_all: no diff it would refuse to apply.
+        val notUnique = Raw("could not preview: the text to replace appears more than once")
+        assertEquals(notUnique, EditPreview.proposed("Edit", edit("a", "b"), "a-a-a"))
+        assertEquals(notUnique, EditPreview.proposed("Edit", edit("a", "b", false), "a-a"))
+        assertEquals(notUnique, EditPreview.proposed("MultiEdit", multiEdit("x" to "y", "a" to "b"), "x a a"))
+        // A unique match next to a longer similar text is fine.
+        assertEquals(Diff("ab abc", "X abc", "/repo/A.kt"), EditPreview.proposed("Edit", edit("ab ", "X "), "ab abc"))
+    }
+
+    @Test
+    fun crlf_current_is_normalised() {
+        // old_string comes with \n line breaks; the file on disk may have \r\n.
+        val r = EditPreview.proposed("Edit", edit("a\nb", "a\nc"), "a\r\nb\r\n")
+        assertEquals(Diff("a\nb\n", "a\nc\n", "/repo/A.kt"), r)
     }
 
     @Test

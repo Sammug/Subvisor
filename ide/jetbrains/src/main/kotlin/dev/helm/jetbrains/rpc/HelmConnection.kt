@@ -91,6 +91,7 @@ class HelmConnection internal constructor(
     private val _state = MutableStateFlow<ConnState>(ConnState.Stopped)
     private val _agents = MutableStateFlow<Map<String, AgentSummary>>(emptyMap())
     private val _approvals = MutableStateFlow<Map<String, Approval>>(emptyMap())
+    private val _redacted = MutableStateFlow<Set<String>>(emptySet())
 
     val state: StateFlow<ConnState> = _state.asStateFlow()
 
@@ -100,11 +101,20 @@ class HelmConnection internal constructor(
     /** Pending approvals by approval id. `toolInput` is the unredacted one from `approvals.list` when known. */
     val approvals: StateFlow<Map<String, Approval>> = _approvals.asStateFlow()
 
+    /**
+     * Ids of [approvals] whose `toolInput` is still the redacted copy from the `approval.requested` event (not yet
+     * upgraded from `approvals.list`). Set before such an approval is added to [approvals] and cleared only after its
+     * raw input is in [approvals], so reading `redactedApprovals.value` when [approvals] emits never under-reports.
+     */
+    val redactedApprovals: StateFlow<Set<String>> = _redacted.asStateFlow()
+
     private val _liveEvents = MutableSharedFlow<Event>(extraBufferCapacity = LIVE_EVENTS_BUFFER, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     /**
-     * Every agent's events as the main connection folds them (after [agents] and [approvals] are updated), live and
-     * from the catch-up after a reconnect. Not replayed; a slow collector loses the oldest.
+     * Every event received on the main connection, emitted after it is folded into [agents] and [approvals]. After a
+     * reconnect this includes the catch-up from the last folded seq, also events the fold skips because the new
+     * snapshot already covers them. Not replayed to late collectors. A collector more than 256 events behind loses
+     * the oldest: collectors must not suspend per event (filter, then hand any work to another coroutine).
      */
     val liveEvents: SharedFlow<Event> = _liveEvents.asSharedFlow()
 
@@ -272,6 +282,7 @@ class HelmConnection internal constructor(
                 fold.withLock {
                     sync = null
                     _approvals.value = emptyMap()
+                    _redacted.value = emptySet()
                     recountApprovals()
                 }
             }
@@ -297,7 +308,8 @@ class HelmConnection internal constructor(
         val listed = list.agents.associateBy { it.agentId }
         val kept = if (catchUp) _agents.value.filterKeys { it !in listed } else emptyMap()
         incomplete.retainAll(kept.keys)
-        _approvals.value = pending.approvals.associateBy { it.approvalId }
+        _approvals.value = pending.approvals.associateBy { it.approvalId } // listed: raw input
+        _redacted.value = emptySet()
         _agents.value = kept + listed
         recountApprovals()
         sync = s
@@ -362,6 +374,7 @@ class HelmConnection internal constructor(
         // Events stored by older daemons may not decode (no agentId/requestedAt): approvals.list re-syncs.
         val p = decode(ev, ApprovalRequestedPayload.serializer()) ?: return
         if (p.approvalId in _approvals.value) return // listed already, with the unredacted input
+        _redacted.update { it + p.approvalId } // before it shows up in approvals
         _approvals.update {
             it + (p.approvalId to Approval(p.agentId, p.approvalId, p.filePath, p.origin, p.requestedAt, p.toolInput, p.toolName))
         }
@@ -373,6 +386,7 @@ class HelmConnection internal constructor(
         val id = (ev.payload as? JsonObject)?.get("approvalId")?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
             ?: return
         _approvals.update { it - id }
+        _redacted.update { it - id } // after it is gone from approvals
     }
 
     private fun pendingFor(agentId: String): Long = _approvals.value.values.count { it.agentId == agentId }.toLong()
@@ -407,7 +421,10 @@ class HelmConnection internal constructor(
     private suspend fun upgradeApprovals(client: RpcClient) {
         val list = client.request<JsonObject, ApprovalsListResult>("approvals.list", EMPTY)
         fold.withLock {
-            _approvals.update { m -> m + list.approvals.filter { it.approvalId in m }.associateBy { it.approvalId } }
+            val upgraded = list.approvals.filter { it.approvalId in _approvals.value }
+            _approvals.update { m -> m + upgraded.associateBy { it.approvalId } }
+            // Only once approvals holds the raw input.
+            _redacted.update { it - upgraded.map { a -> a.approvalId }.toSet() }
         }
     }
 
@@ -416,6 +433,7 @@ class HelmConnection internal constructor(
         _state.value = ConnState.Stopped
         fold.withLock {
             _approvals.value = emptyMap()
+            _redacted.value = emptySet()
             recountApprovals()
         }
     }
