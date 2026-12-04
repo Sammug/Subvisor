@@ -1,5 +1,6 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use helm_adapters::fake::FakeAdapter;
@@ -363,4 +364,63 @@ async fn kill_returns_actual_state_when_completion_wins() {
         sup.kill(&r.agent_id).await,
         Err(SupervisorError::AgentNotRunning(AgentState::Completed))
     ));
+}
+
+/// Ignores cancel and never returns; records when its future is dropped
+/// (i.e. the adapter task was aborted).
+struct DeafAdapter {
+    dropped: Arc<AtomicBool>,
+}
+
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Adapter for DeafAdapter {
+    fn provider(&self) -> &'static str {
+        "deaf"
+    }
+    async fn run(&self, _ctx: RunContext) -> Result<(), AdapterError> {
+        let _flag = SetOnDrop(self.dropped.clone());
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dropped_kill_still_aborts_deaf_adapter() {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 1024));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let deaf: Arc<dyn Adapter> = Arc::new(DeafAdapter {
+        dropped: dropped.clone(),
+    });
+    let grace = Duration::from_millis(300);
+    let sup = Supervisor::with_kill_grace(bus.clone(), vec![deaf], grace);
+    let r = sup.dispatch(params("deaf", tmp())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // The caller goes away mid-wait (e.g. its connection closed).
+    let started = Instant::now();
+    let _ = tokio::time::timeout(Duration::from_millis(100), sup.kill(&r.agent_id)).await;
+
+    assert_eq!(wait_terminal(&sup, &r.agent_id).await, AgentState::Killed);
+    assert!(
+        started.elapsed() < grace + Duration::from_secs(1),
+        "terminal state took {:?}",
+        started.elapsed()
+    );
+    for _ in 0..100 {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(dropped.load(Ordering::SeqCst), "adapter was never aborted");
+    assert_terminal_last(&bus, &r.agent_id, AgentState::Killed).await;
 }

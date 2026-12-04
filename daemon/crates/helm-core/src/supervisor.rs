@@ -90,6 +90,8 @@ pub struct Supervisor {
     bus: Arc<EventBus>,
     adapters: HashMap<String, Arc<dyn Adapter>>,
     agents: Mutex<HashMap<String, AgentEntry>>,
+    /// How long a kill waits for the adapter to stop before aborting it.
+    kill_grace: Duration,
 }
 
 /// Stamps adapter events with the agent's identity and publishes them.
@@ -126,6 +128,15 @@ impl EventSink for BusSink {
 
 impl Supervisor {
     pub fn new(bus: Arc<EventBus>, adapters: Vec<Arc<dyn Adapter>>) -> Arc<Supervisor> {
+        Self::with_kill_grace(bus, adapters, KILL_GRACE)
+    }
+
+    /// Like [`Supervisor::new`] with a custom kill grace (tests use a short one).
+    pub fn with_kill_grace(
+        bus: Arc<EventBus>,
+        adapters: Vec<Arc<dyn Adapter>>,
+        kill_grace: Duration,
+    ) -> Arc<Supervisor> {
         let adapters = adapters
             .into_iter()
             .map(|a| (a.provider().to_string(), a))
@@ -134,6 +145,7 @@ impl Supervisor {
             bus,
             adapters,
             agents: Mutex::new(HashMap::new()),
+            kill_grace,
         })
     }
 
@@ -255,13 +267,15 @@ impl Supervisor {
     }
 
     /// Stop an agent and wait for its teardown. Every caller (not only the
-    /// first) waits up to 10 s for the adapter task to end; only the caller that
-    /// holds the task handle aborts on timeout.
+    /// first) waits up to the kill grace (10 s) for the adapter task to end.
+    /// The first caller takes the task handle and hands it to a detached
+    /// teardown task, which aborts the agent on timeout and records `Killed`
+    /// even if every caller's future is dropped mid-wait.
     ///
     /// Returns the agent's actual terminal state: `Killed` normally, but e.g.
     /// `Completed` if completion won the race with the cancel. Returns
     /// `AgentNotRunning(state)` if the agent was already terminal on entry.
-    pub async fn kill(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+    pub async fn kill(self: &Arc<Self>, agent_id: &str) -> Result<AgentState, SupervisorError> {
         let (cancel, handle, done) = {
             let mut agents = self.lock();
             let e = agents
@@ -273,23 +287,58 @@ impl Supervisor {
             (e.cancel.clone(), e.handle.take(), e.done.clone())
         };
         cancel.cancel();
-        if let Some(mut done) = done {
-            let wait = async { while done.changed().await.is_ok() {} };
-            if tokio::time::timeout(KILL_GRACE, wait).await.is_err()
-                && let Some(handle) = handle
-            {
-                handle.abort();
-                let _ = handle.await;
+        let teardown = handle.map(|handle| {
+            let sup = Arc::clone(self);
+            let id = agent_id.to_string();
+            let done = done.clone();
+            // Detached: dropping this caller's future does not stop it.
+            tokio::spawn(async move { sup.teardown(&id, handle, done).await })
+        });
+        match teardown {
+            Some(t) => match t.await {
+                Ok(r) => r?,
+                // The teardown task panicked; record the kill here instead.
+                Err(_) => {
+                    self.finish(agent_id, AgentState::Killed, Some("user"), None)
+                        .await?;
+                }
+            },
+            None => {
+                if let Some(done) = done {
+                    let _ = tokio::time::timeout(self.kill_grace, wait_done(done)).await;
+                }
+                self.finish(agent_id, AgentState::Killed, Some("user"), None)
+                    .await?;
             }
         }
-        self.finish(agent_id, AgentState::Killed, Some("user"), None)
-            .await?;
         // If completion won the race, report what actually happened.
         Ok(self.state(agent_id).unwrap_or(AgentState::Killed))
     }
 
+    /// Wait up to the kill grace for the cancelled agent task to end, abort it
+    /// if it has not, then record `Killed` (a no-op if it already ended).
+    async fn teardown(
+        &self,
+        agent_id: &str,
+        handle: JoinHandle<()>,
+        done: Option<watch::Receiver<()>>,
+    ) -> Result<(), SupervisorError> {
+        let ended = match done {
+            Some(done) => tokio::time::timeout(self.kill_grace, wait_done(done))
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !ended {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.finish(agent_id, AgentState::Killed, Some("user"), None)
+            .await
+    }
+
     /// Kill every non-terminal agent concurrently.
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(self: &Arc<Self>) {
         let ids: Vec<String> = self
             .lock()
             .iter()
@@ -403,6 +452,11 @@ impl Supervisor {
             .await?;
         Ok(())
     }
+}
+
+/// Resolves once the agent task has ended (its `done` sender is dropped).
+async fn wait_done(mut done: watch::Receiver<()>) {
+    while done.changed().await.is_ok() {}
 }
 
 fn to_value<T: serde::Serialize>(v: &T) -> Value {

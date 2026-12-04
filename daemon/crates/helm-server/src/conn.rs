@@ -80,12 +80,21 @@ impl Out {
         let Some(m) = Self::encode(v) else {
             return false;
         };
-        if self.prio.try_send(m).is_err() {
-            tracing::warn!("response queue full or closed; dropping connection");
-            self.dead.cancel();
-            return false;
+        match self.prio.try_send(m) {
+            Ok(()) => true,
+            // The connection is already gone (e.g. a handler finishing after close).
+            Err(_) if self.dead.is_cancelled() => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("response queue closed; dropping response");
+                self.dead.cancel();
+                false
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("response queue full; dropping connection");
+                self.dead.cancel();
+                false
+            }
         }
-        true
     }
 
     /// Backpressured send used by the subscription task (which only ever blocks
@@ -382,7 +391,11 @@ impl Conn {
                 self.pending_sub = Some((p, rx));
                 Ok(json!({}))
             }
-            other => unreachable!("{other} is not handled inline"),
+            // Not reached: `handle_text` only routes the methods above here.
+            other => Err(rpc_err(
+                codes::METHOD_NOT_FOUND,
+                format!("method not found: {other}"),
+            )),
         }
     }
 }

@@ -217,7 +217,7 @@ async fn sixty_fifth_in_flight_request_is_rejected() {
 
     let mut slow = vec![];
     for _ in 0..64 {
-        slow.push(c.send("test.sleep", json!({"ms": 1000})).await);
+        slow.push(c.send("test.sleep", json!({"ms": 5000})).await);
     }
     let r = c.call("agent.kill", json!({"agentId": "nope"})).await;
     assert_eq!(r["error"]["code"], -32603, "{r}");
