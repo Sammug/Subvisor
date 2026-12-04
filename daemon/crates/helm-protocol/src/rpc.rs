@@ -360,4 +360,8 @@ pub struct HookReportResult {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub terminal_approval_timeout_secs: u32,
+    /// Read-only: `true` when the hooks plugin is available, so Helm-run agents can ask
+    /// for approvals. Ignored by `settings.set`.
+    #[serde(default)]
+    pub approvals_available: bool,
 }

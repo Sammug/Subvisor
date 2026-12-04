@@ -568,6 +568,12 @@ data class SessionStartedPayload (
  */
 @Serializable
 data class Settings (
+    /**
+     * Read-only: `true` when the hooks plugin is available, so Helm-run agents can ask
+     * for approvals. Ignored by `settings.set`.
+     */
+    val approvalsAvailable: Boolean? = null,
+
     val terminalApprovalTimeoutSecs: Long
 )
 

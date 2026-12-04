@@ -399,6 +399,11 @@ export interface SessionStartedPayload {
  * Params and result of `settings.set`; result of `settings.get` (which takes `{}`).
  */
 export interface Settings {
+    /**
+     * Read-only: `true` when the hooks plugin is available, so Helm-run agents can ask
+     * for approvals. Ignored by `settings.set`.
+     */
+    approvalsAvailable?:         boolean;
     terminalApprovalTimeoutSecs: number;
     [property: string]: unknown;
 }

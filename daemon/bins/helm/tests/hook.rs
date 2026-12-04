@@ -1,0 +1,178 @@
+//! `helm hook` must never block Claude Code: every failure exits 0 with empty stdout.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use helm_protocol::DaemonInfo;
+
+const PAYLOAD: &str = r#"{"hook_event_name":"X","session_id":"s"}"#;
+
+/// Runs `helm hook <event>` with a temp `HELM_HOME` and returns the output and elapsed time.
+fn run_hook(home: &Path, event: &str, stdin: &[u8]) -> (Output, Duration) {
+    let started = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
+        .args(["hook", event])
+        .env("HELM_HOME", home)
+        .env_remove("HELM_AGENT_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut sin = child.stdin.take().unwrap();
+    let data = stdin.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = sin.write_all(&data);
+    });
+    let out = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    (out, started.elapsed())
+}
+
+fn assert_open(out: &Output) {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+}
+
+fn unused_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn write_info(home: &Path, port: u16, token: &str) {
+    helm_client::discovery::write(
+        home,
+        &DaemonInfo {
+            port,
+            token: token.into(),
+            pid: std::process::id(),
+            version: "0".into(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn hook_fails_open_no_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
+    assert_open(&out);
+    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+}
+
+#[test]
+fn hook_fails_open_dead_port() {
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), unused_port(), "tok");
+    let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
+    assert_open(&out);
+    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+}
+
+#[test]
+fn hook_fails_open_bad_token() {
+    // A listener that answers every connection with 401, like helmd does for a bad token.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let _ = s.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), port, "wrong");
+    let (out, dt) = run_hook(home.path(), "PermissionRequest", PAYLOAD.as_bytes());
+    assert_open(&out);
+    assert!(dt < Duration::from_millis(500), "took {dt:?}");
+}
+
+#[test]
+fn hook_fails_open_hung_daemon_non_blocking_event() {
+    // Accepts and never responds: the connect (300 ms) or response (2 s) timeout fires.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in l.incoming().flatten() {
+            held.push(s);
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    write_info(home.path(), port, "tok");
+    let (out, dt) = run_hook(home.path(), "PostToolUse", PAYLOAD.as_bytes());
+    assert_open(&out);
+    assert!(dt < Duration::from_millis(2500), "took {dt:?}");
+}
+
+#[test]
+fn hook_fails_open_garbage_stdin_and_oversize() {
+    let home = tempfile::tempdir().unwrap();
+    let (out, _) = run_hook(home.path(), "PostToolUse", b"not json");
+    assert_open(&out);
+    let big = vec![b'a'; 4 * 1024 * 1024 + 10];
+    let (out, _) = run_hook(home.path(), "PostToolUse", &big);
+    assert_open(&out);
+}
+
+#[test]
+fn materialize_plugin_substitutes_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("claude-plugin");
+    let bin = dir.path().join("my helm");
+    std::fs::write(&bin, b"").unwrap();
+    helm_client::materialize_plugin(&plugin, &bin).unwrap();
+    // Idempotent.
+    helm_client::materialize_plugin(&plugin, &bin).unwrap();
+
+    let abs = bin.canonicalize().unwrap();
+    let hooks: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(plugin.join("hooks/hooks.json")).unwrap()).unwrap();
+    let hooks = hooks["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), 8);
+    for ev in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PermissionRequest",
+        "PermissionDenied",
+        "Stop",
+        "SessionEnd",
+    ] {
+        let h = &hooks[ev][0]["hooks"][0];
+        assert_eq!(h["type"], "command");
+        assert_eq!(
+            h["command"],
+            format!("\"{}\" hook {ev}", abs.display()),
+            "{ev}"
+        );
+        let want = if ev == "PermissionRequest" { 3600 } else { 10 };
+        assert_eq!(h["timeout"], want, "{ev}");
+    }
+    let pj: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(plugin.join(".claude-plugin/plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(pj["name"], "helm");
+    assert_eq!(pj["version"], env!("CARGO_PKG_VERSION"));
+    let mj: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(plugin.join(".claude-plugin/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mj["name"], "helm-local");
+    assert_eq!(mj["plugins"][0]["name"], "helm");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&plugin), 0o700);
+        assert_eq!(mode(&plugin.join("hooks")), 0o700);
+        assert_eq!(mode(&plugin.join("hooks/hooks.json")), 0o600);
+        assert_eq!(mode(&plugin.join(".claude-plugin/plugin.json")), 0o600);
+    }
+}

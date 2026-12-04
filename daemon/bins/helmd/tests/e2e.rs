@@ -495,3 +495,92 @@ async fn restart_reconciles_unfinished_agents() {
     let done = store.events_after(Some("ag_done"), 0, 100).await.unwrap();
     assert_eq!(done.len(), 1, "{done:?}");
 }
+
+/// `helm hook PermissionRequest` for a Helm-run agent waits for a client's answer and
+/// prints exactly the allow decision.
+#[tokio::test]
+async fn hook_forwards_permission_request() {
+    use helm_protocol::rpc::{ApprovalRespondParams, DispatchParams};
+    use helm_protocol::{ApprovalDecision, EventKind, rpc::SubscribeParams};
+
+    let home = tempfile::tempdir().unwrap();
+    let d = spawn_fake(home.path());
+    wait_for_info(home.path(), Some(d.0.id()));
+
+    let mut ide = Client::connect_discovered(home.path()).await.unwrap();
+    let agent = ide
+        .dispatch(DispatchParams {
+            prompt: "hi".into(),
+            provider: "fake".into(),
+            model: None,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            context: None,
+            worktree: false,
+            finish_after_first_result: false,
+            resume_session_id: None,
+        })
+        .await
+        .unwrap()
+        .agent_id;
+    ide.subscribe(SubscribeParams {
+        agent_id: Some(agent.clone()),
+        after_seq: 0,
+    })
+    .await
+    .unwrap();
+
+    let payload = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "s1",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "/tmp/hello.txt", "content": "hi"},
+    });
+    let mut child = Command::new(helm_bin())
+        .args(["hook", "PermissionRequest"])
+        .env("HELM_HOME", home.path())
+        .env("HELM_AGENT_ID", &agent)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(payload.to_string().as_bytes()).unwrap();
+    }
+
+    let approval_id = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), ide.next_event())
+            .await
+            .expect("no approval.requested")
+            .expect("connection closed");
+        if ev.kind == EventKind::ApprovalRequested {
+            break ev.payload["approvalId"].as_str().unwrap().to_string();
+        }
+    };
+    let _: serde_json::Value = ide
+        .request(
+            "approval.respond",
+            ApprovalRespondParams {
+                approval_id,
+                decision: ApprovalDecision::Allow,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                  "decision": {"behavior": "allow"}}})
+    );
+    assert!(!out.stdout.contains(&b'\n') || out.stdout.ends_with(b"\n"));
+}

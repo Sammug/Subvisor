@@ -1,6 +1,9 @@
 //! Helm daemon client: discovery file plus JSON-RPC over WebSocket.
 
 pub mod discovery;
+mod plugin;
+
+pub use plugin::{MARKETPLACE_NAME, PLUGIN_NAME, materialize_plugin};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -131,6 +134,18 @@ impl Client {
             )
             .await?;
         Ok(client)
+    }
+
+    /// Like [`Client::connect`], but gives up (including the `session.hello` round trip)
+    /// after `timeout`.
+    pub async fn connect_timeout(
+        port: u16,
+        token: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Client, ClientError> {
+        tokio::time::timeout(timeout, Client::connect(port, token))
+            .await
+            .map_err(|_| ClientError::Transport("connect timed out".into()))?
     }
 
     /// Connect using the discovery file under `home`.

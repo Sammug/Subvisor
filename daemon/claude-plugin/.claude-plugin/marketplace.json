@@ -1,0 +1,12 @@
+{
+  "name": "helm-local",
+  "owner": { "name": "Helm" },
+  "plugins": [
+    {
+      "name": "helm",
+      "source": "./",
+      "version": "{{VERSION}}",
+      "description": "Reports Claude Code hook events to the local Helm daemon."
+    }
+  ]
+}

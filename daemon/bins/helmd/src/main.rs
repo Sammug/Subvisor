@@ -109,7 +109,15 @@ async fn main() -> anyhow::Result<ExitCode> {
             ticks: None,
         }));
     }
-    let supervisor = Supervisor::new(bus.clone(), adapters, SupervisorConfig::default());
+    let plugin_dir = prepare_plugin(&home);
+    let supervisor = Supervisor::new(
+        bus.clone(),
+        adapters,
+        SupervisorConfig {
+            plugin_dir,
+            ..SupervisorConfig::default()
+        },
+    );
 
     let (listener, addr) = bind(cli.port).await.context("binding listener")?;
     let mut raw = [0u8; 32];
@@ -147,6 +155,42 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
     served.context("server error")?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `helm` next to this executable, else on `PATH`.
+fn find_helm() -> Option<PathBuf> {
+    let name = format!("helm{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(me) = std::env::current_exe()
+        && let Some(sibling) = me.parent().map(|d| d.join(&name))
+        && sibling.is_file()
+    {
+        return Some(sibling);
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|d| d.join(&name))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Materialize the hooks plugin under `home`. `None` means Helm-run approvals are
+/// unavailable (`Settings.approvalsAvailable` is `plugin_dir.is_some()`).
+fn prepare_plugin(home: &std::path::Path) -> Option<PathBuf> {
+    let Some(helm) = find_helm() else {
+        tracing::warn!("`helm` binary not found; approvals for Helm-run agents are unavailable");
+        return None;
+    };
+    let dir = home.join("claude-plugin");
+    match helm_client::materialize_plugin(&dir, &helm) {
+        Ok(()) => Some(dir),
+        Err(e) => {
+            tracing::warn!(
+                "writing plugin to {}: {e}; approvals unavailable",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 /// Agents left non-terminal by an unclean exit can never finish: mark them failed so

@@ -4,6 +4,11 @@
   "description": "Params and result of `settings.set`; result of `settings.get` (which takes `{}`).",
   "type": "object",
   "properties": {
+    "approvalsAvailable": {
+      "description": "Read-only: `true` when the hooks plugin is available, so Helm-run agents can ask\nfor approvals. Ignored by `settings.set`.",
+      "type": "boolean",
+      "default": false
+    },
     "terminalApprovalTimeoutSecs": {
       "type": "integer",
       "format": "uint32",

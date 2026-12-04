@@ -719,6 +719,7 @@ dependencies = [
  "helm-client",
  "helm-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

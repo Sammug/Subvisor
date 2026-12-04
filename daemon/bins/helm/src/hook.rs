@@ -1,0 +1,87 @@
+//! `helm hook <Event>`: forward a Claude Code hook event to `helmd`.
+//!
+//! This runs inside Claude Code's hook machinery, so it must never get in the way:
+//! every failure exits 0 with empty stdout. Set `HELM_HOOK_DEBUG=1` to see why on stderr.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use helm_client::{Client, discovery};
+use helm_protocol::rpc::{HookReportParams, HookReportResult, methods};
+use serde_json::Value;
+
+/// Largest hook payload forwarded; anything bigger fails open.
+const MAX_STDIN: u64 = 4 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub async fn run(home: &Path, event: &str) -> ExitCode {
+    match forward(home, event).await {
+        Ok(Some(output)) => println!("{output}"),
+        Ok(None) => {}
+        Err(e) => {
+            if std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1") {
+                eprintln!("helm hook {event}: {e}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("reading stdin: {e}"))?;
+    if raw.len() as u64 > MAX_STDIN {
+        return Err("payload exceeds 4 MiB".into());
+    }
+    let payload: Value = serde_json::from_slice(&raw).map_err(|e| format!("bad payload: {e}"))?;
+
+    let info = discovery::read(home)
+        .map_err(|e| format!("discovery file: {e}"))?
+        .ok_or("helmd is not running")?;
+    let client = Client::connect_timeout(info.port, &info.token, CONNECT_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let params = HookReportParams {
+        event: event.to_owned(),
+        payload,
+        helm_agent_id: std::env::var("HELM_AGENT_ID")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        claude_pid: claude_parent_pid(),
+    };
+    let call = client.request::<_, HookReportResult>(methods::HOOK_REPORT, params);
+    let result = if event == "PermissionRequest" {
+        // The daemon (or Claude Code's own timeout) decides how long this waits.
+        call.await
+    } else {
+        tokio::time::timeout(RESPONSE_TIMEOUT, call)
+            .await
+            .map_err(|_| "response timed out".to_owned())?
+    };
+    Ok(result.map_err(|e| e.to_string())?.output)
+}
+
+/// The parent's pid when its process name is `claude` (ADR-0003 #6), else `None`.
+#[cfg(unix)]
+fn claude_parent_pid() -> Option<u32> {
+    let ppid = std::os::unix::process::parent_id();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &ppid.to_string()])
+        .output()
+        .ok()?;
+    let comm = String::from_utf8_lossy(&out.stdout);
+    let name = comm.trim().rsplit('/').next()?;
+    (name == "claude").then_some(ppid)
+}
+
+#[cfg(not(unix))]
+fn claude_parent_pid() -> Option<u32> {
+    None
+}

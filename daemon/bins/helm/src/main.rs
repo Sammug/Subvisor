@@ -1,6 +1,7 @@
 //! `helm` — command-line client for `helmd`.
 
 mod format;
+mod hook;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -55,7 +56,10 @@ enum Command {
     /// Kill an agent.
     Kill { agent: String },
     /// Hook entrypoint invoked by CLI agents (e.g. Claude Code hooks).
-    Hook,
+    Hook {
+        /// Hook event name, e.g. PermissionRequest.
+        event: String,
+    },
 }
 
 #[tokio::main]
@@ -65,7 +69,7 @@ async fn main() -> ExitCode {
     let result = match cli.command {
         Command::Start => return unimplemented_cmd("start"),
         Command::Stop => return unimplemented_cmd("stop"),
-        Command::Hook => return unimplemented_cmd("hook"),
+        Command::Hook { event } => return hook::run(&home, &event).await,
         Command::Run {
             prompt,
             provider,
