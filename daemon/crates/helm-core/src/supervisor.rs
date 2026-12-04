@@ -30,6 +30,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::approvals::ApprovalBroker;
 use crate::bus::EventBus;
 use crate::fsm::can_transition;
 
@@ -124,6 +125,17 @@ struct AgentEntry {
     idle_epoch: u64,
     /// The pending idle timer, aborted when it is superseded.
     idle_timer: Option<AbortHandle>,
+    /// `PermissionRequest` hooks in progress; `awaitingApproval` while non-zero.
+    awaiting: u32,
+}
+
+/// What a `PermissionRequest` hook needs to broker an agent's approval.
+pub(crate) struct ApprovalTarget {
+    pub(crate) task_id: String,
+    pub(crate) provider: String,
+    pub(crate) model: Option<String>,
+    /// The agent's own cancel token (fired by kill).
+    pub(crate) cancel: CancellationToken,
 }
 
 struct AbortOnDrop(AbortHandle);
@@ -164,6 +176,7 @@ fn valid_session_id(id: &str) -> bool {
 
 pub struct Supervisor {
     bus: Arc<EventBus>,
+    approvals: ApprovalBroker,
     adapters: HashMap<String, Arc<dyn Adapter>>,
     agents: Mutex<HashMap<String, AgentEntry>>,
     /// How long a kill waits for the adapter to stop before aborting it.
@@ -247,6 +260,7 @@ impl Supervisor {
             .map(|a| (a.provider().to_string(), a))
             .collect();
         Arc::new_cyclic(|me| Supervisor {
+            approvals: ApprovalBroker::new(bus.clone()),
             bus,
             adapters,
             agents: Mutex::new(HashMap::new()),
@@ -275,6 +289,85 @@ impl Supervisor {
         self.bus.last_seq()
     }
 
+    /// The approval broker for every agent this supervisor knows.
+    pub fn approvals(&self) -> &ApprovalBroker {
+        &self.approvals
+    }
+
+    /// An owning handle, for work that must outlive a `&self` caller.
+    pub(crate) fn arc(&self) -> Option<Arc<Supervisor>> {
+        self.me.upgrade()
+    }
+
+    /// A `PermissionRequest` hook for a live agent starts: `running →
+    /// awaitingApproval` (if running). Returns `None` if the agent is unknown
+    /// or already terminal. Every `Some` must be paired with
+    /// [`Supervisor::end_approval`].
+    pub(crate) async fn begin_approval(&self, agent_id: &str) -> Option<ApprovalTarget> {
+        let _t = self.transitions.lock().await;
+        let (target, publish) = {
+            let mut agents = self.lock();
+            let e = agents.get_mut(agent_id)?;
+            if e.state.is_terminal() {
+                return None;
+            }
+            e.awaiting += 1;
+            let publish = e.state == AgentState::Running;
+            if publish {
+                e.state = AgentState::AwaitingApproval;
+            }
+            let target = ApprovalTarget {
+                task_id: e.task_id.clone(),
+                provider: e.provider.clone(),
+                model: e.model.clone(),
+                cancel: e.cancel.clone(),
+            };
+            (target, publish)
+        };
+        if publish
+            && let Err(e) = self
+                .publish_state(agent_id, AgentState::AwaitingApproval, None)
+                .await
+        {
+            eprintln!("supervisor: failed to publish awaitingApproval for {agent_id}: {e}");
+        }
+        Some(target)
+    }
+
+    /// A `PermissionRequest` hook ended. When it was the last one, leave
+    /// `awaitingApproval`: back to `running`, or `idle` if the turn already
+    /// completed meanwhile. A killed agent stays put until its terminal state.
+    pub(crate) async fn end_approval(&self, agent_id: &str) {
+        let _t = self.transitions.lock().await;
+        let next = {
+            let mut agents = self.lock();
+            let Some(e) = agents.get_mut(agent_id) else {
+                return;
+            };
+            e.awaiting = e.awaiting.saturating_sub(1);
+            if e.awaiting > 0 || e.state != AgentState::AwaitingApproval || e.cancel.is_cancelled()
+            {
+                None
+            } else if e.outstanding == 0 && !e.finishing {
+                e.state = AgentState::Idle;
+                e.idle_epoch += 1;
+                Some((AgentState::Idle, Some(e.idle_epoch)))
+            } else {
+                e.state = AgentState::Running;
+                Some((AgentState::Running, None))
+            }
+        };
+        let Some((state, idle_epoch)) = next else {
+            return;
+        };
+        if let Err(e) = self.publish_state(agent_id, state, None).await {
+            eprintln!("supervisor: failed to publish {state:?} for {agent_id}: {e}");
+        }
+        if let Some(epoch) = idle_epoch {
+            self.start_idle_timer(agent_id, epoch);
+        }
+    }
+
     /// A snapshot of every agent this daemon run knows, oldest first.
     pub fn list(&self) -> Vec<AgentSummary> {
         let agents = self.lock();
@@ -291,7 +384,7 @@ impl Supervisor {
                 worktree_path: None,
                 session_id: e.session_id.clone(),
                 has_pid: false,
-                pending_approvals: 0,
+                pending_approvals: self.approvals.pending_for(id),
                 queued_messages: 0,
                 last_activity: e
                     .last_activity
@@ -370,6 +463,7 @@ impl Supervisor {
                         outstanding: 1,
                         idle_epoch: 0,
                         idle_timer: None,
+                        awaiting: 0,
                     },
                 );
             }
@@ -575,6 +669,8 @@ impl Supervisor {
             }
             e.done.clone()
         };
+        // A pending approval would block the agent from finishing.
+        self.approvals.cancel_agent(agent_id);
         if let Some(done) = done {
             let _ = tokio::time::timeout(FINISH_WAIT, wait_done(done)).await;
         }
@@ -673,6 +769,8 @@ impl Supervisor {
             }
             (e.cancel.clone(), e.handle.take(), e.done.clone())
         };
+        // Before the cancel, so a waiting hook sees `agentStopped`, not a disconnect.
+        self.approvals.cancel_agent(agent_id);
         cancel.cancel();
         let teardown = handle.map(|handle| {
             let sup = Arc::clone(self);
@@ -789,12 +887,21 @@ impl Supervisor {
         err: Option<&AdapterError>,
     ) -> Result<(), SupervisorError> {
         let _t = self.transitions.lock().await;
+        let via_running;
         let reason = {
             let mut agents = self.lock();
             let Some(e) = agents.get_mut(agent_id) else {
                 return Ok(());
             };
-            if e.state.is_terminal() || !can_transition(e.state, to) {
+            if e.state.is_terminal() {
+                return Ok(());
+            }
+            // Completing while a hook is still marked as waiting (it ended
+            // without telling us) goes through `running`, which the FSM requires.
+            via_running = e.state == AgentState::AwaitingApproval
+                && !can_transition(e.state, to)
+                && can_transition(AgentState::Running, to);
+            if !via_running && !can_transition(e.state, to) {
                 return Ok(());
             }
             e.state = to;
@@ -806,6 +913,11 @@ impl Supervisor {
                 .map(str::to_string)
                 .or_else(|| e.finish_reason.clone())
         };
+        self.approvals.cancel_agent(agent_id);
+        if via_running {
+            self.publish_state(agent_id, AgentState::Running, None)
+                .await?;
+        }
         #[cfg(test)]
         {
             let ms = self.conclude_delay_ms.load(Ordering::SeqCst);
@@ -926,6 +1038,124 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             Ok(())
         }
+    }
+
+    /// Runs until cancelled.
+    struct WaitAdapter;
+
+    #[async_trait]
+    impl Adapter for WaitAdapter {
+        fn provider(&self) -> &'static str {
+            "wait"
+        }
+        async fn run(&self, ctx: RunContext) -> Result<(), AdapterError> {
+            ctx.cancel.cancelled().await;
+            Err(AdapterError::Cancelled)
+        }
+    }
+
+    async fn waiting_agent() -> (Arc<Supervisor>, Arc<EventBus>, String) {
+        let store = Store::open_memory().await.unwrap();
+        let bus = Arc::new(EventBus::new(store, 64));
+        let sup = Supervisor::new(
+            bus.clone(),
+            vec![Arc::new(WaitAdapter)],
+            SupervisorConfig::default(),
+        );
+        let id = sup
+            .dispatch(DispatchParams {
+                prompt: "p".into(),
+                provider: "wait".into(),
+                model: None,
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                context: None,
+                worktree: false,
+                finish_after_first_result: false,
+                resume_session_id: None,
+            })
+            .await
+            .unwrap()
+            .agent_id;
+        // Let the agent task publish `running`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        (sup, bus, id)
+    }
+
+    async fn states(bus: &EventBus, id: &str) -> Vec<AgentState> {
+        bus.store()
+            .events_after(Some(id), 0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EventKind::State)
+            .map(|e| {
+                serde_json::from_value::<StatePayload>(e.payload)
+                    .unwrap()
+                    .state
+            })
+            .collect()
+    }
+
+    fn turn_completed_draft(sup: &Supervisor, id: &str) -> EventDraft {
+        let task_id = sup.lock().get(id).unwrap().task_id.clone();
+        EventDraft {
+            agent_id: id.to_string(),
+            task_id: Some(task_id),
+            provider: "wait".into(),
+            model: None,
+            kind: EventKind::TurnCompleted,
+            payload: serde_json::json!({"ok": true, "subtype": "success"}),
+            usage: None,
+        }
+    }
+
+    /// A turn that completes while a hook is still waiting leaves the agent
+    /// `awaitingApproval`; when the hook ends it goes straight to `idle`.
+    #[tokio::test]
+    async fn turn_completed_while_awaiting_ends_idle() {
+        let (sup, bus, id) = waiting_agent().await;
+        assert!(sup.begin_approval(&id).await.is_some());
+        sup.turn_completed(&id, turn_completed_draft(&sup, &id))
+            .await
+            .unwrap();
+        assert_eq!(sup.state(&id), Some(AgentState::AwaitingApproval));
+        sup.end_approval(&id).await;
+        assert_eq!(sup.state(&id), Some(AgentState::Idle));
+        assert_eq!(
+            states(&bus, &id).await,
+            vec![
+                AgentState::Created,
+                AgentState::Running,
+                AgentState::AwaitingApproval,
+                AgentState::Idle
+            ]
+        );
+        sup.kill(&id).await.unwrap();
+    }
+
+    /// Completion decided while still `awaitingApproval` is recorded via
+    /// `running` (the FSM has no `awaitingApproval → completed`).
+    #[tokio::test]
+    async fn completion_while_awaiting_is_recorded() {
+        let (sup, bus, id) = waiting_agent().await;
+        assert!(sup.begin_approval(&id).await.is_some());
+        sup.conclude(&id, AgentState::Completed, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            states(&bus, &id).await,
+            vec![
+                AgentState::Created,
+                AgentState::Running,
+                AgentState::AwaitingApproval,
+                AgentState::Running,
+                AgentState::Completed
+            ]
+        );
+        // The hook ending afterwards changes nothing.
+        sup.end_approval(&id).await;
+        assert_eq!(sup.state(&id), Some(AgentState::Completed));
+        assert!(sup.begin_approval(&id).await.is_none());
     }
 
     /// The agent task decides `completed` before the kill grace ends but is still

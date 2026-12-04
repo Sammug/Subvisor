@@ -456,3 +456,163 @@ async fn agent_stop_kills_helm_agent() {
     let r = c.call("agent.finish", json!({"agentId": "nope"})).await;
     assert_eq!(r["error"]["code"], -32001, "{r}");
 }
+
+#[tokio::test]
+async fn approval_over_rpc() {
+    let s = start(fake(10, None), 1024).await;
+    let mut ide = Client::connect(s.port).await;
+    ide.hello().await;
+    let r = ide
+        .call(
+            "task.dispatch",
+            json!({"prompt": "x", "provider": "fake", "cwd": cwd()}),
+        )
+        .await;
+    let agent = r["result"]["agentId"].as_str().unwrap().to_string();
+
+    // `helm hook` for that agent: its response arrives only once answered.
+    let mut hook = Client::connect(s.port).await;
+    hook.hello().await;
+    let req = json!({"jsonrpc": "2.0", "id": 99, "method": "hook.report", "params": {
+        "event": "PermissionRequest",
+        "helmAgentId": agent,
+        "payload": {"hook_event_name": "PermissionRequest", "tool_name": "Write",
+                    "tool_input": {"file_path": "/tmp/hello.txt", "content": "hi"},
+                    "permission_suggestions": []},
+    }});
+    hook.send_raw(&req.to_string()).await;
+
+    let mut approval = Value::Null;
+    for _ in 0..200 {
+        let r = ide.call("approvals.list", json!({})).await;
+        if let Some(a) = r["result"]["approvals"].as_array().and_then(|a| a.first()) {
+            approval = a.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(approval["agentId"], json!(agent), "{approval}");
+    assert_eq!(approval["toolName"], "Write");
+    assert_eq!(approval["filePath"], "/tmp/hello.txt");
+    assert_eq!(approval["origin"], "helm");
+    let ap = approval["approvalId"].as_str().unwrap().to_string();
+
+    let r = ide.call("agents.list", json!({})).await;
+    let summary = &r["result"]["agents"][0];
+    assert_eq!(summary["pendingApprovals"], 1, "{r}");
+    assert_eq!(summary["state"], "awaitingApproval", "{r}");
+
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": ap, "decision": "none"}),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": "ap_nope", "decision": "allow"}),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], -32007, "{r}");
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": ap, "decision": "allow"}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    let r = ide
+        .call(
+            "approval.respond",
+            json!({"approvalId": ap, "decision": "deny"}),
+        )
+        .await;
+    assert_eq!(r["error"]["code"], -32008, "{r}");
+
+    let resp = hook.read_json().await;
+    assert_eq!(resp["id"], 99);
+    assert_eq!(
+        resp["result"],
+        json!({"output": {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                  "decision": {"behavior": "allow"}}}}),
+        "{resp}"
+    );
+    let r = ide.call("approvals.list", json!({})).await;
+    assert_eq!(r["result"], json!({"approvals": []}), "{r}");
+
+    // Other events and unknown agents: no output.
+    let r = hook
+        .call(
+            "hook.report",
+            json!({"event": "PermissionRequest", "helmAgentId": "ag_nope",
+                   "payload": {"tool_name": "Bash", "tool_input": {}}}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+    let r = hook
+        .call(
+            "hook.report",
+            json!({"event": "Stop", "helmAgentId": agent, "payload": {}}),
+        )
+        .await;
+    assert_eq!(r["result"], json!({}), "{r}");
+}
+
+#[tokio::test]
+async fn hook_disconnect_resolves_helm_approval() {
+    let s = start(fake(10, None), 1024).await;
+    let mut ide = Client::connect(s.port).await;
+    ide.hello().await;
+    let r = ide
+        .call(
+            "task.dispatch",
+            json!({"prompt": "x", "provider": "fake", "cwd": cwd()}),
+        )
+        .await;
+    let agent = r["result"]["agentId"].as_str().unwrap().to_string();
+    let mut hook = Client::connect(s.port).await;
+    hook.hello().await;
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "hook.report", "params": {
+        "event": "PermissionRequest", "helmAgentId": agent,
+        "payload": {"tool_name": "Bash", "tool_input": {"command": "ls"}},
+    }});
+    hook.send_raw(&req.to_string()).await;
+    let mut pending = 0;
+    for _ in 0..200 {
+        let r = ide.call("approvals.list", json!({})).await;
+        pending = r["result"]["approvals"].as_array().unwrap().len();
+        if pending == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pending, 1);
+    drop(hook);
+    let mut state = Value::Null;
+    for _ in 0..200 {
+        let r = ide.call("agents.list", json!({})).await;
+        state = r["result"]["agents"][0].clone();
+        if state["pendingApprovals"] == 0 && state["state"] == "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state["pendingApprovals"], 0, "{state}");
+    assert_eq!(state["state"], "running", "{state}");
+    let evs = s
+        .bus
+        .store()
+        .events_after(Some(&agent), 0, 1000)
+        .await
+        .unwrap();
+    let resolved: Vec<&Value> = evs
+        .iter()
+        .filter(|e| e.kind == helm_protocol::EventKind::ApprovalResolved)
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["by"], "hookDisconnected");
+    assert_eq!(resolved[0]["decision"], "none");
+}

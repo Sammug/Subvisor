@@ -11,13 +11,15 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use helm_core::RequestCtx;
+use helm_core::approvals::ApprovalError;
 use helm_core::supervisor::SupervisorError;
 use helm_protocol::Event;
 use helm_protocol::rpc::{codes, methods};
 use helm_protocol::{
-    AgentIdParams, AgentStateResult, AgentsListResult, DispatchParams, HelloParams, HelloResult,
-    InjectParams, InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError,
-    RpcRequest, RpcResponse, SubscribeParams,
+    AgentIdParams, AgentStateResult, AgentsListResult, ApprovalDecision, ApprovalRespondParams,
+    ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams, InjectParams,
+    InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError, RpcRequest,
+    RpcResponse, SubscribeParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -130,6 +132,10 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
 }
 
 fn sup_err(e: SupervisorError) -> RpcError {
+    rpc_err(e.rpc_code(), e.to_string())
+}
+
+fn approval_err(e: ApprovalError) -> RpcError {
     rpc_err(e.rpc_code(), e.to_string())
 }
 
@@ -408,12 +414,7 @@ impl Conn {
 
 /// Every request except `session.hello` and `events.subscribe`, run in its own
 /// task after hello.
-async fn call(
-    state: &AppState,
-    req: RpcRequest,
-    // Consumed by `hook.report` (approvals) in a later task.
-    #[cfg_attr(not(test), allow(unused_variables))] ctx: RequestCtx,
-) -> Result<Value, RpcError> {
+async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Value, RpcError> {
     match req.method.as_str() {
         methods::TASK_DISPATCH => {
             let p: DispatchParams = parse_params(req.params)?;
@@ -457,6 +458,29 @@ async fn call(
             let agent_state = state.supervisor.kill(&p.agent_id).await.map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
+        // Waits (watching `ctx.conn_closed`) until a PermissionRequest is answered.
+        methods::HOOK_REPORT => {
+            let p: HookReportParams = parse_params(req.params)?;
+            to_result(&helm_core::hooks::handle_hook(&state.supervisor, p, ctx).await)
+        }
+        methods::APPROVAL_RESPOND => {
+            let p: ApprovalRespondParams = parse_params(req.params)?;
+            if p.decision == ApprovalDecision::None {
+                return Err(rpc_err(
+                    codes::INVALID_PARAMS,
+                    "decision must be \"allow\" or \"deny\"",
+                ));
+            }
+            state
+                .supervisor
+                .approvals()
+                .respond(&p.approval_id, p.decision, p.message)
+                .map_err(approval_err)?;
+            Ok(json!({}))
+        }
+        methods::APPROVALS_LIST => to_result(&ApprovalsListResult {
+            approvals: state.supervisor.approvals().pending(),
+        }),
         #[cfg(test)]
         m if m.starts_with("test.") => tests::call(m, req.params, &ctx).await,
         other => Err(rpc_err(
