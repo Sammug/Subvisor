@@ -5,6 +5,7 @@ pub mod bus;
 mod ctx;
 pub mod fsm;
 pub mod hooks;
+pub mod ide_context;
 pub mod redact;
 pub mod supervisor;
 pub mod terminal;

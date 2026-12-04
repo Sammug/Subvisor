@@ -54,3 +54,7 @@ Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700
 | `hookDisconnected` | "Answered in terminal" (the terminal prompt was answered, or the session went away) | "Timed out" (the hook's connection dropped, e.g. Claude Code's 1 h hook timeout) |
 | `timedOut` | "Timed out — answer in terminal" | "Not asked: no approvals client connected (denied)" |
 | `agentStopped` | "Agent stopped" | "Agent stopped" |
+
+## IDE context
+
+`task.dispatch.context` (`file`, `selection`, `diagnostics`, `branch`) is delivered to the agent as part of its first user message: the daemon appends a blank line and an `<ide-context>` block to `prompt` (lines `File:`, `Branch:`, `Selection (lines a-b):` in a code fence that is longer than any backtick run in the text, `Diagnostics:` as `- <severity> line <n>: <message>`; absent parts are omitted). Values are inserted verbatim. With no context, or an empty one, the prompt is sent unchanged. A block over 200,000 characters has the selection text truncated first, then the diagnostics, each marked `… (truncated)`. The `message.user` event for that first message records exactly the text the agent received (after the usual redaction). `resumeSessionId` dispatches are unaffected unless they carry context.

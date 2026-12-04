@@ -9,7 +9,9 @@ use helm_adapters::{Adapter, AdapterError, RunContext};
 use helm_core::bus::EventBus;
 use helm_core::supervisor::{Supervisor, SupervisorConfig, SupervisorError};
 use helm_protocol::payloads::{ErrorPayload, StatePayload};
-use helm_protocol::rpc::{DispatchParams, InjectDelivery, codes};
+use helm_protocol::rpc::{
+    Diagnostic, DispatchContext, DispatchParams, InjectDelivery, Selection, codes,
+};
 use helm_protocol::{AgentState, Event, EventKind};
 use helm_store::Store;
 
@@ -998,4 +1000,66 @@ async fn dispatch_with_worktree_outside_repo_is_not_a_repo() {
     p.worktree = true;
     let e = sup.dispatch(p).await.unwrap_err();
     assert_eq!(e.rpc_code(), codes::NOT_A_REPO);
+}
+
+/// `task.dispatch.context` reaches Claude as an `<ide-context>` block in the
+/// first stdin message, and `message.user` records exactly that text.
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_context_reaches_agent_first_message() {
+    let d = tempfile::tempdir().unwrap();
+    let stdin = d.path().join("stdin.txt");
+    let (sup, bus) = conversation_sup(
+        d.path(),
+        &[("FAKE_CLAUDE_STDIN_OUT", stdin.display().to_string())],
+        SupervisorConfig::default(),
+    )
+    .await;
+    let mut p = conversation("claude-code");
+    p.prompt = "fix it".into();
+    p.context = Some(DispatchContext {
+        file: Some("app/src/Main.kt".into()),
+        branch: Some("feature/x".into()),
+        selection: Some(Selection {
+            start_line: 3,
+            end_line: 4,
+            text: "val a = 1".into(),
+        }),
+        diagnostics: vec![Diagnostic {
+            severity: "error".into(),
+            line: 4,
+            message: "Unresolved reference: c".into(),
+        }],
+    });
+    let id = sup.dispatch(p).await.unwrap().agent_id;
+    wait_for("first turn", async || {
+        sup.state(&id) == Some(AgentState::Idle)
+    })
+    .await;
+    let first = std::fs::read_to_string(&stdin)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let content = serde_json::from_str::<serde_json::Value>(&first).unwrap()["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for needle in [
+        "fix it\n\n<ide-context>\n",
+        "File: app/src/Main.kt\n",
+        "Branch: feature/x\n",
+        "Selection (lines 3-4):\n```\nval a = 1\n```\n",
+        "- error line 4: Unresolved reference: c\n</ide-context>",
+    ] {
+        assert!(content.contains(needle), "{needle:?} not in {content:?}");
+    }
+    let evs = events(&bus, &id).await;
+    let user = evs
+        .iter()
+        .find(|e| e.kind == EventKind::MessageUser)
+        .unwrap();
+    assert_eq!(user.payload["text"].as_str().unwrap(), content);
+    sup.finish(&id).await.unwrap();
 }

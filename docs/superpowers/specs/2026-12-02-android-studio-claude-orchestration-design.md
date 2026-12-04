@@ -169,7 +169,7 @@ Today a Helm-run agent is one prompt and one result. To accept messages, the ada
   The `--permission-prompts` setting is decided by the spike (§5.4).
 - **Prompt and messages:** the first prompt and every later message are written to stdin as stream-json user messages, and stdin stays open.
 - **States:**
-  - After a `result` line, the agent goes to **idle** (waiting for a message), not `completed`.
+  - After the turn settles (every sent message acknowledged; see ADR-0002), the agent goes to **idle** (waiting for a message), not `completed`.
   - A message moves it back to **running**.
   - **Done** (UI) or `agent.finish` (RPC) closes stdin. The agent then reaches `completed` or `failed` from the last result.
   - **Stop** is the kill path, ending in `killed`.

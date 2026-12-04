@@ -776,6 +776,8 @@ impl Supervisor {
                 "invalid resumeSessionId {id:?}: must be non-empty, not start with '-', and use only [A-Za-z0-9_-]"
             )));
         }
+        // What Claude receives and what `message.user` records.
+        let first_message = crate::ide_context::render_first_message(&p.prompt, p.context.as_ref());
         let cwd = PathBuf::from(&p.cwd);
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(SupervisorError::InvalidCwd(p.cwd));
@@ -858,7 +860,7 @@ impl Supervisor {
                 &agent_id,
                 EventKind::MessageUser,
                 to_value(&MessagePayload {
-                    text: p.prompt.clone(),
+                    text: first_message.clone(),
                 }),
             )
             .await?;
@@ -890,7 +892,7 @@ impl Supervisor {
         });
         let ctx = RunContext {
             agent_id: agent_id.clone(),
-            prompt: p.prompt,
+            prompt: first_message,
             model: p.model,
             cwd,
             sink,
