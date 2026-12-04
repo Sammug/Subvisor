@@ -147,16 +147,28 @@ internal class AgentDetailPanel(
                 }
         }
         scope.launch {
-            combine(selected, approvals.cards, connection.agents) { id, cards, agents ->
+            combine(selected, approvals.cards, connection.agents, connection.daemonSettings) { id, cards, agents, settings ->
                 val a = id?.let { agents[it] }
-                CardsView(id, cards.filter { it.approval.agentId == id }, a?.let(::displayTitle) ?: id.orEmpty(), a?.cwd?.ifEmpty { null })
+                CardsView(
+                    id,
+                    cards.filter { it.approval.agentId == id },
+                    a?.let(::displayTitle) ?: id.orEmpty(),
+                    a?.cwd?.ifEmpty { null },
+                    settings?.terminalApprovalTimeoutSecs,
+                )
             }
                 .conflate()
                 .collect { v -> withContext(Dispatchers.EDT) { if (!disposed && v.agentId == selected.value) renderCards(v) } }
         }
     }
 
-    private data class CardsView(val agentId: String?, val cards: List<CardModel>, val agentTitle: String, val cwd: String?)
+    private data class CardsView(
+        val agentId: String?,
+        val cards: List<CardModel>,
+        val agentTitle: String,
+        val cwd: String?,
+        val timeoutSecs: Long? = null,
+    )
 
     /** What [approvalSlot] shows. EDT. */
     private var shownCards: CardsView? = null
@@ -169,7 +181,7 @@ internal class AgentDetailPanel(
         val ids = v.cards.map { it.approval.approvalId }.toSet()
         cardViews.keys.filter { it !in ids }.forEach { cardViews.remove(it)?.dispose() }
         for (c in v.cards) {
-            cardViews.getOrPut(c.approval.approvalId) { ApprovalCard(project, scope, c) }.update(c, v.agentTitle, v.cwd)
+            cardViews.getOrPut(c.approval.approvalId) { ApprovalCard(project, scope, c) }.update(c, v.agentTitle, v.cwd, v.timeoutSecs)
         }
         if (!sameCards) {
             // Only when cards come or go: re-adding a component drops a focused button's focus.

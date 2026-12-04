@@ -23,6 +23,7 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.toolwindow.HelmProjectScope
 import dev.helm.jetbrains.toolwindow.str
 import dev.helm.jetbrains.toolwindow.summarizeArgs
+import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +56,18 @@ internal fun cardText(a: Approval, agentTitle: String): CardText {
         val target = input.str("file_path") ?: input.str("notebook_path") ?: a.filePath ?: summarizeArgs(a.toolInput)
         CardText(title, target, null)
     }
+}
+
+/**
+ * One line on each card saying what happens if nobody answers here, which differs by origin (spec §5.4): a Helm-run
+ * agent waits; a terminal session falls back to its terminal prompt after the daemon's IDE-first timeout
+ * ([timeoutSecs], `settings.terminalApprovalTimeoutSecs`; null when unknown, 0 when it doesn't wait at all).
+ */
+internal fun originHint(origin: AgentOrigin, timeoutSecs: Long?): String = when {
+    origin == AgentOrigin.Helm -> HelmBundle.message("approval.hint.helm")
+    timeoutSecs == null -> HelmBundle.message("approval.hint.terminal.unknown")
+    timeoutSecs <= 0 -> HelmBundle.message("approval.hint.terminal.off")
+    else -> HelmBundle.message("approval.hint.terminal", timeoutSecs.toString())
 }
 
 /** How a card answers: [answer] in production; tests pass their own. */
@@ -104,6 +117,7 @@ internal class ApprovalCard(
     private val title = JBLabel().apply { font = JBFont.label().asBold() }
     private val target = JBLabel().apply { font = monospaced() }
     private val detail = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
+    internal val hint = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     private val reason = JBLabel().apply { foreground = NamedColorUtil.getErrorForeground() }
     private val raw = JBTextArea().apply {
         isEditable = false
@@ -133,7 +147,7 @@ internal class ApprovalCard(
         val text = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             isOpaque = false
-            listOf(title, target, detail, maskedNote, reason, rawPane).forEach {
+            listOf(title, target, detail, hint, maskedNote, reason, rawPane).forEach {
                 it.alignmentX = JComponent.LEFT_ALIGNMENT
                 add(it)
             }
@@ -149,8 +163,11 @@ internal class ApprovalCard(
 
     val approvalId: String get() = model.approval.approvalId
 
-    /** Shows [m]; recomputes the preview when the approval itself changed (e.g. its input upgraded from `approvals.list`). */
-    fun update(m: CardModel, agentTitle: String, cwd: String?) {
+    /**
+     * Shows [m]; recomputes the preview when the approval itself changed (e.g. its input upgraded from
+     * `approvals.list`). [timeoutSecs]: the daemon's terminal approval timeout, for [originHint].
+     */
+    fun update(m: CardModel, agentTitle: String, cwd: String?, timeoutSecs: Long? = null) {
         val reload = preview == null || m.approval != model.approval || cwd != this.cwd
         model = m
         this.agentTitle = agentTitle
@@ -161,6 +178,7 @@ internal class ApprovalCard(
         target.toolTipText = t.target.takeIf { it.isNotEmpty() }
         detail.text = t.detail.orEmpty()
         detail.isVisible = !t.detail.isNullOrEmpty()
+        hint.text = originHint(m.approval.origin, timeoutSecs)
         maskedNote.isVisible = m.inputMasked
         renderStatus()
         if (reload) refreshPreview()

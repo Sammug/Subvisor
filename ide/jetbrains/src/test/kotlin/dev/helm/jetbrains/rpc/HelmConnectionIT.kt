@@ -155,6 +155,47 @@ class HelmConnectionIT {
         assertTrue(out, out.contains("\"behavior\":\"allow\""))
     }
 
+    /** A discovery file whose pid now belongs to another process (here: this JVM) means Stopped, not Connecting. */
+    @Test
+    fun stale_discovery_pid_is_stopped(): Unit = runBlocking {
+        daemon.home.resolve("daemon.json").writeText(
+            """{"port":1,"token":"t","pid":${ProcessHandle.current().pid()},"version":"0"}""",
+        )
+        val conn = connection()
+        val states = Collections.synchronizedList(mutableListOf<ConnState>())
+        scope.launch { conn.state.collect { states += it } }
+        conn.connectNow()
+        delay(2500) // more than one discovery poll
+        assertEquals(listOf<ConnState>(ConnState.Stopped), synchronized(states) { states.distinct() })
+    }
+
+    /**
+     * A daemon that is running but can't be synced with (here: the token in the discovery file is wrong) is reported:
+     * the error is kept for the status bar, and notified once, not on every retry. Fixed, it connects and clears.
+     */
+    @Test
+    fun sync_error_is_reported_once_and_cleared(): Unit = runBlocking {
+        val info = startDaemon()
+        val file = daemon.home.resolve("daemon.json")
+        val good = file.readText()
+        file.writeText(good.replace(info.token, "wrong" + info.token))
+        val notified = Collections.synchronizedList(mutableListOf<SyncError>())
+        val conn = HelmConnection(scope, daemon.discovery, notifySyncError = { notified += it })
+
+        val error = withTimeout(5.seconds) { conn.syncError.first { it != null } }!!
+        assertEquals(info.version, error.daemonVersion)
+        assertTrue(error.message, error.message.contains("401"))
+        assertEquals(ConnState.Connecting, conn.state.value)
+        withTimeout(10.seconds) { while (notified.isEmpty()) delay(50) }
+        delay(3500) // at least one more failed attempt (backoff 1 s, 2 s, …)
+        assertEquals(listOf(error), notified.toList())
+
+        file.writeText(good)
+        conn.connectNow()
+        connected(conn, info.pid)
+        assertEquals(null, conn.syncError.value)
+    }
+
     @Test
     fun call_without_daemon_throws_not_connected(): Unit = runBlocking {
         val conn = connection()

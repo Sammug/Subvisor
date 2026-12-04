@@ -63,6 +63,7 @@ class DaemonLauncherTest {
         timeout: Duration,
         agents: List<AgentSummary> = emptyList(),
         confirm: suspend (Int) -> Boolean = { true },
+        awaitConnected: suspend () -> Unit = {},
     ) = DaemonLauncher(
         scope = scope,
         discovery = DaemonDiscovery(env = { if (it == "HELM_HOME") home.path else null }, userHome = { tmp.root.path }),
@@ -71,6 +72,7 @@ class DaemonLauncherTest {
         agents = { agents },
         confirmStop = confirm,
         timeout = timeout,
+        awaitConnected = awaitConnected,
     )
 
     private fun agent(state: AgentState) = AgentSummary(
@@ -90,6 +92,17 @@ class DaemonLauncherTest {
         val result = l.start()
         assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
         assertTrue(File(home, "daemon.json").exists())
+        assertFalse(l.starting.value)
+    }
+
+    /** "Helm: Starting…" lasts until the plugin is connected, not just until the discovery file exists. */
+    @Test
+    fun starting_lasts_until_connected() = runBlocking {
+        val seen = mutableListOf<Boolean>()
+        lateinit var l: DaemonLauncher
+        l = launcher(writesDiscoveryAfter(0), timeout = 10.seconds, awaitConnected = { seen += l.starting.value })
+        assertTrue(l.start().isSuccess)
+        assertEquals("waited for the connection once, while still starting", listOf(true), seen)
         assertFalse(l.starting.value)
     }
 

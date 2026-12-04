@@ -51,3 +51,12 @@ open class DaemonDiscovery(
 
 /** Discovery from the real environment. */
 object Discovery : DaemonDiscovery(env = System::getenv, userHome = { System.getProperty("user.home") })
+
+/**
+ * Whether [pid] is a live `helmd`: alive, and its executable's file name is `helmd`. A stale discovery file's pid may
+ * belong to an unrelated process by now; neither the launcher nor the connection treats that as a running daemon.
+ */
+internal fun isHelmdProcess(pid: Long): Boolean = ProcessHandle.of(pid).map(::isHelmdProcess).orElse(false)
+
+internal fun isHelmdProcess(h: ProcessHandle): Boolean =
+    h.isAlive && h.info().command().map { java.io.File(it).name.removeSuffix(".exe") == "helmd" }.orElse(false)

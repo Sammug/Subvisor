@@ -99,6 +99,12 @@ class AgentActionsTest {
         assertEquals("Stop at next tool call", AgentActions.stopLabel(term(AgentState.Running)))
     }
 
+    /** While (re)connecting the daemon may well be running: say what is true. */
+    @Test
+    fun not_connected_copy() {
+        assertEquals("Not connected to Helm", AgentActions.describe(dev.helm.jetbrains.rpc.NotConnected()))
+    }
+
     @Test
     fun worktree_error_changed_files() {
         val e = RpcException(-32012, "dirty", buildJsonObject { putJsonArray("changedFiles") { add("a.kt"); add("b.kt") } })

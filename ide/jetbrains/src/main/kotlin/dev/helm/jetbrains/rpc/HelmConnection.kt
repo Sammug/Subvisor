@@ -4,6 +4,7 @@ import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.PluginId
+import dev.helm.jetbrains.ui.notifySyncFailed
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
@@ -53,6 +54,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.serializer
+import java.net.http.WebSocketHandshakeException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -67,6 +69,12 @@ sealed interface ConnState {
     /** Synced and following live events. [info] has its token blanked: the token is never kept. */
     data class Connected(val info: DaemonInfo, val approvalsAvailable: Boolean) : ConnState
 }
+
+/**
+ * Why the plugin can't sync with a running daemon (an older or incompatible `helmd`, a refused connection…): the last
+ * failure of a connection attempt that never got to [ConnState.Connected]. [daemonVersion] is from the discovery file.
+ */
+data class SyncError(val message: String, val daemonVersion: String)
 
 /**
  * The plugin's single connection to `helmd`. Everything else renders [state], [agents] and [approvals], and
@@ -84,9 +92,11 @@ sealed interface ConnState {
 class HelmConnection internal constructor(
     private val scope: CoroutineScope,
     private val discovery: DaemonDiscovery,
+    /** Called (off the EDT) once per distinct [SyncError] that repeats on consecutive attempts. */
+    private val notifySyncError: (SyncError) -> Unit = {},
 ) {
     /** Used by the platform. */
-    constructor(scope: CoroutineScope) : this(scope, Discovery)
+    constructor(scope: CoroutineScope) : this(scope, Discovery, ::notifySyncFailed)
 
     private val _state = MutableStateFlow<ConnState>(ConnState.Stopped)
     private val _agents = MutableStateFlow<Map<String, AgentSummary>>(emptyMap())
@@ -94,6 +104,20 @@ class HelmConnection internal constructor(
     private val _redacted = MutableStateFlow<Set<String>>(emptySet())
 
     val state: StateFlow<ConnState> = _state.asStateFlow()
+
+    private val _syncError = MutableStateFlow<SyncError?>(null)
+
+    /** While a running daemon can't be synced with (state [ConnState.Connecting]): why. Null otherwise. */
+    val syncError: StateFlow<SyncError?> = _syncError.asStateFlow()
+
+    /** The previous attempt's failure, and the errors notified since the last successful sync. Used by [run] only. */
+    private var lastFailure: SyncError? = null
+    private val notified = LinkedHashSet<SyncError>()
+
+    private val _settings = MutableStateFlow<Settings?>(null)
+
+    /** The daemon's settings (`settings.get` on connect, then [settingsSaved]); null while not connected. */
+    val daemonSettings: StateFlow<Settings?> = _settings.asStateFlow()
 
     /** Agents by id, in the order first seen. */
     val agents: StateFlow<Map<String, AgentSummary>> = _agents.asStateFlow()
@@ -148,6 +172,17 @@ class HelmConnection internal constructor(
     /** Retry now: re-read the discovery file, or end the current backoff wait. */
     fun connectNow() {
         wake.trySend(Unit)
+    }
+
+    /** [connectNow], then waits up to [timeout] for [ConnState.Connected]. */
+    suspend fun awaitConnected(timeout: Duration) {
+        connectNow()
+        withTimeoutOrNull(timeout) { state.first { it is ConnState.Connected } }
+    }
+
+    /** The settings `settings.set` returned (from the settings page). */
+    fun settingsSaved(s: Settings) {
+        if (state.value is ConnState.Connected) _settings.value = s
     }
 
     /**
@@ -213,7 +248,8 @@ class HelmConnection internal constructor(
         var backoff = INITIAL_BACKOFF
         var retryAfterDelay = false
         while (true) {
-            val info = withContext(Dispatchers.IO) { discovery.read() }?.takeIf { pidAlive(it.pid) }
+            // Not just alive: a stale file's pid may belong to another process by now (as DaemonLauncher checks).
+            val info = withContext(Dispatchers.IO) { discovery.read()?.takeIf { isHelmdProcess(it.pid) } }
             if (info == null) {
                 setStopped()
                 backoff = INITIAL_BACKOFF
@@ -228,15 +264,40 @@ class HelmConnection internal constructor(
                 retryAfterDelay = false
                 continue // the daemon may have stopped or moved meanwhile
             }
-            if (session(info)) backoff = INITIAL_BACKOFF
+            val failure = session(info)
+            if (failure == null) {
+                backoff = INITIAL_BACKOFF
+                lastFailure = null
+                notified.clear()
+            } else {
+                syncFailed(SyncError(describeSyncFailure(failure), info.version))
+            }
             retryAfterDelay = true
         }
     }
 
-    /** Runs one connection until it ends. Returns whether it got as far as [ConnState.Connected]. */
-    private suspend fun session(info: DaemonInfo): Boolean {
+    /**
+     * Shows [e] in [syncError], and notifies it when the previous attempt failed the same way (a daemon that is just
+     * stopping or starting fails once, not twice in a row) and it hasn't been notified since the last sync.
+     */
+    private fun syncFailed(e: SyncError) {
+        _syncError.value = e
+        if (e == lastFailure && notified.add(e)) {
+            if (notified.size > MAX_NOTIFIED) notified.remove(notified.first())
+            LOG.warn("cannot sync with helmd ${e.daemonVersion}: ${e.message}")
+            notifySyncError(e)
+        }
+        lastFailure = e
+    }
+
+    /**
+     * Runs one connection until it ends. Returns null when it got as far as [ConnState.Connected], else why it
+     * didn't.
+     */
+    private suspend fun session(info: DaemonInfo): Exception? {
         val client = RpcClient(info, scope)
         var reached = false
+        var failure: Exception? = null
         try {
             coroutineScope {
                 client.request<HelloParams, HelloResult>("session.hello", hello(approvals = true))
@@ -264,6 +325,8 @@ class HelmConnection internal constructor(
                 client.request<SubscribeParams, JsonObject>("events.subscribe", SubscribeParams(afterSeq = afterSeq))
 
                 live = client
+                _settings.value = settings
+                _syncError.value = null
                 _state.value = ConnState.Connected(info.copy(token = ""), settings.approvalsAvailable == true)
                 reached = true
                 LOG.info("connected to helmd on port ${info.port}")
@@ -276,8 +339,10 @@ class HelmConnection internal constructor(
             currentCoroutineContext().job.let { if (it.isCancelled) throw e }
         } catch (e: Exception) {
             LOG.info("cannot sync with helmd on port ${info.port}: ${e.message}")
+            failure = e
         } finally {
             live = null
+            _settings.value = null
             client.close()
             withContext(NonCancellable) {
                 fold.withLock {
@@ -288,7 +353,7 @@ class HelmConnection internal constructor(
                 }
             }
         }
-        return reached
+        return if (reached) null else failure ?: NotConnected("connection to helmd closed")
     }
 
     private suspend fun refresh(block: suspend () -> Unit) {
@@ -431,6 +496,8 @@ class HelmConnection internal constructor(
 
     private suspend fun setStopped() {
         // Agents are kept (with their last known state) so open views survive a daemon restart.
+        _syncError.value = null
+        lastFailure = null
         _state.value = ConnState.Stopped
         fold.withLock {
             _approvals.value = emptyMap()
@@ -464,6 +531,8 @@ class HelmConnection internal constructor(
         private val UPGRADE_RETRIES = listOf(1.seconds, 2.seconds, 4.seconds)
         private const val PROTOCOL = 1L
         private const val TERMINAL_PREFIX = "term_"
+        private const val MAX_NOTIFIED = 20
+        private const val MAX_SYNC_MESSAGE = 300
         private val EMPTY = JsonObject(emptyMap())
 
         private val CLIENT: String by lazy {
@@ -472,7 +541,16 @@ class HelmConnection internal constructor(
             "helm-jetbrains/$version"
         }
 
-        private fun pidAlive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+        /** A short reason for a failed sync; a refused WebSocket handshake names its HTTP status. */
+        internal fun describeSyncFailure(e: Exception): String {
+            val handshake = generateSequence<Throwable>(e) { it.cause }.filterIsInstance<WebSocketHandshakeException>().firstOrNull()
+            val text = when {
+                handshake != null -> "the daemon refused the connection (HTTP ${handshake.response.statusCode()})"
+                e is RpcException -> "${e.message} (${e.code})"
+                else -> listOfNotNull(e.message, e.cause?.message).distinct().joinToString(": ").ifEmpty { e.toString() }
+            }
+            return if (text.length > MAX_SYNC_MESSAGE) text.take(MAX_SYNC_MESSAGE - 1) + "…" else text
+        }
     }
 }
 

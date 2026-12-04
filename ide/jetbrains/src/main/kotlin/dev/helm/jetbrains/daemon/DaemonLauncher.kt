@@ -11,6 +11,7 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.rpc.Discovery
 import dev.helm.jetbrains.rpc.DaemonDiscovery
 import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.isHelmdProcess
 import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
@@ -48,6 +49,8 @@ class DaemonLauncher internal constructor(
     private val agents: () -> Collection<AgentSummary>,
     private val confirmStop: suspend (activeAgents: Int) -> Boolean,
     private val timeout: Duration,
+    /** After a successful start: wait (bounded) for the plugin's connection, so "Starting…" lasts until then. */
+    private val awaitConnected: suspend () -> Unit = {},
 ) {
     /** Used by the platform. */
     constructor(scope: CoroutineScope) : this(
@@ -58,11 +61,12 @@ class DaemonLauncher internal constructor(
         agents = { service<HelmConnection>().agents.value.values },
         confirmStop = ::confirmOnEdt,
         timeout = START_TIMEOUT,
+        awaitConnected = { service<HelmConnection>().awaitConnected(CONNECT_WAIT) },
     )
 
     private val _starting = MutableStateFlow(false)
 
-    /** True from the moment [start] spawns the daemon until it is listening (or failed). */
+    /** True from the moment [start] is called until the plugin is connected to the daemon (or the start failed). */
     val starting: StateFlow<Boolean> = _starting.asStateFlow()
 
     private val startLock = Mutex()
@@ -70,7 +74,7 @@ class DaemonLauncher internal constructor(
     fun logFile(): File = discovery.helmHome().resolve(LOG_NAME).toFile()
 
     /** The advertised daemon when its process is alive. */
-    private fun running(): DaemonInfo? = discovery.read()?.takeIf { isHelmd(it.pid) }
+    private fun running(): DaemonInfo? = discovery.read()?.takeIf { isHelmdProcess(it.pid) }
 
     /**
      * Starts `helmd` unless one is running, and waits up to 10 s for its discovery file.
@@ -80,7 +84,7 @@ class DaemonLauncher internal constructor(
         withContext(Dispatchers.IO) {
             _starting.value = true
             try {
-                doStart()
+                doStart().also { if (it.isSuccess) awaitConnected() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -132,7 +136,7 @@ class DaemonLauncher internal constructor(
         withContext(Dispatchers.IO) {
             // Never signal a pid that is not helmd: a stale file's pid may belong to an unrelated process now.
             val handle = discovery.read()?.let { ProcessHandle.of(it.pid).orElse(null) }
-                ?.takeIf { isHelmd(it) } ?: return@withContext
+                ?.takeIf { isHelmdProcess(it) } ?: return@withContext
             LOG.info("stopping helmd (pid ${handle.pid()})")
             handle.destroy()
             // Wait for exit so the status bar does not flicker back to Running.
@@ -158,11 +162,8 @@ class DaemonLauncher internal constructor(
         private val STOP_WAIT = 5.seconds
         private val POLL = 100.milliseconds
 
-        private fun isHelmd(pid: Long) = ProcessHandle.of(pid).map { isHelmd(it) }.orElse(false)
-
-        /** Alive, and its executable's file name is `helmd` (guards against reused pids). */
-        private fun isHelmd(h: ProcessHandle): Boolean =
-            h.isAlive && h.info().command().map { File(it).name == "helmd" }.orElse(false)
+        /** How long a start waits for the plugin's connection after the daemon is listening. */
+        private val CONNECT_WAIT = 10.seconds
 
         private suspend fun confirmOnEdt(active: Int): Boolean = withContext(Dispatchers.EDT) {
             Messages.showYesNoDialog(

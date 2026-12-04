@@ -15,6 +15,7 @@ import dev.helm.jetbrains.daemon.DaemonLauncher
 import dev.helm.jetbrains.daemon.TERMINAL_STATES
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.SyncError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -24,18 +25,27 @@ import kotlinx.coroutines.launch
 import java.awt.Component
 import java.awt.event.MouseEvent
 
-/** `Helm: Stopped` / `Helm: Starting…` / `Helm: Running` / `Helm: Running · N agents · M approvals` (when either is > 0). */
+/**
+ * `Helm: Stopped` / `Helm: Starting…` (the plugin is starting it) / `Helm: Connecting…` (a daemon is advertised:
+ * connecting, syncing or retrying) / `Helm: Running` / `Helm: Running · N agents · M approvals` (when either is > 0).
+ */
 internal fun statusText(state: ConnState, starting: Boolean, agents: Int, approvals: Int): String = when {
     state is ConnState.Connected ->
         if (agents > 0 || approvals > 0) {
-            // Plain interpolation, not MessageFormat: no locale grouping ("1,200").
-            HelmBundle.message("status.running.counts", agents.toString(), approvals.toString())
+            // `{0,number,0}` in the choice format: no locale grouping ("1,200").
+            HelmBundle.message("status.running.counts", agents, approvals)
         } else {
             HelmBundle.message("status.running")
         }
-    starting || state is ConnState.Connecting -> HelmBundle.message("status.starting")
+    starting -> HelmBundle.message("status.starting")
+    state is ConnState.Connecting -> HelmBundle.message("status.connecting")
     else -> HelmBundle.message("status.stopped")
 }
+
+/** The widget's tooltip: why a running daemon can't be synced with, when that is the case. */
+internal fun statusTooltip(error: SyncError?): String =
+    if (error == null) HelmBundle.message("status.tooltip")
+    else HelmBundle.message("status.syncFailed", error.message, error.daemonVersion)
 
 class HelmStatusBarWidgetFactory : StatusBarWidgetFactory {
     override fun getId(): String = WIDGET_ID
@@ -58,6 +68,9 @@ private class HelmStatusBarWidget(private val project: Project, private val scop
     @Volatile
     private var text = HelmBundle.message("status.stopped")
 
+    @Volatile
+    private var tooltip = HelmBundle.message("status.tooltip")
+
     override fun ID(): String = HelmStatusBarWidgetFactory.WIDGET_ID
 
     override fun getPresentation(): StatusBarWidget.WidgetPresentation = this
@@ -67,10 +80,12 @@ private class HelmStatusBarWidget(private val project: Project, private val scop
         val connection = service<HelmConnection>()
         val launcher = service<DaemonLauncher>()
         scope.launch(Dispatchers.EDT) {
-            combine(connection.state, launcher.starting, connection.agents, connection.approvals) { s, starting, agents, approvals ->
-                statusText(s, starting, agents.values.count { it.state !in TERMINAL_STATES }, approvals.size)
-            }.distinctUntilChanged().collect {
-                text = it
+            combine(connection.state, launcher.starting, connection.agents, connection.approvals, connection.syncError) {
+                    s, starting, agents, approvals, error ->
+                statusText(s, starting, agents.values.count { it.state !in TERMINAL_STATES }, approvals.size) to statusTooltip(error)
+            }.distinctUntilChanged().collect { (t, tip) ->
+                text = t
+                tooltip = tip
                 statusBar.updateWidget(ID())
             }
         }
@@ -84,7 +99,7 @@ private class HelmStatusBarWidget(private val project: Project, private val scop
 
     override fun getAlignment(): Float = Component.CENTER_ALIGNMENT
 
-    override fun getTooltipText(): String = HelmBundle.message("status.tooltip")
+    override fun getTooltipText(): String = tooltip
 
     override fun getClickConsumer(): Consumer<MouseEvent> = Consumer { e ->
         val group = ActionManager.getInstance().getAction("Helm.Menu") as? ActionGroup ?: return@Consumer

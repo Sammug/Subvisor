@@ -1,5 +1,6 @@
 package dev.helm.jetbrains.ui
 
+import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -9,6 +10,7 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
@@ -18,6 +20,7 @@ import dev.helm.jetbrains.hooks.HooksManager
 import dev.helm.jetbrains.hooks.manualCommands
 import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.jetbrains.rpc.HelmConnection
+import dev.helm.jetbrains.rpc.SyncError
 import dev.helm.jetbrains.toolwindow.HelmToolWindowFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,6 +30,16 @@ internal fun notifyStartFailed(project: Project?, message: String) {
     NotificationGroupManager.getInstance().getNotificationGroup("Helm")
         .createNotification(HelmBundle.message("notification.start.failed.title"), message, NotificationType.ERROR)
         .notify(project)
+}
+
+/** A running daemon the plugin can't sync with (see `HelmConnection.syncError`), with a way out: Stop Helm. */
+internal fun notifySyncFailed(e: SyncError) {
+    NotificationGroupManager.getInstance().getNotificationGroup("Helm")
+        .createNotification(StringUtil.escapeXmlEntities(statusTooltip(e)), NotificationType.WARNING)
+        .addAction(NotificationAction.createSimpleExpiring(HelmBundle.message("action.Helm.Stop.text")) {
+            service<DaemonLauncher>().stopInBackground()
+        })
+        .notify(null)
 }
 
 abstract class HelmAction : AnAction(), DumbAware {

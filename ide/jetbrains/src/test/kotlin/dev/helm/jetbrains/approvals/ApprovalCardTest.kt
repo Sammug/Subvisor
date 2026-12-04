@@ -203,7 +203,7 @@ class ApprovalCardTest {
         awaitCards(cards) { it.size == 1 }
         assertEquals(RespondOutcome.Failed, cards.respond("ap_1", ApprovalDecision.Allow))
         val status = awaitCards(cards) { it.singleOrNull()?.status is CardStatus.Failed }.single().status
-        assertEquals(CardStatus.Failed("Helm is not running"), status)
+        assertEquals(CardStatus.Failed("Not connected to Helm"), status)
         assertEquals(RespondOutcome.Sent, cards.respond("ap_1", ApprovalDecision.Allow))
     }
 

@@ -103,7 +103,7 @@ class HelmConfigurable : BoundSearchableConfigurable(
                 scope = service<HelmAppScope>().cs,
                 approvalsAvailable = approvalsAvailable,
                 secs = pending,
-                send = { connection.call<Settings, Settings>("settings.set", it) },
+                send = { connection.settingsSaved(connection.call<Settings, Settings>("settings.set", it)) },
                 onSaved = { ApplicationManager.getApplication().invokeLater { loadedTimeout = pending.coerceIn(0, MAX_TIMEOUT) } },
                 onError = { LOG.warn("settings.set failed: $it"); notifySettingsFailed(it) },
             )
