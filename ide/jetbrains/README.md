@@ -56,8 +56,8 @@ Helm can also follow and govern Claude Code sessions you start in a terminal. Us
 
 Claude Code subagents are agents of their own in the tool window: a tree of sessions, each with its subagents underneath (state, type, tool-call count, what it is doing now). A session with background subagents reads `waiting on {n} subagents`. Needs the terminal-session hooks (above); Helm-run agents already have them.
 
-- **Pause / Resume** (toolbar and context menu) hold one subagent at its next tool call. On a session they pause it and all its subagents. **Pause All / Resume All** (same toolbar and menu) act on every agent in the tree. A pause lasts at most about an hour, then the daemon resumes the agent itself.
-- **Stop** on a subagent is soft (next tool call); the subagent replies with what it has. **Stop** on a session stops the session and all its subagents.
+- **Pause / Resume** (toolbar and context menu) hold the selected subagent at its next tool call. **Pause All / Resume All**, offered on a session row, pause or resume that session and all its subagents. They do not act on other sessions. A pause lasts at most about an hour, then the daemon resumes the agent itself.
+- **Stop** on a subagent is soft (next tool call); the subagent replies with what it has. **Stop** on a session (in the detail pane; the tree's Stop button is for subagents only) stops the session and all its subagents.
 - **Detail pane:** live output for the selected agent. For a finished subagent, **View Result** shows its final reply as Markdown, with **Copy** and **Open in Editor**.
 - **Open as Board** (toolbar) opens an editor tab with one card per agent, grouped by session. The tab shares **Clear Finished** with the tool window; selecting a card shows its detail pane, including approval cards.
 - **Not connected:** Claude Code sessions running without the hooks appear as greyed rows. Restart them to connect.
