@@ -3,6 +3,9 @@ package dev.helm.jetbrains.board
 import com.intellij.openapi.components.service
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import dev.helm.jetbrains.rpc.ConnState
+import dev.helm.jetbrains.toolwindow.AgentOverrides
+import dev.helm.jetbrains.toolwindow.AgentVisibility
 import dev.helm.jetbrains.toolwindow.buildTree
 import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentOrigin
@@ -133,6 +136,33 @@ class BoardPanelTest : BasePlatformTestCase() {
         grid.setSize(width, 1000)
         grid.doLayout()
         return grid.components.map { it.bounds }
+    }
+
+    fun testClear_finished_in_one_view_hides_in_the_board() {
+        val agents = listOf(
+            agent("s1", state = AgentState.Completed), agent("a", "s1", state = AgentState.Completed),
+            agent("s2", state = AgentState.Running),
+        )
+        fun ids(o: AgentOverrides) = boardView(agents, ConnState.Connecting, emptyList(), true, emptyList(), emptyList(), now, o)
+            .nodes.map { it.agent.agentId }
+        val visibility = project.service<AgentVisibility>()
+        assertEquals(listOf("s2", "s1"), ids(visibility.overrides.value))
+        // What the tool window's Clear Finished calls.
+        visibility.clearFinished(agents)
+        assertEquals(listOf("s2"), ids(visibility.overrides.value))
+        // Picking an agent (Review, Take over) lists it again.
+        visibility.pin("s1")
+        assertEquals(listOf("s2", "s1"), ids(visibility.overrides.value))
+        visibility.retain(emptySet())
+        assertEquals(AgentOverrides(), visibility.overrides.value)
+    }
+
+    fun testFinished_card_result_is_asked_for_once_and_only_while_connected() {
+        val done = arrayOf(agent("s1"), agent("a", "s1", state = AgentState.Completed).copy(resultAvailable = true))
+        panel.render(view(*done, connected = false))
+        assertEquals(0, panel.resultRequests)
+        repeat(10) { panel.render(view(*done)) }
+        assertEquals(1, panel.resultRequests)
     }
 
     /**

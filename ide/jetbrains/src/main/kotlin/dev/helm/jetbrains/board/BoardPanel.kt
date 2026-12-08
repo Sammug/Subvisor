@@ -26,6 +26,8 @@ import dev.helm.jetbrains.toolwindow.AgentActions
 import dev.helm.jetbrains.toolwindow.AgentActions.Action
 import dev.helm.jetbrains.toolwindow.AgentDetailPanel
 import dev.helm.jetbrains.toolwindow.AgentNode
+import dev.helm.jetbrains.toolwindow.AgentOverrides
+import dev.helm.jetbrains.toolwindow.AgentVisibility
 import dev.helm.jetbrains.toolwindow.ProjectFilter
 import dev.helm.jetbrains.toolwindow.buildTree
 import dev.helm.jetbrains.toolwindow.displayTitle
@@ -119,9 +121,10 @@ internal fun boardView(
     bases: List<String>,
     repoRoots: List<String>,
     now: Instant,
+    overrides: AgentOverrides = AgentOverrides(),
 ): BoardView {
     val connected = state is ConnState.Connected
-    val visibleIds = visibleAgents(agents, bases, showAll, emptySet(), repoRoots).map { it.agentId }.toSet()
+    val visibleIds = visibleAgents(agents, bases, showAll, overrides.hidden, repoRoots, overrides.pinned).map { it.agentId }.toSet()
     return BoardView(
         buildTree(agents) { it.agentId in visibleIds },
         if (connected) unconnected.filter { unconnectedVisible(it, bases, showAll) } else emptyList(),
@@ -141,6 +144,7 @@ internal fun boardView(
 internal class BoardPanel(private val project: Project, private val scope: CoroutineScope) : Disposable {
     private val connection = service<HelmConnection>()
     private val filter = ProjectFilter(project, scope)
+    private val visibility = project.service<AgentVisibility>()
     private val tick = MutableStateFlow(0)
 
     private val detail: AgentDetailPanel = AgentDetailPanel(project, scope) { id -> open(id) }
@@ -151,9 +155,14 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
     /** Sections the developer opened or closed, over the default (open unless finished). */
     private val expandedByUser = mutableMapOf<String, Boolean>()
 
-    /** First lines of finished agents' results, by agent id; ids asked for are in [asked]. */
+    /** First lines of finished agents' results, by agent id; the ids being fetched, and the failed fetches per id. EDT only. */
     private val resultTexts = mutableMapOf<String, String>()
-    private val asked = mutableSetOf<String>()
+    private val fetching = mutableSetOf<String>()
+    private val failures = mutableMapOf<String, Int>()
+
+    /** `agent.result` calls started for card lines (tests). */
+    internal var resultRequests = 0
+        private set
     private var last: BoardView? = null
 
     private val content = ScrollContent()
@@ -163,9 +172,16 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
     }
     private val empty = JBPanelWithEmptyText()
     private val pages = CardLayout()
-    private val board = JPanel(pages).apply {
+    private val clearFinished = ActionLink(HelmBundle.message("toolwindow.clearFinished")) {
+        visibility.clearFinished(connection.agents.value.values)
+    }
+    private val pageStack = JPanel(pages).apply {
         add(empty, EMPTY)
         add(ScrollPaneFactory.createScrollPane(content, true), CONTENT)
+    }
+    private val board = JPanel(BorderLayout()).apply {
+        add(JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(8), JBUI.scale(2))).apply { add(clearFinished) }, BorderLayout.NORTH)
+        add(pageStack, BorderLayout.CENTER)
     }
 
     val component: JComponent = OnePixelSplitter(false, "Helm.Board.Splitter", 0.6f).apply {
@@ -175,7 +191,7 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
 
     init {
         Disposer.register(this, detail)
-        pages.show(board, EMPTY)
+        pages.show(pageStack, EMPTY)
     }
 
     /** Follows the connection: at most one rebuild per [THROTTLE]. */
@@ -192,9 +208,10 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
                 HelmSettings.getInstance().showAllProjectsFlow,
                 filter.bases,
                 filter.repoRoots,
-                tick,
-            ) { (agents, state, unconnected), showAll, bases, roots, _ ->
-                boardView(agents.values, state, unconnected, showAll, bases, roots, Instant.now())
+                combine(tick, visibility.overrides) { _, o -> o },
+            ) { (agents, state, unconnected), showAll, bases, roots, overrides ->
+                visibility.retain(agents.keys)
+                boardView(agents.values, state, unconnected, showAll, bases, roots, Instant.now(), overrides)
             }
                 .conflate()
                 .collect { v ->
@@ -212,9 +229,12 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
         for (bc in liveCards) {
             cards.getOrPut(bc.agent.agentId) { AgentCard(::onButton) }
                 .update(bc.agent, bc.parentTitle, resultTexts[bc.agent.agentId], v.connected, v.now)
-            if (bc.agent.state in TERMINAL_STATES && bc.agent.hasResult) fetchResultLine(bc.agent.agentId)
+            if (v.connected && bc.agent.state in TERMINAL_STATES && bc.agent.hasResult) fetchResultLine(bc.agent.agentId)
         }
-        cards.keys.retainAll(liveCards.map { it.agent.agentId }.toSet())
+        val liveIds = liveCards.map { it.agent.agentId }.toSet()
+        cards.keys.retainAll(liveIds)
+        resultTexts.keys.retainAll(liveIds)
+        failures.keys.retainAll(liveIds)
         sections.keys.retainAll(sectionData.map { it.root.agentId }.toSet())
         val views = sectionData.map { s ->
             sections.getOrPut(s.root.agentId) { SectionView(s.root.agentId) }.also {
@@ -236,7 +256,7 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
             wanted.forEach { content.add(it) }
         }
         empty.emptyText.text = emptyListText(v.state, v.total)
-        pages.show(board, if (wanted.isEmpty()) EMPTY else CONTENT)
+        pages.show(pageStack, if (wanted.isEmpty()) EMPTY else CONTENT)
         content.revalidate()
         content.repaint()
     }
@@ -278,21 +298,27 @@ internal class BoardPanel(private val project: Project, private val scope: Corou
         }
     }
 
-    /** Fetches a finished agent's result once, for the card's line; a failure leaves the line empty. */
+    /**
+     * Fetches a finished agent's result for the card's line: once at a time, and not again after [MAX_FAILURES]
+     * failures (the line stays empty). The bookkeeping is EDT only; a success redraws through the throttled path.
+     */
     private fun fetchResultLine(agentId: String) {
-        if (!asked.add(agentId)) return
+        if (agentId in resultTexts || agentId in fetching || (failures[agentId] ?: 0) >= MAX_FAILURES) return
+        fetching += agentId
+        resultRequests++
         scope.launch {
             val text = try {
                 connection.call<AgentIdParams, AgentResult>("agent.result", AgentIdParams(agentId)).text
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
-                asked -= agentId
-                return@launch
+                null
             }
             withContext(Dispatchers.EDT) {
-                resultTexts[agentId] = text
-                last?.let(::render)
+                fetching -= agentId
+                if (agentId !in cards) return@withContext
+                if (text != null) resultTexts[agentId] = text else failures[agentId] = (failures[agentId] ?: 0) + 1
+                tick.value++
             }
         }
     }
@@ -460,6 +486,7 @@ private class CardGridLayout : LayoutManager {
     }
 }
 
+private const val MAX_FAILURES = 2
 private const val EMPTY = "empty"
 private const val CONTENT = "content"
 private val TICK = 15.seconds

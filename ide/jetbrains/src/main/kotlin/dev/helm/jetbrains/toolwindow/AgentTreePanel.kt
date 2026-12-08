@@ -180,11 +180,8 @@ internal class AgentTreePanel(
         isVisible = false
     }
 
-    /** Agents hidden by "Clear finished" (local to this window). A hidden session's subagents are finished too. */
-    private val hidden = mutableSetOf<String>()
-
-    /** Agents passed to [select]: listed whatever the project filter (local to this window). */
-    private val pinned = mutableSetOf<String>()
+    /** "Clear finished" and the agents passed to [select]: shared with the board. */
+    private val visibility = project.service<AgentVisibility>()
 
     /** Listed rows outside this project (marked by the renderer). */
     private var outside: Set<String> = emptySet()
@@ -227,6 +224,7 @@ internal class AgentTreePanel(
                 tick.value++
             }
         }
+        scope.launch { visibility.overrides.collect { tick.value++ } }
         scope.launch {
             // `helm hooks status` runs `claude`: app-wide and rate-limited, never on the tick (see HooksManager).
             hooks.refreshIfStale(HooksManager.SHOWN_MAX_AGE)
@@ -272,7 +270,7 @@ internal class AgentTreePanel(
      * listed from now on whatever the project filter, until a later "Clear Finished" (un-hidden if one hid it).
      */
     fun select(agentId: String) {
-        if (pinned.add(agentId) or hidden.remove(agentId)) tick.value++
+        visibility.pin(agentId)
         val path = view.pathOf(agentId)
         if (path != null) {
             pendingSelect = null
@@ -286,8 +284,7 @@ internal class AgentTreePanel(
 
     /** Hides every agent that has finished (a session whose subagents still run stays). Agents that finish later stay until the next clear. */
     fun clearFinished() {
-        hidden += connection.agents.value.values.filter { it.state in TERMINAL_STATES }.map { it.agentId }
-        tick.value++
+        visibility.clearFinished(connection.agents.value.values)
     }
 
     /** Whether [action] applies to the selected row now. *Stop* here is the subagent's; a session's is in the detail pane. */
@@ -335,9 +332,9 @@ internal class AgentTreePanel(
                 connectTerminalSessions(project)
             }
         }
-        hidden.retainAll(agents.keys)
-        pinned.retainAll(agents.keys)
-        val visible = visibleAgents(agents.values, v.bases, v.showAll, hidden, v.repoRoots, pinned)
+        visibility.retain(agents.keys)
+        val overrides = visibility.overrides.value
+        val visible = visibleAgents(agents.values, v.bases, v.showAll, overrides.hidden, v.repoRoots, overrides.pinned)
         val visibleIds = visible.map { it.agentId }.toSet()
         outside = if (v.showAll) emptySet() else visible.filter { !inThisProject(it, v.bases, v.repoRoots) }.map { it.agentId }.toSet()
         val nodes = buildTree(agents.values) { it.agentId in visibleIds }
