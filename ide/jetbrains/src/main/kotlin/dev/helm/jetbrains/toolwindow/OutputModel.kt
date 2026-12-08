@@ -32,7 +32,11 @@ enum class ToolStatus { Running, Ok, Failed, Denied }
  *
  * Not thread-safe: confine it to one thread or guard it.
  */
-class OutputModel(private val maxLines: Int = 5000) {
+class OutputModel(
+    private val maxLines: Int = 5000,
+    /** The description of the subagent with this agent id, for the label of a handed-back result. */
+    private val descriptionOf: (String) -> String? = { null },
+) {
     init {
         require(maxLines >= 2) { "maxLines must leave room for the hidden marker" }
     }
@@ -68,7 +72,12 @@ class OutputModel(private val maxLines: Int = 5000) {
             }
             EventKind.ToolCallCompleted -> settleTool(p, if (p?.get("ok").bool() == false) ToolStatus.Failed else ToolStatus.Ok)
             EventKind.ToolCallDenied -> settleTool(p, ToolStatus.Denied)
-            EventKind.MessageUser, EventKind.MessageInjected -> p.str("text")?.let { add(OutputLine.User(it)) }
+            EventKind.MessageUser, EventKind.MessageInjected -> {
+                // A background subagent's result handed back to the session: not something the developer typed.
+                val handback = p.str("handback")
+                if (handback != null) add(notice(msg("output.handback", descriptionOf(handback)?.takeIf { it.isNotBlank() } ?: handback)))
+                else p.str("text")?.let { add(OutputLine.User(it)) }
+            }
             EventKind.State -> {
                 val state = p.str("state") ?: return
                 val reason = p.str("reason")

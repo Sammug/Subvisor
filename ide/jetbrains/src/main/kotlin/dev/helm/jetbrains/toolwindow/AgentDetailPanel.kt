@@ -14,6 +14,7 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanelWithEmptyText
@@ -35,6 +36,7 @@ import dev.helm.jetbrains.rpc.RpcException
 import dev.helm.jetbrains.rpc.call
 import dev.helm.jetbrains.toolwindow.AgentActions.Action
 import dev.helm.protocol.AgentIdParams
+import dev.helm.protocol.AgentResult
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentStateResult
 import dev.helm.protocol.AgentSummary
@@ -50,6 +52,7 @@ import java.awt.CardLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.datatransfer.StringSelection
+import java.time.Instant
 import javax.swing.BoxLayout
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -104,6 +107,7 @@ internal class AgentDetailPanel(
 
     private val title = JBLabel().apply { font = JBFont.label().asBold() }
     private val subtitle = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
+    private val subagentInfo = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     private val follow = ActionLink("") { followId?.let(selectAgent) }.apply { isVisible = false }
     private var followId: String? = null
 
@@ -127,6 +131,14 @@ internal class AgentDetailPanel(
         addActionListener { send() }
     }
     private val hint = JBLabel().apply { border = JBUI.Borders.empty(2, 0) }
+
+    private val messageRow = JPanel(BorderLayout(JBUI.scale(6), 0))
+    private val resultView = ResultView(project) { summary?.let(::displayTitle).orEmpty() }.apply { isVisible = false }
+        .also { Disposer.register(this, it) }
+
+    /** The agent whose result [resultView] shows, and the fetch in flight. */
+    private var resultFor: String? = null
+    private var resultJob: Job? = null
 
     private val sendButton = JButton(HelmBundle.message("action.send")).apply { addActionListener { send() } }
     private val buttons: Map<Action, JButton> = linkedMapOf(
@@ -207,9 +219,10 @@ internal class AgentDetailPanel(
             border = JBUI.Borders.empty(6, 8)
             add(title)
             add(subtitle)
+            add(subagentInfo)
             add(follow)
         }
-        val messageRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        messageRow.apply {
             add(message, BorderLayout.CENTER)
             add(sendButton, BorderLayout.EAST)
         }
@@ -226,7 +239,10 @@ internal class AgentDetailPanel(
         }
         return JPanel(BorderLayout()).apply {
             add(header, BorderLayout.NORTH)
-            add(output.component, BorderLayout.CENTER)
+            add(JPanel(BorderLayout()).apply {
+                add(resultView, BorderLayout.NORTH)
+                add(output.component, BorderLayout.CENTER)
+            }, BorderLayout.CENTER)
             add(bottom, BorderLayout.SOUTH)
         }.also { agentView = it }
     }
@@ -243,6 +259,10 @@ internal class AgentDetailPanel(
         follow.isVisible = false
         message.text = ""
         summary = null
+        resultJob?.cancel()
+        if (pendingFocus != agentId) pendingFocus = null
+        resultFor = null
+        resultView.isVisible = false
         renderCards(CardsView(agentId, emptyList(), "", null))
         if (agentId == null) {
             cards.show(component, EMPTY)
@@ -255,12 +275,14 @@ internal class AgentDetailPanel(
 
     /** Folds the agent's events into an [OutputModel] off the EDT; the view takes a snapshot at most every 100 ms. */
     private suspend fun followEvents(agentId: String, gen: Int) = coroutineScope {
-        val model = OutputModel()
+        val model = OutputModel(descriptionOf = { id -> connection.agents.value[id]?.let(::displayTitle) })
         val dirty = Channel<Unit>(Channel.CONFLATED)
         launch {
             connection.events(agentId).collect { ev ->
                 synchronized(model) { model.apply(ev) }
                 dirty.trySend(Unit)
+                // A resumed subagent can produce a second result: the latest wins.
+                if (ev.kind == EventKind.SubagentResult) withContext(Dispatchers.EDT) { if (gen == generation && !disposed) fetchResult(agentId, force = true) }
                 if (ev.kind == EventKind.SessionEnded) {
                     (ev.payload as? JsonObject).str("takenOverBy")?.let { newId ->
                         withContext(Dispatchers.EDT) { if (gen == generation) showFollow(newId) }
@@ -291,7 +313,17 @@ internal class AgentDetailPanel(
             message.isEnabled = false
             return
         }
-        title.text = displayTitle(a)
+        val sub = a.isSubagent
+        messageRow.isVisible = !sub
+        subagentInfo.isVisible = sub
+        if (sub) {
+            val lines = subagentHeaderLines(a, Instant.now())
+            title.text = lines.first()
+            subagentInfo.text = "<html>" + lines.drop(1).joinToString("<br>") { StringUtil.escapeXmlEntities(it) } + "</html>"
+            if (a.hasResult) fetchResult(a.agentId, force = false) else if (resultFor == null) resultView.isVisible = false
+        } else {
+            title.text = displayTitle(a)
+        }
         subtitle.text = listOfNotNull(
             a.cwd.ifEmpty { null },
             a.branch?.let { HelmBundle.message("detail.branch", it) },
@@ -310,6 +342,51 @@ internal class AgentDetailPanel(
         val canSend = connected && Action.Send in available
         message.isEnabled = canSend
         sendButton.isEnabled = canSend && a.agentId !in busy
+    }
+
+    /**
+     * Loads [agentId]'s result (`agent.result`, off the EDT) into [resultView]. Without [force], only the first time
+     * for the shown agent. No result yet (-32017) or a failure leaves the view hidden. EDT.
+     */
+    private fun fetchResult(agentId: String, force: Boolean) {
+        if (!force && resultFor == agentId) return
+        resultFor = agentId
+        resultJob?.cancel()
+        val gen = generation
+        resultJob = scope.launch {
+            val r = try {
+                connection.call<AgentIdParams, AgentResult>("agent.result", AgentIdParams(agentId))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!(e is RpcException && e.code == NO_RESULT)) LOG.info("agent.result for $agentId failed: ${e.message}")
+                return@launch
+            }
+            withContext(Dispatchers.EDT) {
+                if (gen == generation && !disposed) {
+                    resultView.show(r.text)
+                    resultView.isVisible = true
+                    resultView.revalidate()
+                    if (pendingFocus == agentId) {
+                        pendingFocus = null
+                        resultView.focusResult()
+                    }
+                }
+            }
+        }
+    }
+
+    /** The agent whose result to focus once it is loaded (*View Result* before the result view has it). */
+    private var pendingFocus: String? = null
+
+    /** *View Result* for [agentId] (already selected): its result scrolled into view and focused, once loaded. EDT. */
+    fun viewResult(agentId: String) {
+        if (selected.value == agentId && resultView.isVisible) {
+            resultView.focusResult()
+        } else {
+            pendingFocus = agentId
+            summary?.takeIf { it.agentId == agentId && it.hasResult }?.let { fetchResult(agentId, force = false) }
+        }
     }
 
     private fun refresh() = render(summary, connection.state.value)
@@ -524,6 +601,7 @@ internal class AgentDetailPanel(
         const val EMPTY = "empty"
         const val AGENT = "agent"
         const val MAX_FILES = 20
+        const val NO_RESULT = -32017
         val THROTTLE = 250.milliseconds
         val REDRAW = 100.milliseconds
 

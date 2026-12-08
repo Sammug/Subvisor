@@ -69,6 +69,23 @@ fun pauseLeft(a: AgentSummary, now: Instant): String? {
     return HelmBundle.message("subagent.pausedLeft", ((seconds + 59) / 60).toString())
 }
 
+/**
+ * The subagent detail header, one line each: the description; `{subagentType} · {model}` (either may be missing);
+ * `{n} tool calls · {elapsed since it started}`; and `Pausing…` / `Paused · {m}m left` when relevant.
+ */
+fun subagentHeaderLines(a: AgentSummary, now: Instant): List<String> {
+    val tools = a.toolCallsOrZero
+    val toolText = HelmBundle.message(if (tools == 1L) "detail.subagent.toolCalls.one" else "detail.subagent.toolCalls.many", tools.toString())
+    val elapsed = a.startedAt?.let { relativeTime(it, now) }?.ifEmpty { null }
+    val paused = if (a.isPausing) HelmBundle.message("subagent.pausing") else pauseLeft(a, now)
+    return listOfNotNull(
+        displayTitle(a),
+        listOfNotNull(a.subagentType?.takeIf { it.isNotBlank() }, a.model?.takeIf { it.isNotBlank() }).joinToString(" · ").ifEmpty { null },
+        if (elapsed == null) toolText else HelmBundle.message("detail.subagent.toolCallsElapsed", toolText, elapsed),
+        paused,
+    )
+}
+
 /** `waiting on 1 subagent`, `waiting on {n} subagents`: a session whose turn is over but whose subagents run on. */
 fun waitingText(n: Int): String = HelmBundle.message(if (n == 1) "subagent.waiting.one" else "subagent.waiting.many", n.toString())
 

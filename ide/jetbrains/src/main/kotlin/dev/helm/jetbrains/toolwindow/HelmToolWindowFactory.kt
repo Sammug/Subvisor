@@ -95,7 +95,15 @@ internal class HelmToolWindowPanel(private val project: Project) : Disposable {
     private val detail = AgentDetailPanel(project, scope) { id -> tree.select(id) }.also { Disposer.register(this, it) }
 
     init {
-        tree = AgentTreePanel(project, scope, onSelect = { id -> detail.show(id) })
+        tree = AgentTreePanel(
+            project,
+            scope,
+            onSelect = { id -> detail.show(id) },
+            onViewResult = { id ->
+                tree.select(id)
+                detail.viewResult(id)
+            },
+        )
     }
 
     /** "Approvals unavailable on this machine…" ([approvalsBannerText]), across the whole window. */

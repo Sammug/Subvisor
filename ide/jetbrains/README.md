@@ -99,3 +99,12 @@ The build declares `kotlinx-serialization-json:1.7.3` as `compileOnly`, for two 
 **Forward risk.** On 253 and later, the plugin reaches kotlinx-serialization only because the platform doesn't enforce the module's `internal` visibility for embedded modules. If a later IDE enforces it, the plugin will fail to load `Json`. The fix then is either to declare `<dependencies><module name="intellij.libraries.kotlinx.serialization.json"/></dependencies>` in `plugin.xml`, or to bundle a copy (`implementation` instead of `compileOnly`). Re-check `runIde` and `verifyPlugin` whenever a new IDE major is added to the supported range.
 
 The Kotlin stdlib and kotlinx-coroutines are never bundled either (`kotlin.stdlib.default.dependency=false`).
+
+## Markdown in the subagent result view
+
+The platform's bundled JetBrains markdown library (`org.intellij.markdown`: `MarkdownParser`, `GFMFlavourDescriptor`, `HtmlGenerator`) is visible to plugins, so it is not bundled and a subagent's result is rendered as HTML in a `JEditorPane`. Checked once, on 2026-12-08:
+
+- **IC 2025.1:** the classes load in the plugin's test classloader, and the plugin compiles against them with no extra dependency.
+- **Plugin Verifier:** reports IC-251 and Android Studio 253 Compatible. In 253 the library is the `intellij.libraries.markdown` module.
+
+Raw `img`, `link`, `style`, `script`, `iframe`, `object`, `embed`, `base` and `meta` tags are stripped from the generated HTML, because Swing's HTML kit would load images and stylesheets from the network. If the library can't be loaded (a `LinkageError`), `MarkdownHtml.render` returns null and the result is shown as monospace plain text.
