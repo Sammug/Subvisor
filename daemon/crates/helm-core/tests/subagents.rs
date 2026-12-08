@@ -1296,3 +1296,67 @@ async fn session_first_seen_in_a_subagent_hook_is_running() {
     assert_eq!(sup.state(AGENT), Some(AgentState::Running));
     assert_eq!(summary(&sup, "sub_x1").state, AgentState::Running);
 }
+
+/// A subagent carries its session's repository root, so a client filtering
+/// by project shows it with its session (here a session in a subdirectory
+/// of the repository).
+#[tokio::test]
+async fn subagent_has_its_sessions_repo_root() {
+    let repo = tempfile::tempdir().unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git init");
+    let app = repo.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    let cwd = json!({"cwd": app.to_str().unwrap(), "prompt": "go"});
+    let (sup, _bus) = setup(Path::new(NO_META)).await;
+    report(&sup, sub_hook("UserPromptSubmit", None, cwd.clone())).await;
+    report(&sup, sub_hook("SubagentStart", Some("x1"), cwd)).await;
+    let session = summary(&sup, AGENT);
+    assert!(session.repo_root.is_some(), "{session:?}");
+    let sub = summary(&sup, "sub_x1");
+    assert_eq!(sub.repo_root, session.repo_root);
+    assert_eq!(sub.cwd, session.cwd);
+}
+
+/// Spec §5.4: the session-only methods on a subagent are
+/// `NOT_SUPPORTED_FOR_KIND`, not `AGENT_NOT_FOUND`.
+#[tokio::test]
+async fn session_only_methods_on_a_subagent_are_not_supported_for_kind() {
+    let (sup, _bus) = setup(Path::new(NO_META)).await;
+    report(
+        &sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+    )
+    .await;
+    report(&sup, sub_hook("SubagentStart", Some("x1"), json!({}))).await;
+    let id = "sub_x1";
+    let errors = [
+        (
+            "inject",
+            sup.inject(id, "hi").await.map(|_| ()).unwrap_err(),
+        ),
+        ("finish", sup.finish(id).await.map(|_| ()).unwrap_err()),
+        ("kill", sup.kill(id).await.map(|_| ()).unwrap_err()),
+        (
+            "endSession",
+            sup.end_session(id).await.map(|_| ()).unwrap_err(),
+        ),
+        (
+            "takeOver",
+            sup.take_over(id, None).await.map(|_| ()).unwrap_err(),
+        ),
+    ];
+    for (method, e) in errors {
+        assert_eq!(e.rpc_code(), codes::NOT_SUPPORTED_FOR_KIND, "{method}: {e}");
+        assert_eq!(e.to_string(), "not supported for subagent-kind agents");
+    }
+    // An unknown id is still not found.
+    let e = sup.inject("sub_nobody", "hi").await.unwrap_err();
+    assert_eq!(e.rpc_code(), codes::AGENT_NOT_FOUND, "{e}");
+    assert_eq!(summary(&sup, id).state, AgentState::Running);
+}

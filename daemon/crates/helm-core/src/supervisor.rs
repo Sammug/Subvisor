@@ -900,8 +900,18 @@ impl Supervisor {
                     .max(e.background_tasks),
             })
             .collect();
+        // A subagent is in its session's project: a client filtering by
+        // repository root (or cwd) shows it with its session.
+        out.extend(subagents.into_iter().map(|(session, mut a)| {
+            if let Some(e) = agents.get(&session) {
+                a.repo_root.clone_from(&e.repo_root);
+                if a.cwd.is_empty() {
+                    a.cwd.clone_from(&e.cwd);
+                }
+            }
+            a
+        }));
         drop(agents);
-        out.extend(subagents);
         // Helm-run agent ids are UUIDv7, so id order is creation order;
         // `sub_`/`term_` ids sort after them (clients order the tree).
         out.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
@@ -1159,6 +1169,7 @@ impl Supervisor {
         agent_id: &str,
         text: &str,
     ) -> Result<InjectDelivery, SupervisorError> {
+        self.session_only(agent_id)?;
         let _t = self.transitions.lock().await;
         let permit = {
             let mut agents = self.lock();
@@ -1233,6 +1244,7 @@ impl Supervisor {
     /// closes once they are done (spec §5.3), and until then their permission
     /// requests are still asked.
     pub async fn finish(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        self.session_only(agent_id)?;
         self.finish_inner(agent_id, None, None).await
     }
 
@@ -1431,6 +1443,7 @@ impl Supervisor {
     /// `AgentNotRunning(state)` if the agent was already terminal on entry.
     /// Terminal sessions are not Helm's to kill: see [`Supervisor::end_session`].
     pub async fn kill(self: &Arc<Self>, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        self.session_only(agent_id)?;
         let (cancel, handle, done) = {
             let mut agents = self.lock();
             let e = agents
@@ -2319,6 +2332,7 @@ impl Supervisor {
     /// Runs detached: dropping the caller's future (e.g. its connection
     /// closed) does not stop it half-way.
     pub async fn end_session(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        self.session_only(agent_id)?;
         let sup = self.arc().ok_or(SupervisorError::ShuttingDown)?;
         let id = agent_id.to_string();
         tokio::spawn(async move { sup.end_session_inner(&id).await })
@@ -2462,6 +2476,7 @@ impl Supervisor {
         message: Option<String>,
         approvals_capable: bool,
     ) -> Result<String, SupervisorError> {
+        self.session_only(agent_id)?;
         let sup = Arc::clone(self);
         let id = agent_id.to_string();
         let r =
@@ -2634,6 +2649,17 @@ async fn join_all<'a, T>(futs: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a>>>
 mod tests {
     use super::*;
     use helm_store::Store;
+
+    /// The M2a errors' JSON-RPC codes.
+    #[test]
+    fn subagent_errors_have_their_rpc_codes() {
+        let kind = SupervisorError::NotSupportedForKind(AgentKind::Subagent);
+        assert_eq!(kind.rpc_code(), codes::NOT_SUPPORTED_FOR_KIND);
+        assert_eq!(kind.rpc_code(), -32016);
+        let none = SupervisorError::NoResult("sub_x".into());
+        assert_eq!(none.rpc_code(), codes::NO_RESULT);
+        assert_eq!(none.rpc_code(), -32017);
+    }
 
     /// Ignores cancel and completes successfully 100 ms after starting.
     struct LateOkAdapter;

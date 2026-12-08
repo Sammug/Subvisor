@@ -867,6 +867,15 @@ impl Supervisor {
         }))
     }
 
+    /// For a method that acts on sessions only: `NotSupportedForKind` if
+    /// `agent_id` is a subagent this daemon run knows.
+    pub(crate) fn session_only(&self, agent_id: &str) -> Result<(), SupervisorError> {
+        if self.registry().subagents.contains_key(agent_id) {
+            return Err(SupervisorError::NotSupportedForKind(AgentKind::Subagent));
+        }
+        Ok(())
+    }
+
     /// The subagents of session `session_agent_id` that have not finished.
     pub(crate) fn live_subagents(&self, session_agent_id: &str) -> Vec<String> {
         let mut ids: Vec<String> = self
@@ -909,11 +918,11 @@ impl Supervisor {
         }
     }
 
-    /// Every subagent's summary, and each session's count of subagents
-    /// still running.
-    pub(crate) fn subagent_summaries(&self) -> (Vec<AgentSummary>, HashMap<String, u32>) {
+    /// Every subagent's summary with its session's agent id, and each
+    /// session's count of subagents still running.
+    pub(crate) fn subagent_summaries(&self) -> (Vec<(String, AgentSummary)>, HashMap<String, u32>) {
         let mut running: HashMap<String, u32> = HashMap::new();
-        let mut out: Vec<AgentSummary> = {
+        let mut out: Vec<(String, AgentSummary)> = {
             let reg = self.registry();
             reg.subagents
                 .iter()
@@ -921,7 +930,7 @@ impl Supervisor {
                     if !s.state.is_terminal() {
                         *running.entry(s.session_agent_id.clone()).or_default() += 1;
                     }
-                    AgentSummary {
+                    let summary = AgentSummary {
                         agent_id: id.clone(),
                         origin: s.origin,
                         state: s.state,
@@ -948,11 +957,12 @@ impl Supervisor {
                         pause_deadline: s.pause_deadline.as_ref().map(rfc3339),
                         result_available: s.result.is_some(),
                         running_subagents: 0,
-                    }
+                    };
+                    (s.session_agent_id.clone(), summary)
                 })
                 .collect()
         };
-        for a in &mut out {
+        for (_, a) in &mut out {
             a.pending_approvals = self.approvals().pending_for(&a.agent_id);
         }
         (out, running)
