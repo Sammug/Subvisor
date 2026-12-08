@@ -152,11 +152,19 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
     // The latest line of note was a `result` and every message sent had been
     // consumed by then: no turn is under way.
     let mut turn_settled = false;
-    // The conversation is between turns and no background task (e.g. a
-    // background subagent) runs: only then may stdin close and the process
-    // be left to exit (ADR-0003 findings 4b and 9c).
-    let settled =
+    // A background subagent's `task_notification` came, and no `result`
+    // since: its handback turn is due or under way (finding 9c). Cleared at
+    // the next `result`, which may also fold in several handbacks.
+    let mut handback_pending = false;
+    // Every message sent has its `result` and no background subagent runs:
+    // the conversation ended normally if the process exits now.
+    let ended =
         |turn_settled: bool, mapper: &Mapper| turn_settled && mapper.background_tasks() == 0;
+    // ... and no handback turn is due either: only then may the process be
+    // given `kill_grace` to exit (ADR-0003 findings 4b and 9c).
+    let settled = |turn_settled: bool, handback_pending: bool, mapper: &Mapper| {
+        ended(turn_settled, mapper) && !handback_pending
+    };
     // `Finish` (or a one-shot run's first `result`) came while background
     // tasks ran: stdin closes once they are done.
     let mut finish_deferred = false;
@@ -212,7 +220,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                         finish_deferred = true;
                     } else {
                         input = None;
-                        if settled(turn_settled, &mapper) {
+                        if settled(turn_settled, handback_pending, &mapper) {
                             start_linger(&mut linger);
                         }
                     }
@@ -228,16 +236,19 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                         turn_settled = false;
                     }
                     let is_result = mapper.results() > results;
+                    let notifications = mapper.take_task_notifications();
                     let mut answered = 0;
                     if is_result {
-                        // No echo since the previous `result` (e.g. an error
-                        // before the message was consumed): the turn answered
-                        // one message, as without replays. With nothing
-                        // pending it answered none: a handback turn Claude
-                        // Code ran on its own (finding 9c).
-                        if acked == acked_at_result && acked < sent {
+                        // No echo since the previous `result`: a handback turn
+                        // Claude Code ran on its own (finding 9c) if one was
+                        // due, which answered no message, even with one
+                        // pending. Otherwise (e.g. an error before the message
+                        // was consumed) the turn answered one message, as
+                        // without replays; with nothing pending, none.
+                        if acked == acked_at_result && acked < sent && !handback_pending {
                             acked += 1;
                         }
+                        handback_pending = false;
                         answered = u32::try_from(acked - acked_at_result).unwrap_or(u32::MAX);
                         acked_at_result = acked;
                         turn_settled = acked == sent;
@@ -245,7 +256,10 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                     if mapper.background_tasks() != background {
                         ctx.sink.background_tasks(mapper.background_tasks()).await;
                     }
-                    for n in mapper.take_task_notifications() {
+                    if !notifications.is_empty() {
+                        handback_pending = true;
+                    }
+                    for n in notifications {
                         ctx.sink.task_notification(&n.task_id, &n.status, &n.summary).await;
                     }
                     for (kind, payload, usage) in mapped {
@@ -280,7 +294,10 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                         finish_deferred = false;
                         input = None;
                     }
-                    if is_result && input.is_none() && settled(turn_settled, &mapper) {
+                    if is_result
+                        && input.is_none()
+                        && settled(turn_settled, handback_pending, &mapper)
+                    {
                         start_linger(&mut linger);
                     }
                 }
@@ -290,7 +307,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                     // consumed, or a consumed one without its `result`) the CLI died
                     // mid-conversation and an earlier turn's success must not be
                     // reported as the outcome.
-                    let expected = input.is_none() && settled(turn_settled, &mapper);
+                    let expected = input.is_none() && ended(turn_settled, &mapper);
                     let outcome = if expected { mapper.outcome() } else { None };
                     // Once a result was seen, the exit wait is bounded either way.
                     let deadline = linger.or_else(|| {

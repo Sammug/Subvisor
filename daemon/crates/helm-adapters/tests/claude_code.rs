@@ -927,3 +927,74 @@ async fn one_shot_run_waits_for_background_tasks() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "stdin open\n");
     assert_eq!(count(&rec, EventKind::TurnCompleted), 2);
 }
+
+/// *Done* after `background_tasks_changed []` but before the handback
+/// turn's `result`: that turn is still under way, so the run waits for it
+/// instead of killing it after the kill grace.
+#[tokio::test]
+async fn finish_during_handback_turn_waits_for_it() {
+    let d = tempfile::tempdir().unwrap();
+    let handback_gate = d.path().join("handback-gate");
+    let (gate, closed) = (d.path().join("gate"), d.path().join("stdin-closed"));
+    let bin = fake(
+        d.path(),
+        &[
+            fixture("background_subagent.jsonl"),
+            ("FAKE_CLAUDE_BACKGROUND", "1".into()),
+            ("FAKE_CLAUDE_GATE", gate.display().to_string()),
+            (
+                "FAKE_CLAUDE_HANDBACK_GATE",
+                handback_gate.display().to_string(),
+            ),
+            ("FAKE_CLAUDE_STDIN_CLOSED", closed.display().to_string()),
+        ],
+    );
+    std::fs::write(&gate, "").unwrap();
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "launch", CancellationToken::new());
+    let a = adapter(bin, Duration::from_millis(300));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    let started = Instant::now();
+    while *rec.2.lock().unwrap() != vec![1, 0] {
+        assert!(started.elapsed() < Duration::from_secs(5), "never saw []");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 1);
+    tx.send(AdapterInput::Finish).await.unwrap();
+    // Longer than the kill grace: a lingering process would be killed by now.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!handle.is_finished(), "the handback turn was cut short");
+    std::fs::write(&handback_gate, "").unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("run did not end after the handback turn")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 0]);
+    assert!(closed.exists());
+}
+
+/// A handback turn's `result` (no replay) while a message sent meanwhile is
+/// still pending answers no message: the message's own turn is yet to come.
+#[tokio::test]
+async fn handback_result_with_message_pending_answers_none() {
+    let d = tempfile::tempdir().unwrap();
+    let (bin, gate, _, _) = background_fake(d.path());
+    let rec = Arc::new(Rec::default());
+    let cancel = CancellationToken::new();
+    let (ctx, tx) = ctx_with(rec.clone(), "launch", cancel.clone());
+    let a = adapter(bin, Duration::from_millis(300));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tx.send(AdapterInput::Message("more".into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(&gate, "").unwrap();
+    wait_count(&rec, EventKind::TurnCompleted, 2).await;
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 0]);
+    cancel.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("run did not end on cancel")
+        .unwrap();
+    assert!(matches!(res, Err(AdapterError::Cancelled)), "{res:?}");
+}

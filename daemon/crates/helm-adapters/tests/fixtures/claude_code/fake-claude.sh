@@ -52,10 +52,20 @@ print_fixture() {
 # The fixture carries the replay of the first message. After the first
 # `result` it waits (up to 10 s) for the file FAKE_CLAUDE_GATE, if set: the
 # subagent is running. Just before `background_tasks_changed []` it appends
-# `stdin open` or `stdin closed` to FAKE_CLAUDE_BG_LOG. When stdin closes it
+# `stdin open` or `stdin closed` to FAKE_CLAUDE_BG_LOG; just after, it waits
+# the same way for FAKE_CLAUDE_HANDBACK_GATE, if set, before the handback
+# turn. When stdin closes it
 # creates FAKE_CLAUDE_STDIN_CLOSED; it exits 0 once the fixture is played and
 # stdin is closed.
 if [ -n "$FAKE_CLAUDE_BACKGROUND" ]; then
+  # Wait (up to 10 s) for file $1.
+  wait_for_file() {
+    n=0
+    while [ ! -e "$1" ] && [ "$n" -lt 200 ]; do
+      sleep 0.05
+      n=$((n + 1))
+    done
+  }
   IFS= read -r msg
   if [ -n "$FAKE_CLAUDE_STDIN_OUT" ]; then
     printf '%s\n' "$msg" >> "$FAKE_CLAUDE_STDIN_OUT"
@@ -80,11 +90,12 @@ if [ -n "$FAKE_CLAUDE_BACKGROUND" ]; then
       *'"type":"result"'*)
         results=$((results + 1))
         if [ "$results" -eq 1 ] && [ -n "$FAKE_CLAUDE_GATE" ]; then
-          n=0
-          while [ ! -e "$FAKE_CLAUDE_GATE" ] && [ "$n" -lt 200 ]; do
-            sleep 0.05
-            n=$((n + 1))
-          done
+          wait_for_file "$FAKE_CLAUDE_GATE"
+        fi
+        ;;
+      *'"subtype":"background_tasks_changed","tasks":[]'*)
+        if [ -n "$FAKE_CLAUDE_HANDBACK_GATE" ]; then
+          wait_for_file "$FAKE_CLAUDE_HANDBACK_GATE"
         fi
         ;;
     esac
