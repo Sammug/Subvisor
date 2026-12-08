@@ -44,7 +44,10 @@ pub async fn handle_hook(
     ctx: RequestCtx,
 ) -> HookReportResult {
     let Some(sup) = sup.arc() else {
-        return HookReportResult { output: None };
+        return HookReportResult {
+            output: None,
+            hold: None,
+        };
     };
     // Stops a detached wait if this request is dropped (e.g. aborted after its
     // connection closed); the detached flow still cleans up after itself.
@@ -61,7 +64,7 @@ pub async fn handle_hook(
             None
         }
     };
-    HookReportResult { output }
+    HookReportResult { output, hold: None }
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

@@ -110,6 +110,15 @@ fn summarize(e: &Event) -> String {
             str_field(p, "sessionId").unwrap_or_default()
         ),
         EventKind::FileEditProposed => str_field(p, "path").unwrap_or_default().to_owned(),
+        EventKind::SubagentStarted => str_field(p, "description").unwrap_or_default().to_owned(),
+        EventKind::SubagentResult => truncate(
+            &str_field(p, "text")
+                .unwrap_or_default()
+                .replace('\n', "\\n"),
+            80,
+        ),
+        EventKind::PauseRequested => str_field(p, "deadline").unwrap_or_default().to_owned(),
+        EventKind::PauseReleased => str_field(p, "reason").unwrap_or_default().to_owned(),
     }
 }
 

@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 
 pub use payloads::*;
 pub use rpc::{
-    AgentIdParams, AgentStateResult, AgentSummary, AgentsListResult, Approval,
+    AgentIdParams, AgentResult, AgentStateResult, AgentSummary, AgentsListResult, Approval,
     ApprovalRespondParams, ApprovalsListResult, Diagnostic, DispatchContext, DispatchParams,
-    DispatchResult, HelloParams, HelloResult, HookReportParams, HookReportResult, InjectDelivery,
-    InjectParams, InjectResult, KillParams, KillResult, RequestId, RpcError, RpcNotification,
-    RpcRequest, RpcResponse, Selection, Settings, SubscribeParams, TakeOverParams, TakeOverResult,
-    WorktreeRemoveParams,
+    DispatchResult, HelloParams, HelloResult, HookReportParams, HookReportResult, HookWaitParams,
+    InjectDelivery, InjectParams, InjectResult, KillParams, KillResult, RequestId, RpcError,
+    RpcNotification, RpcRequest, RpcResponse, Selection, Settings, SubscribeParams, TakeOverParams,
+    TakeOverResult, UnconnectedSession, UnconnectedSessionsResult, WorktreeRemoveParams,
 };
 
 /// Major protocol version carried in every event's `v` field.
@@ -87,6 +87,14 @@ pub enum EventKind {
     TurnCompleted,
     #[serde(rename = "session.ended")]
     SessionEnded,
+    #[serde(rename = "subagent.started")]
+    SubagentStarted,
+    #[serde(rename = "subagent.result")]
+    SubagentResult,
+    #[serde(rename = "pause.requested")]
+    PauseRequested,
+    #[serde(rename = "pause.released")]
+    PauseReleased,
 }
 
 /// Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.
@@ -96,6 +104,15 @@ pub enum AgentOrigin {
     #[default]
     Helm,
     Terminal,
+}
+
+/// Whether an agent is a top-level Claude Code session or one of its subagents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentKind {
+    #[default]
+    Session,
+    Subagent,
 }
 
 /// Token and cost accounting attached to an event.
@@ -164,6 +181,7 @@ pub fn schema() -> Schema {
         Usage,
         AgentState,
         AgentOrigin,
+        AgentKind,
         DaemonInfo,
         // JSON-RPC envelope and method params/results.
         RpcRequest,
@@ -195,6 +213,10 @@ pub fn schema() -> Schema {
         WorktreeRemoveParams,
         HookReportParams,
         HookReportResult,
+        HookWaitParams,
+        AgentResult,
+        UnconnectedSession,
+        UnconnectedSessionsResult,
         Settings,
         // Event payloads.
         StatePayload,
@@ -211,6 +233,10 @@ pub fn schema() -> Schema {
         MessagePayload,
         TurnCompletedPayload,
         SessionEndedPayload,
+        SubagentStartedPayload,
+        SubagentResultPayload,
+        PauseRequestedPayload,
+        PauseReleasedPayload,
     );
     let meta_schema = generator.settings().meta_schema.clone();
     let definitions = generator.take_definitions(true);

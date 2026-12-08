@@ -14,7 +14,7 @@ pub fn can_transition(from: AgentState, to: AgentState) -> bool {
                 AwaitingApproval | Paused | Idle | Completed | Failed | Killed | Ended
             )
             | (AwaitingApproval, Running | Idle | Failed | Killed | Ended)
-            | (Paused, Running | Failed | Killed)
+            | (Paused, Running | Completed | Idle | Failed | Killed | Ended)
             | (Idle, Running | Completed | Failed | Killed | Ended)
     )
 }
@@ -63,6 +63,9 @@ mod tests {
             (AwaitingApproval, Ended),
             (Created, Idle),
             (Created, Ended),
+            (Paused, Completed),
+            (Paused, Ended),
+            (Paused, Idle),
         ];
         for from in ALL {
             for to in ALL {

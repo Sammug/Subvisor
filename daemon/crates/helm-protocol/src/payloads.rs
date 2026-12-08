@@ -125,6 +125,49 @@ pub struct ApprovalResolvedPayload {
 #[serde(rename_all = "camelCase")]
 pub struct MessagePayload {
     pub text: String,
+    /// The subagent agent id, when this turn hands a subagent's result back to the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handback: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentStartedPayload {
+    pub parent_agent_id: String,
+    pub session_agent_id: String,
+    pub claude_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+/// `status` is `completed`, `stopped` or `failed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentResultPayload {
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseRequestedPayload {
+    /// RFC 3339 UTC timestamp.
+    pub deadline: String,
+}
+
+/// `reason` is `resumed`, `stopped`, `ceiling` or `ended`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseReleasedPayload {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

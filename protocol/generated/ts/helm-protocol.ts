@@ -9,6 +9,16 @@ export interface AgentIdParams {
 }
 
 /**
+ * Result of `agent.result`. `status` is `completed`, `stopped` or `failed`.
+ */
+export interface AgentResult {
+    status:          string;
+    text:            string;
+    transcriptPath?: null | string;
+    [property: string]: unknown;
+}
+
+/**
  * Result of `agent.stop`, `agent.endSession` and `agent.finish`.
  */
 export interface AgentStateResult {
@@ -32,25 +42,48 @@ export interface AgentsListResult {
 }
 
 export interface AgentSummary {
-    agentId: string;
-    branch?: null | string;
-    cwd:     string;
-    hasPid:  boolean;
+    agentId:      string;
+    background?:  boolean;
+    branch?:      null | string;
+    currentTool?: null | string;
+    cwd:          string;
+    hasPid:       boolean;
+    kind?:        AgentKind;
     /**
      * RFC 3339 UTC timestamp.
      */
-    lastActivity:     string;
-    origin:           AgentOrigin;
-    pendingApprovals: number;
-    queuedMessages:   number;
-    repoRoot?:        null | string;
-    sessionId?:       null | string;
-    state:            AgentState;
-    title:            string;
-    usage?:           null | Usage;
-    worktreePath?:    null | string;
+    lastActivity:   string;
+    model?:         null | string;
+    origin:         AgentOrigin;
+    parentAgentId?: null | string;
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    pauseDeadline?:    null | string;
+    pausing?:          boolean;
+    pendingApprovals:  number;
+    queuedMessages:    number;
+    repoRoot?:         null | string;
+    resultAvailable?:  boolean;
+    runningSubagents?: number;
+    sessionId?:        null | string;
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    startedAt?:    null | string;
+    state:         AgentState;
+    subagentType?: null | string;
+    title:         string;
+    toolCalls?:    number;
+    usage?:        null | Usage;
+    worktreePath?: null | string;
     [property: string]: unknown;
 }
+
+/**
+ * Whether an agent is a top-level Claude Code session or one of its subagents.
+ */
+export type AgentKind = "session" | "subagent";
 
 /**
  * Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.
@@ -210,7 +243,7 @@ export interface Event {
     [property: string]: unknown;
 }
 
-export type EventKind = "session.started" | "message.delta" | "reasoning.delta" | "tool_call.requested" | "tool_call.approved" | "tool_call.denied" | "tool_call.completed" | "file_edit.proposed" | "usage" | "state" | "error" | "approval.requested" | "approval.resolved" | "message.user" | "message.injected" | "turn.completed" | "session.ended";
+export type EventKind = "session.started" | "message.delta" | "reasoning.delta" | "tool_call.requested" | "tool_call.approved" | "tool_call.denied" | "tool_call.completed" | "file_edit.proposed" | "usage" | "state" | "error" | "approval.requested" | "approval.resolved" | "message.user" | "message.injected" | "turn.completed" | "session.ended" | "subagent.started" | "subagent.result" | "pause.requested" | "pause.released";
 
 export interface HelloParams {
     approvals?: boolean;
@@ -234,7 +267,16 @@ export interface HookReportParams {
 }
 
 export interface HookReportResult {
+    /**
+     * Set when the hook must wait: the client calls `hook.wait` with this hold id.
+     */
+    hold?:   null | string;
     output?: unknown;
+    [property: string]: unknown;
+}
+
+export interface HookWaitParams {
+    holdId: string;
     [property: string]: unknown;
 }
 
@@ -265,7 +307,27 @@ export interface KillResult {
  * Payload for `message.user` and `message.injected`.
  */
 export interface MessagePayload {
-    text: string;
+    /**
+     * The subagent agent id, when this turn hands a subagent's result back to the parent.
+     */
+    handback?: null | string;
+    text:      string;
+    [property: string]: unknown;
+}
+
+/**
+ * `reason` is `resumed`, `stopped`, `ceiling` or `ended`.
+ */
+export interface PauseReleasedPayload {
+    reason: string;
+    [property: string]: unknown;
+}
+
+export interface PauseRequestedPayload {
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    deadline: string;
     [property: string]: unknown;
 }
 
@@ -346,6 +408,28 @@ export interface StatePayload {
 }
 
 /**
+ * `status` is `completed`, `stopped` or `failed`.
+ */
+export interface SubagentResultPayload {
+    status: string;
+    text:   string;
+    [property: string]: unknown;
+}
+
+export interface SubagentStartedPayload {
+    background:      boolean;
+    claudeAgentId:   string;
+    description:     string;
+    model?:          null | string;
+    parentAgentId:   string;
+    sessionAgentId:  string;
+    subagentType?:   null | string;
+    toolUseId?:      null | string;
+    transcriptPath?: null | string;
+    [property: string]: unknown;
+}
+
+/**
  * Result of `events.subscribe` is the empty object `{}`.
  */
 export interface SubscribeParams {
@@ -397,6 +481,27 @@ export interface ToolResultPayload {
 export interface TurnCompletedPayload {
     ok:      boolean;
     subtype: string;
+    [property: string]: unknown;
+}
+
+/**
+ * Result of `sessions.unconnected` (which takes no params).
+ */
+export interface UnconnectedSessionsResult {
+    sessions: UnconnectedSession[];
+    [property: string]: unknown;
+}
+
+/**
+ * A Claude Code process running in a terminal that Helm has no hook connection to.
+ */
+export interface UnconnectedSession {
+    cwd: string;
+    pid: number;
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    startedAt: string;
     [property: string]: unknown;
 }
 

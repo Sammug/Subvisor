@@ -2,57 +2,66 @@
 
 // To parse the JSON, install kotlin's serialization plugin and do:
 //
-// val json                     = Json { allowStructuredMapKeys = true }
-// val agentIdParams            = json.parse(AgentIdParams.serializer(), jsonString)
-// val agentOrigin              = json.parse(AgentOrigin.serializer(), jsonString)
-// val agentState               = json.parse(AgentState.serializer(), jsonString)
-// val agentStateResult         = json.parse(AgentStateResult.serializer(), jsonString)
-// val agentSummary             = json.parse(AgentSummary.serializer(), jsonString)
-// val agentsListResult         = json.parse(AgentsListResult.serializer(), jsonString)
-// val approval                 = json.parse(Approval.serializer(), jsonString)
-// val approvalDecision         = json.parse(ApprovalDecision.serializer(), jsonString)
-// val approvalRequestedPayload = json.parse(ApprovalRequestedPayload.serializer(), jsonString)
-// val approvalResolvedPayload  = json.parse(ApprovalResolvedPayload.serializer(), jsonString)
-// val approvalResolver         = json.parse(ApprovalResolver.serializer(), jsonString)
-// val approvalRespondParams    = json.parse(ApprovalRespondParams.serializer(), jsonString)
-// val approvalsListResult      = json.parse(ApprovalsListResult.serializer(), jsonString)
-// val daemonInfo               = json.parse(DaemonInfo.serializer(), jsonString)
-// val diagnostic               = json.parse(Diagnostic.serializer(), jsonString)
-// val dispatchContext          = json.parse(DispatchContext.serializer(), jsonString)
-// val dispatchParams           = json.parse(DispatchParams.serializer(), jsonString)
-// val dispatchResult           = json.parse(DispatchResult.serializer(), jsonString)
-// val errorPayload             = json.parse(ErrorPayload.serializer(), jsonString)
-// val event                    = json.parse(Event.serializer(), jsonString)
-// val eventKind                = json.parse(EventKind.serializer(), jsonString)
-// val helloParams              = json.parse(HelloParams.serializer(), jsonString)
-// val helloResult              = json.parse(HelloResult.serializer(), jsonString)
-// val hookReportParams         = json.parse(HookReportParams.serializer(), jsonString)
-// val hookReportResult         = json.parse(HookReportResult.serializer(), jsonString)
-// val injectDelivery           = json.parse(InjectDelivery.serializer(), jsonString)
-// val injectParams             = json.parse(InjectParams.serializer(), jsonString)
-// val injectResult             = json.parse(InjectResult.serializer(), jsonString)
-// val killParams               = json.parse(KillParams.serializer(), jsonString)
-// val killResult               = json.parse(KillResult.serializer(), jsonString)
-// val messagePayload           = json.parse(MessagePayload.serializer(), jsonString)
-// val risk                     = json.parse(Risk.serializer(), jsonString)
-// val rpcError                 = json.parse(RpcError.serializer(), jsonString)
-// val rpcNotification          = json.parse(RpcNotification.serializer(), jsonString)
-// val rpcRequest               = json.parse(RpcRequest.serializer(), jsonString)
-// val rpcResponse              = json.parse(RpcResponse.serializer(), jsonString)
-// val selection                = json.parse(Selection.serializer(), jsonString)
-// val sessionEndedPayload      = json.parse(SessionEndedPayload.serializer(), jsonString)
-// val sessionStartedPayload    = json.parse(SessionStartedPayload.serializer(), jsonString)
-// val settings                 = json.parse(Settings.serializer(), jsonString)
-// val statePayload             = json.parse(StatePayload.serializer(), jsonString)
-// val subscribeParams          = json.parse(SubscribeParams.serializer(), jsonString)
-// val takeOverParams           = json.parse(TakeOverParams.serializer(), jsonString)
-// val takeOverResult           = json.parse(TakeOverResult.serializer(), jsonString)
-// val textDeltaPayload         = json.parse(TextDeltaPayload.serializer(), jsonString)
-// val toolCallPayload          = json.parse(ToolCallPayload.serializer(), jsonString)
-// val toolResultPayload        = json.parse(ToolResultPayload.serializer(), jsonString)
-// val turnCompletedPayload     = json.parse(TurnCompletedPayload.serializer(), jsonString)
-// val usage                    = json.parse(Usage.serializer(), jsonString)
-// val worktreeRemoveParams     = json.parse(WorktreeRemoveParams.serializer(), jsonString)
+// val json                      = Json { allowStructuredMapKeys = true }
+// val agentIdParams             = json.parse(AgentIdParams.serializer(), jsonString)
+// val agentKind                 = json.parse(AgentKind.serializer(), jsonString)
+// val agentOrigin               = json.parse(AgentOrigin.serializer(), jsonString)
+// val agentResult               = json.parse(AgentResult.serializer(), jsonString)
+// val agentState                = json.parse(AgentState.serializer(), jsonString)
+// val agentStateResult          = json.parse(AgentStateResult.serializer(), jsonString)
+// val agentSummary              = json.parse(AgentSummary.serializer(), jsonString)
+// val agentsListResult          = json.parse(AgentsListResult.serializer(), jsonString)
+// val approval                  = json.parse(Approval.serializer(), jsonString)
+// val approvalDecision          = json.parse(ApprovalDecision.serializer(), jsonString)
+// val approvalRequestedPayload  = json.parse(ApprovalRequestedPayload.serializer(), jsonString)
+// val approvalResolvedPayload   = json.parse(ApprovalResolvedPayload.serializer(), jsonString)
+// val approvalResolver          = json.parse(ApprovalResolver.serializer(), jsonString)
+// val approvalRespondParams     = json.parse(ApprovalRespondParams.serializer(), jsonString)
+// val approvalsListResult       = json.parse(ApprovalsListResult.serializer(), jsonString)
+// val daemonInfo                = json.parse(DaemonInfo.serializer(), jsonString)
+// val diagnostic                = json.parse(Diagnostic.serializer(), jsonString)
+// val dispatchContext           = json.parse(DispatchContext.serializer(), jsonString)
+// val dispatchParams            = json.parse(DispatchParams.serializer(), jsonString)
+// val dispatchResult            = json.parse(DispatchResult.serializer(), jsonString)
+// val errorPayload              = json.parse(ErrorPayload.serializer(), jsonString)
+// val event                     = json.parse(Event.serializer(), jsonString)
+// val eventKind                 = json.parse(EventKind.serializer(), jsonString)
+// val helloParams               = json.parse(HelloParams.serializer(), jsonString)
+// val helloResult               = json.parse(HelloResult.serializer(), jsonString)
+// val hookReportParams          = json.parse(HookReportParams.serializer(), jsonString)
+// val hookReportResult          = json.parse(HookReportResult.serializer(), jsonString)
+// val hookWaitParams            = json.parse(HookWaitParams.serializer(), jsonString)
+// val injectDelivery            = json.parse(InjectDelivery.serializer(), jsonString)
+// val injectParams              = json.parse(InjectParams.serializer(), jsonString)
+// val injectResult              = json.parse(InjectResult.serializer(), jsonString)
+// val killParams                = json.parse(KillParams.serializer(), jsonString)
+// val killResult                = json.parse(KillResult.serializer(), jsonString)
+// val messagePayload            = json.parse(MessagePayload.serializer(), jsonString)
+// val pauseReleasedPayload      = json.parse(PauseReleasedPayload.serializer(), jsonString)
+// val pauseRequestedPayload     = json.parse(PauseRequestedPayload.serializer(), jsonString)
+// val risk                      = json.parse(Risk.serializer(), jsonString)
+// val rpcError                  = json.parse(RpcError.serializer(), jsonString)
+// val rpcNotification           = json.parse(RpcNotification.serializer(), jsonString)
+// val rpcRequest                = json.parse(RpcRequest.serializer(), jsonString)
+// val rpcResponse               = json.parse(RpcResponse.serializer(), jsonString)
+// val selection                 = json.parse(Selection.serializer(), jsonString)
+// val sessionEndedPayload       = json.parse(SessionEndedPayload.serializer(), jsonString)
+// val sessionStartedPayload     = json.parse(SessionStartedPayload.serializer(), jsonString)
+// val settings                  = json.parse(Settings.serializer(), jsonString)
+// val statePayload              = json.parse(StatePayload.serializer(), jsonString)
+// val subagentResultPayload     = json.parse(SubagentResultPayload.serializer(), jsonString)
+// val subagentStartedPayload    = json.parse(SubagentStartedPayload.serializer(), jsonString)
+// val subscribeParams           = json.parse(SubscribeParams.serializer(), jsonString)
+// val takeOverParams            = json.parse(TakeOverParams.serializer(), jsonString)
+// val takeOverResult            = json.parse(TakeOverResult.serializer(), jsonString)
+// val textDeltaPayload          = json.parse(TextDeltaPayload.serializer(), jsonString)
+// val toolCallPayload           = json.parse(ToolCallPayload.serializer(), jsonString)
+// val toolResultPayload         = json.parse(ToolResultPayload.serializer(), jsonString)
+// val turnCompletedPayload      = json.parse(TurnCompletedPayload.serializer(), jsonString)
+// val unconnectedSession        = json.parse(UnconnectedSession.serializer(), jsonString)
+// val unconnectedSessionsResult = json.parse(UnconnectedSessionsResult.serializer(), jsonString)
+// val usage                     = json.parse(Usage.serializer(), jsonString)
+// val worktreeRemoveParams      = json.parse(WorktreeRemoveParams.serializer(), jsonString)
 
 package dev.helm.protocol
 
@@ -67,6 +76,16 @@ import kotlinx.serialization.encoding.*
 @Serializable
 data class AgentIdParams (
     val agentId: String
+)
+
+/**
+ * Result of `agent.result`. `status` is `completed`, `stopped` or `failed`.
+ */
+@Serializable
+data class AgentResult (
+    val status: String,
+    val text: String,
+    val transcriptPath: String? = null
 )
 
 /**
@@ -106,25 +125,56 @@ data class AgentsListResult (
 @Serializable
 data class AgentSummary (
     val agentId: String,
+    val background: Boolean? = null,
     val branch: String? = null,
+    val currentTool: String? = null,
     val cwd: String,
     val hasPid: Boolean,
+    val kind: AgentKind? = null,
 
     /**
      * RFC 3339 UTC timestamp.
      */
     val lastActivity: String,
 
+    val model: String? = null,
     val origin: AgentOrigin,
+    val parentAgentId: String? = null,
+
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    val pauseDeadline: String? = null,
+
+    val pausing: Boolean? = null,
     val pendingApprovals: Long,
     val queuedMessages: Long,
     val repoRoot: String? = null,
+    val resultAvailable: Boolean? = null,
+    val runningSubagents: Long? = null,
     val sessionId: String? = null,
+
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    val startedAt: String? = null,
+
     val state: AgentState,
+    val subagentType: String? = null,
     val title: String,
+    val toolCalls: Long? = null,
     val usage: Usage? = null,
     val worktreePath: String? = null
 )
+
+/**
+ * Whether an agent is a top-level Claude Code session or one of its subagents.
+ */
+@Serializable
+enum class AgentKind(val value: String) {
+    @SerialName("session") Session("session"),
+    @SerialName("subagent") Subagent("subagent");
+}
 
 /**
  * Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.
@@ -315,10 +365,14 @@ enum class EventKind(val value: String) {
     @SerialName("message.delta") MessageDelta("message.delta"),
     @SerialName("message.injected") MessageInjected("message.injected"),
     @SerialName("message.user") MessageUser("message.user"),
+    @SerialName("pause.released") PauseReleased("pause.released"),
+    @SerialName("pause.requested") PauseRequested("pause.requested"),
     @SerialName("reasoning.delta") ReasoningDelta("reasoning.delta"),
     @SerialName("session.ended") SessionEnded("session.ended"),
     @SerialName("session.started") SessionStarted("session.started"),
     @SerialName("state") State("state"),
+    @SerialName("subagent.result") SubagentResult("subagent.result"),
+    @SerialName("subagent.started") SubagentStarted("subagent.started"),
     @SerialName("tool_call.approved") ToolCallApproved("tool_call.approved"),
     @SerialName("tool_call.completed") ToolCallCompleted("tool_call.completed"),
     @SerialName("tool_call.denied") ToolCallDenied("tool_call.denied"),
@@ -350,7 +404,17 @@ data class HookReportParams (
 
 @Serializable
 data class HookReportResult (
+    /**
+     * Set when the hook must wait: the client calls `hook.wait` with this hold id.
+     */
+    val hold: String? = null,
+
     val output: JsonElement? = null
+)
+
+@Serializable
+data class HookWaitParams (
+    val holdId: String
 )
 
 @Serializable
@@ -385,7 +449,28 @@ data class KillResult (
  */
 @Serializable
 data class MessagePayload (
+    /**
+     * The subagent agent id, when this turn hands a subagent's result back to the parent.
+     */
+    val handback: String? = null,
+
     val text: String
+)
+
+/**
+ * `reason` is `resumed`, `stopped`, `ceiling` or `ended`.
+ */
+@Serializable
+data class PauseReleasedPayload (
+    val reason: String
+)
+
+@Serializable
+data class PauseRequestedPayload (
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    val deadline: String
 )
 
 @Serializable
@@ -469,6 +554,28 @@ data class StatePayload (
 )
 
 /**
+ * `status` is `completed`, `stopped` or `failed`.
+ */
+@Serializable
+data class SubagentResultPayload (
+    val status: String,
+    val text: String
+)
+
+@Serializable
+data class SubagentStartedPayload (
+    val background: Boolean,
+    val claudeAgentId: String,
+    val description: String,
+    val model: String? = null,
+    val parentAgentId: String,
+    val sessionAgentId: String,
+    val subagentType: String? = null,
+    val toolUseId: String? = null,
+    val transcriptPath: String? = null
+)
+
+/**
  * Result of `events.subscribe` is the empty object `{}`.
  */
 @Serializable
@@ -526,6 +633,28 @@ data class ToolResultPayload (
 data class TurnCompletedPayload (
     val ok: Boolean,
     val subtype: String
+)
+
+/**
+ * Result of `sessions.unconnected` (which takes no params).
+ */
+@Serializable
+data class UnconnectedSessionsResult (
+    val sessions: List<UnconnectedSession>
+)
+
+/**
+ * A Claude Code process running in a terminal that Helm has no hook connection to.
+ */
+@Serializable
+data class UnconnectedSession (
+    val cwd: String,
+    val pid: Long,
+
+    /**
+     * RFC 3339 UTC timestamp.
+     */
+    val startedAt: String
 )
 
 /**

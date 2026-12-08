@@ -31,7 +31,9 @@ use helm_protocol::payloads::{
 use helm_protocol::rpc::{
     AgentSummary, DispatchParams, DispatchResult, InjectDelivery, Settings, codes,
 };
-use helm_protocol::{AgentOrigin, AgentState, ApprovalResolver, Event, EventKind, Usage};
+use helm_protocol::{
+    AgentKind, AgentOrigin, AgentState, ApprovalResolver, Event, EventKind, Usage,
+};
 use helm_store::{EventDraft, StoreError};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -104,6 +106,10 @@ pub enum SupervisorError {
     ShuttingDown,
     #[error("not supported for {}-origin agents", origin_name(.0))]
     NotSupportedForOrigin(AgentOrigin),
+    #[error("not supported for {}-kind agents", kind_name(.0))]
+    NotSupportedForKind(AgentKind),
+    #[error("no result yet for agent: {0}")]
+    NoResult(String),
     #[error("no claude process to signal: {0}")]
     NoProcess(String),
     #[error("claude process {0} did not exit after SIGINT and SIGTERM")]
@@ -138,6 +144,14 @@ fn origin_name(origin: &AgentOrigin) -> &'static str {
     }
 }
 
+/// `kind` as on the wire.
+fn kind_name(kind: &AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Session => "session",
+        AgentKind::Subagent => "subagent",
+    }
+}
+
 impl SupervisorError {
     pub fn rpc_code(&self) -> i32 {
         match self {
@@ -147,6 +161,8 @@ impl SupervisorError {
             Self::InvalidCwd(_) => codes::INVALID_CWD,
             Self::InvalidParams(_) => codes::INVALID_PARAMS,
             Self::NotSupportedForOrigin(_) => codes::NOT_SUPPORTED_FOR_ORIGIN,
+            Self::NotSupportedForKind(_) => codes::NOT_SUPPORTED_FOR_KIND,
+            Self::NoResult(_) => codes::NO_RESULT,
             Self::NoProcess(_) => codes::NO_PROCESS,
             Self::TakeoverFailed { .. } => codes::TAKEOVER_FAILED,
             Self::NotARepo(_) => codes::NOT_A_REPO,
@@ -741,6 +757,18 @@ impl Supervisor {
                     .last_activity
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 usage: e.usage.clone(),
+                kind: AgentKind::Session,
+                parent_agent_id: None,
+                subagent_type: None,
+                model: None,
+                tool_calls: 0,
+                current_tool: None,
+                started_at: None,
+                background: false,
+                pausing: false,
+                pause_deadline: None,
+                result_available: false,
+                running_subagents: 0,
             })
             .collect();
         // Agent ids are UUIDv7, so id order is creation order.
@@ -885,6 +913,7 @@ impl Supervisor {
                 EventKind::MessageUser,
                 to_value(&MessagePayload {
                     text: first_message.clone(),
+                    handback: None,
                 }),
             )
             .await?;
@@ -1030,6 +1059,7 @@ impl Supervisor {
             EventKind::MessageUser,
             to_value(&MessagePayload {
                 text: text.to_string(),
+                handback: None,
             }),
         )
         .await?;
@@ -1715,6 +1745,7 @@ impl Supervisor {
         }
         let msg = to_value(&MessagePayload {
             text: prompt.to_string(),
+            handback: None,
         });
         self.terminal_event(agent_id, EventKind::MessageUser, msg)
             .await;
@@ -1840,7 +1871,10 @@ impl Supervisor {
             .unwrap_or_default();
         if !queued.is_empty() {
             for text in &queued {
-                let msg = to_value(&MessagePayload { text: text.clone() });
+                let msg = to_value(&MessagePayload {
+                    text: text.clone(),
+                    handback: None,
+                });
                 self.terminal_event(agent_id, EventKind::MessageInjected, msg)
                     .await;
             }

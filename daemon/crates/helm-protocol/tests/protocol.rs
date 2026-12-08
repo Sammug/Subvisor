@@ -221,6 +221,60 @@ mod rpc_types {
     }
 
     #[test]
+    fn event_kind_names() {
+        use helm_protocol::EventKind::*;
+        for (k, n) in [
+            (SubagentStarted, "subagent.started"),
+            (SubagentResult, "subagent.result"),
+            (PauseRequested, "pause.requested"),
+            (PauseReleased, "pause.released"),
+        ] {
+            assert_eq!(serde_json::to_value(k).unwrap(), json!(n));
+        }
+    }
+
+    #[test]
+    fn agent_summary_old_json_parses() {
+        let old = json!({
+            "agentId": "a1", "origin": "helm", "state": "running", "title": "t",
+            "cwd": "/w", "hasPid": true, "pendingApprovals": 0, "queuedMessages": 0,
+            "lastActivity": "2026-01-01T00:00:00Z"
+        });
+        let s: helm_protocol::AgentSummary = serde_json::from_value(old).unwrap();
+        assert_eq!(s.kind, helm_protocol::AgentKind::Session);
+        assert_eq!(s.tool_calls, 0);
+        assert_eq!(s.parent_agent_id, None);
+        assert!(!s.background && !s.pausing && !s.result_available);
+        assert_eq!(s.running_subagents, 0);
+    }
+
+    #[test]
+    fn hook_report_result_hold_omitted_when_none() {
+        let r = helm_protocol::HookReportResult {
+            output: None,
+            hold: None,
+        };
+        assert_eq!(serde_json::to_value(&r).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn subagent_codes_methods_and_payloads() {
+        use helm_protocol::rpc::{codes, methods};
+        assert_eq!(codes::NOT_SUPPORTED_FOR_KIND, -32016);
+        assert_eq!(codes::NO_RESULT, -32017);
+        assert_eq!(methods::AGENT_PAUSE, "agent.pause");
+        assert_eq!(methods::AGENT_RESUME, "agent.resume");
+        assert_eq!(methods::AGENT_RESULT, "agent.result");
+        assert_eq!(methods::SESSIONS_UNCONNECTED, "sessions.unconnected");
+        assert_eq!(methods::HOOK_WAIT, "hook.wait");
+        let m = helm_protocol::MessagePayload {
+            text: "x".into(),
+            handback: None,
+        };
+        assert_eq!(serde_json::to_value(&m).unwrap(), json!({"text": "x"}));
+    }
+
+    #[test]
     fn error_codes_and_methods() {
         use helm_protocol::rpc::{codes, methods};
         assert_eq!(codes::APPROVAL_NOT_FOUND, -32007);

@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentOrigin, AgentState, ApprovalDecision, Usage};
+use crate::{AgentKind, AgentOrigin, AgentState, ApprovalDecision, Usage};
 
 /// JSON-RPC request id: number or string.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -102,6 +102,10 @@ pub mod codes {
     pub const PROCESS_DID_NOT_EXIT: i32 = -32014;
     /// `agent.inject`: too many undelivered messages for this agent.
     pub const INBOX_FULL: i32 = -32015;
+    /// The method does not apply to this kind of agent (e.g. `agent.inject` on a subagent).
+    pub const NOT_SUPPORTED_FOR_KIND: i32 = -32016;
+    /// `agent.result`: the subagent has produced no result yet.
+    pub const NO_RESULT: i32 = -32017;
 }
 
 /// Method names.
@@ -121,6 +125,11 @@ pub mod methods {
     pub const APPROVALS_LIST: &str = "approvals.list";
     pub const WORKTREE_REMOVE: &str = "worktree.remove";
     pub const HOOK_REPORT: &str = "hook.report";
+    pub const AGENT_PAUSE: &str = "agent.pause";
+    pub const AGENT_RESUME: &str = "agent.resume";
+    pub const AGENT_RESULT: &str = "agent.result";
+    pub const SESSIONS_UNCONNECTED: &str = "sessions.unconnected";
+    pub const HOOK_WAIT: &str = "hook.wait";
     pub const SETTINGS_GET: &str = "settings.get";
     pub const SETTINGS_SET: &str = "settings.set";
 }
@@ -222,6 +231,11 @@ pub struct SubscribeParams {
     pub after_seq: u64,
 }
 
+/// Fields at their default are omitted from the wire; clients treat absence as the default.
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSummary {
@@ -245,6 +259,32 @@ pub struct AgentSummary {
     pub last_activity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub kind: AgentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub tool_calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_tool: Option<String>,
+    /// RFC 3339 UTC timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub pausing: bool,
+    /// RFC 3339 UTC timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_deadline: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub result_available: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub running_subagents: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -358,6 +398,42 @@ pub struct HookReportParams {
 pub struct HookReportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    /// Set when the hook must wait: the client calls `hook.wait` with this hold id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HookWaitParams {
+    pub hold_id: String,
+}
+
+/// Result of `agent.result`. `status` is `completed`, `stopped` or `failed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResult {
+    pub text: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+/// A Claude Code process running in a terminal that Helm has no hook connection to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UnconnectedSession {
+    pub pid: u32,
+    pub cwd: String,
+    /// RFC 3339 UTC timestamp.
+    pub started_at: String,
+}
+
+/// Result of `sessions.unconnected` (which takes no params).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UnconnectedSessionsResult {
+    pub sessions: Vec<UnconnectedSession>,
 }
 
 /// Params and result of `settings.set`; result of `settings.get` (which takes `{}`).

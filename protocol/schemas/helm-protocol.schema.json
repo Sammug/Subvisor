@@ -15,12 +15,42 @@
         "agentId"
       ]
     },
+    "AgentKind": {
+      "description": "Whether an agent is a top-level Claude Code session or one of its subagents.",
+      "type": "string",
+      "enum": [
+        "session",
+        "subagent"
+      ]
+    },
     "AgentOrigin": {
       "description": "Who owns the Claude Code process: Helm spawned it, or the user runs it in a terminal.",
       "type": "string",
       "enum": [
         "helm",
         "terminal"
+      ]
+    },
+    "AgentResult": {
+      "description": "Result of `agent.result`. `status` is `completed`, `stopped` or `failed`.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "transcriptPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "status"
       ]
     },
     "AgentState": {
@@ -68,7 +98,16 @@
         "agentId": {
           "type": "string"
         },
+        "background": {
+          "type": "boolean"
+        },
         "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currentTool": {
           "type": [
             "string",
             "null"
@@ -80,12 +119,37 @@
         "hasPid": {
           "type": "boolean"
         },
+        "kind": {
+          "$ref": "#/$defs/AgentKind"
+        },
         "lastActivity": {
           "description": "RFC 3339 UTC timestamp.",
           "type": "string"
         },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "$ref": "#/$defs/AgentOrigin"
+        },
+        "parentAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pauseDeadline": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pausing": {
+          "type": "boolean"
         },
         "pendingApprovals": {
           "type": "integer",
@@ -103,7 +167,22 @@
             "null"
           ]
         },
+        "resultAvailable": {
+          "type": "boolean"
+        },
+        "runningSubagents": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
         "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "description": "RFC 3339 UTC timestamp.",
           "type": [
             "string",
             "null"
@@ -112,8 +191,19 @@
         "state": {
           "$ref": "#/$defs/AgentState"
         },
+        "subagentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "type": "string"
+        },
+        "toolCalls": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         },
         "usage": {
           "anyOf": [
@@ -570,7 +660,11 @@
         "message.user",
         "message.injected",
         "turn.completed",
-        "session.ended"
+        "session.ended",
+        "subagent.started",
+        "subagent.result",
+        "pause.requested",
+        "pause.released"
       ]
     },
     "HelloParams": {
@@ -643,8 +737,26 @@
     "HookReportResult": {
       "type": "object",
       "properties": {
+        "hold": {
+          "description": "Set when the hook must wait: the client calls `hook.wait` with this hold id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "output": true
       }
+    },
+    "HookWaitParams": {
+      "type": "object",
+      "properties": {
+        "holdId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "holdId"
+      ]
     },
     "InjectDelivery": {
       "type": "string",
@@ -705,12 +817,43 @@
       "description": "Payload for `message.user` and `message.injected`.",
       "type": "object",
       "properties": {
+        "handback": {
+          "description": "The subagent agent id, when this turn hands a subagent's result back to the parent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "text": {
           "type": "string"
         }
       },
       "required": [
         "text"
+      ]
+    },
+    "PauseReleasedPayload": {
+      "description": "`reason` is `resumed`, `stopped`, `ceiling` or `ended`.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "PauseRequestedPayload": {
+      "type": "object",
+      "properties": {
+        "deadline": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deadline"
       ]
     },
     "Risk": {
@@ -931,6 +1074,73 @@
         "state"
       ]
     },
+    "SubagentResultPayload": {
+      "description": "`status` is `completed`, `stopped` or `failed`.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "status"
+      ]
+    },
+    "SubagentStartedPayload": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "type": "boolean"
+        },
+        "claudeAgentId": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentAgentId": {
+          "type": "string"
+        },
+        "sessionAgentId": {
+          "type": "string"
+        },
+        "subagentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolUseId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcriptPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "parentAgentId",
+        "sessionAgentId",
+        "claudeAgentId",
+        "description",
+        "background"
+      ]
+    },
     "SubscribeParams": {
       "description": "Result of `events.subscribe` is the empty object `{}`.",
       "type": "object",
@@ -1049,6 +1259,44 @@
       "required": [
         "ok",
         "subtype"
+      ]
+    },
+    "UnconnectedSession": {
+      "description": "A Claude Code process running in a terminal that Helm has no hook connection to.",
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startedAt": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pid",
+        "cwd",
+        "startedAt"
+      ]
+    },
+    "UnconnectedSessionsResult": {
+      "description": "Result of `sessions.unconnected` (which takes no params).",
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnconnectedSession"
+          }
+        }
+      },
+      "required": [
+        "sessions"
       ]
     },
     "Usage": {
