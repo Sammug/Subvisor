@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use helm_protocol::payloads::{PauseReleasedPayload, PauseRequestedPayload, StatePayload};
@@ -32,8 +33,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::fsm::can_transition;
+use crate::hooks::tool_call;
 use crate::subagents::SUBAGENT_AGENT_PREFIX;
-use crate::supervisor::{Supervisor, SupervisorError};
+use crate::supervisor::{Supervisor, SupervisorError, ToolUse};
+
+/// How long a released hold's answer waits for its `hook.wait` (which
+/// `helm hook` sends right after `hook.report`, on the same connection).
+const UNCLAIMED_TTL: Duration = Duration::from_secs(60);
 
 /// Why a hold ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +66,28 @@ impl Release {
     }
 }
 
+/// The tool call a hold holds.
+#[derive(Clone)]
+pub(crate) struct HeldCall {
+    /// The terminal session the call was made in.
+    pub(crate) session: String,
+    pub(crate) tool: ToolUse,
+}
+
 /// One held `PreToolUse`.
 struct Waiter {
     tx: oneshot::Sender<Release>,
     /// Taken by `hook.wait`.
     rx: Option<oneshot::Receiver<Release>>,
+    call: HeldCall,
+}
+
+/// A released hold whose `hook.wait` has not arrived yet: its answer is
+/// kept for it.
+struct Unclaimed {
+    agent_id: String,
+    rx: oneshot::Receiver<Release>,
+    released_at: Instant,
 }
 
 /// The holds of one paused agent.
@@ -81,7 +104,17 @@ struct Table {
     agents: HashMap<String, Paused>,
     /// Hold id → agent id.
     owners: HashMap<String, String>,
+    /// Released holds not claimed by a `hook.wait` yet, by hold id.
+    unclaimed: HashMap<String, Unclaimed>,
     next_generation: u64,
+}
+
+impl Table {
+    /// Forget answers no `hook.wait` came for (its `helm hook` is gone).
+    fn prune_unclaimed(&mut self) {
+        self.unclaimed
+            .retain(|_, u| u.released_at.elapsed() < UNCLAIMED_TTL);
+    }
 }
 
 /// Held `PreToolUse` hooks, by agent.
@@ -96,12 +129,13 @@ impl HoldTable {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Register a hold for `agent_id`. Returns its id, and the generation of
-    /// a new pause if this is the agent's first hold (else `None`).
-    pub(crate) fn hold(&self, agent_id: &str) -> (String, Option<u64>) {
+    /// Register a hold of `call` for `agent_id`. Returns its id, and the
+    /// generation of a new pause if this is the agent's first hold (else `None`).
+    pub(crate) fn hold(&self, agent_id: &str, call: HeldCall) -> (String, Option<u64>) {
         let hold_id = format!("hold_{}", Uuid::now_v7().simple());
         let (tx, rx) = oneshot::channel();
         let mut t = self.lock();
+        t.prune_unclaimed();
         let mut new_pause = None;
         if !t.agents.contains_key(agent_id) {
             t.next_generation += 1;
@@ -117,8 +151,14 @@ impl HoldTable {
             );
         }
         if let Some(p) = t.agents.get_mut(agent_id) {
-            p.waiters
-                .insert(hold_id.clone(), Waiter { tx, rx: Some(rx) });
+            p.waiters.insert(
+                hold_id.clone(),
+                Waiter {
+                    tx,
+                    rx: Some(rx),
+                    call,
+                },
+            );
         }
         t.owners.insert(hold_id.clone(), agent_id.to_string());
         (hold_id, new_pause)
@@ -142,10 +182,26 @@ impl HoldTable {
         }
     }
 
+    /// The calls `agent_id` has held, oldest first.
+    fn held_calls(&self, agent_id: &str) -> Vec<HeldCall> {
+        let t = self.lock();
+        let Some(p) = t.agents.get(agent_id) else {
+            return Vec::new();
+        };
+        let mut calls: Vec<(&String, &Waiter)> = p.waiters.iter().collect();
+        // Hold ids are UUIDv7: id order is creation order.
+        calls.sort_by(|a, b| a.0.cmp(b.0));
+        calls.into_iter().map(|(_, w)| w.call.clone()).collect()
+    }
+
     /// The agent of hold `hold_id` and the receiver its `hook.wait` awaits
-    /// (once: a second wait on the same hold gets `None`).
+    /// (once: a second wait on the same hold gets `None`). A hold released
+    /// before its `hook.wait` came hands out its answer still.
     fn waiter(&self, hold_id: &str) -> Option<(String, oneshot::Receiver<Release>)> {
         let mut t = self.lock();
+        if let Some(u) = t.unclaimed.remove(hold_id) {
+            return Some((u.agent_id, u.rx));
+        }
         let agent = t.owners.get(hold_id)?.clone();
         let rx = t
             .agents
@@ -158,8 +214,10 @@ impl HoldTable {
     }
 
     /// Release every hold of `agent_id` with `release`. False if it had none.
+    /// A hold whose `hook.wait` has not come yet keeps its answer for it.
     pub(crate) fn release(&self, agent_id: &str, release: Release) -> bool {
         let mut t = self.lock();
+        t.prune_unclaimed();
         let Some(p) = t.agents.remove(agent_id) else {
             return false;
         };
@@ -169,9 +227,20 @@ impl HoldTable {
         {
             timer.abort();
         }
+        let released_at = Instant::now();
         for (hold_id, w) in p.waiters {
             t.owners.remove(&hold_id);
             let _ = w.tx.send(release);
+            if let Some(rx) = w.rx {
+                t.unclaimed.insert(
+                    hold_id,
+                    Unclaimed {
+                        agent_id: agent_id.to_string(),
+                        rx,
+                        released_at,
+                    },
+                );
+            }
         }
         true
     }
@@ -369,8 +438,14 @@ impl Supervisor {
     }
 
     /// Release every hold of `agent_id`: `state running`, `pause.released
-    /// {reason}`, then the waiting hooks get their answer. Under `transitions`.
+    /// {reason}`, for Stop `tool_call.denied` for each held call, then the
+    /// waiting hooks get their answer. Under `transitions`.
     async fn release_held(&self, agent_id: &str, release: Release) {
+        let denied = if release == Release::Stop {
+            self.holds.held_calls(agent_id)
+        } else {
+            Vec::new()
+        };
         let resumed = self
             .control(agent_id, |c| {
                 *c.pausing = false;
@@ -386,7 +461,25 @@ impl Supervisor {
             self.publish_state_for(agent_id, AgentState::Running).await;
         }
         self.publish_released(agent_id, release).await;
+        for call in denied {
+            self.deny_held(agent_id, call).await;
+        }
         self.holds.release(agent_id, release);
+    }
+
+    /// A held call of `agent_id` is denied by Stop: logged as the immediate
+    /// deny is (a subagent's call in progress is over), and an Agent/Task
+    /// call is no longer pending.
+    async fn deny_held(&self, agent_id: &str, call: HeldCall) {
+        let HeldCall { session, tool } = call;
+        if is_subagent(agent_id) {
+            self.subagent_tool(&session, agent_id, EventKind::ToolCallDenied, &tool, None)
+                .await;
+        } else {
+            self.terminal_event(agent_id, EventKind::ToolCallDenied, tool_call(&tool))
+                .await;
+        }
+        self.agent_call_returned(&session, &tool, &Value::Null);
     }
 
     /// Stop subagent `agent_id`: its next `PreToolUse` is denied (a held one
@@ -449,11 +542,20 @@ impl Supervisor {
         Ok(self.state(agent_id).unwrap_or(state))
     }
 
-    /// A `PreToolUse` of `agent_id` (a subagent, or a session's main thread):
-    /// denied while a stop is requested, held while pausing or already held.
-    /// The first hold of a pause makes the agent `paused` and starts the
-    /// ceiling timer.
-    pub(crate) async fn pre_tool_control(&self, agent_id: &str) -> PreTool {
+    /// A `PreToolUse` of `agent_id` (a subagent, or a session's main thread)
+    /// for `tool`, in terminal session `session`; `caller` is Claude's id of
+    /// the subagent. Denied while a stop is requested, held while pausing or
+    /// already held. The first hold of a pause makes the agent `paused` and
+    /// starts the ceiling timer. A held Agent/Task call is pending (see
+    /// [`Supervisor::agent_call`]) like any call that may go ahead; a Stop
+    /// that denies it settles it.
+    pub(crate) async fn pre_tool_control(
+        &self,
+        agent_id: &str,
+        session: &str,
+        caller: Option<&str>,
+        tool: &ToolUse,
+    ) -> PreTool {
         enum Decision {
             Proceed,
             Stop,
@@ -493,7 +595,12 @@ impl Supervisor {
             Decision::Proceed => PreTool::Proceed,
             Decision::Stop => PreTool::Stop,
             Decision::Hold { first, paused } => {
-                let (hold_id, generation) = self.holds.hold(agent_id);
+                self.agent_call(session, caller, tool);
+                let call = HeldCall {
+                    session: session.to_string(),
+                    tool: tool.clone(),
+                };
+                let (hold_id, generation) = self.holds.hold(agent_id, call);
                 if first && paused {
                     self.publish_state_for(agent_id, AgentState::Paused).await;
                 }

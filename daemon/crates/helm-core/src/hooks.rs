@@ -243,7 +243,8 @@ async fn terminal_hook(
             let control = if stopping {
                 PreTool::Stop
             } else {
-                sup.pre_tool_control(&agent_id).await
+                sup.pre_tool_control(&agent_id, &agent_id, None, &tool)
+                    .await
             };
             match control {
                 PreTool::Stop => {
@@ -251,11 +252,7 @@ async fn terminal_hook(
                         .await;
                     return Some(answer(Some(crate::terminal::soft_stop_output())));
                 }
-                PreTool::Hold(id) => {
-                    // Pending like any call: it goes ahead unless stopped.
-                    sup.agent_call(&agent_id, None, &tool);
-                    return Some(hold(id));
-                }
+                PreTool::Hold(id) => return Some(hold(id)),
                 PreTool::Proceed => sup.agent_call(&agent_id, None, &tool),
             }
         }
@@ -322,12 +319,11 @@ async fn subagent_tool_hook(
             sup.terminal_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
                 .await;
-            let output = match sup.pre_tool_control(&sub_id).await {
-                PreTool::Hold(id) => {
-                    // Pending like any call: it goes ahead unless stopped.
-                    sup.agent_call(session, Some(claude_id), &tool);
-                    return Some(hold(id));
-                }
+            let output = match sup
+                .pre_tool_control(&sub_id, session, Some(claude_id), &tool)
+                .await
+            {
+                PreTool::Hold(id) => return Some(hold(id)),
                 PreTool::Stop => Some(crate::terminal::subagent_stop_output()),
                 PreTool::Proceed if stopping => Some(crate::terminal::soft_stop_output()),
                 PreTool::Proceed => None,

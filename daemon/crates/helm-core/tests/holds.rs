@@ -269,6 +269,8 @@ async fn pause_then_stop() {
             "state paused",
             "state running",
             "pause.released stopped",
+            // The held call, then the next one.
+            "tool_call.denied",
             "tool_call.denied",
             "subagent.result stopped",
             "state killed",
@@ -461,9 +463,78 @@ async fn session_stop_releases_held_main_thread() {
     );
     let s = story(&bus, AGENT).await;
     assert_eq!(
-        &s[s.len() - 2..],
-        ["state running", "pause.released stopped"]
+        &s[s.len() - 3..],
+        [
+            "state running",
+            "pause.released stopped",
+            "tool_call.denied"
+        ]
     );
+}
+
+/// Stop landing between `hook.report` (hold) and `hook.wait` is not lost:
+/// the late `hook.wait` still gets the deny.
+#[tokio::test]
+async fn stop_before_wait_still_denies() {
+    let (sup, _bus) = setup(LONG).await;
+    session_with(&sup, &["x"]).await;
+    sup.pause("sub_x").await.unwrap();
+    let hold = hold_of(&pre_tool(&sup, Some("x"), "tu_1").await);
+    sup.stop("sub_x").await.unwrap();
+    let w = wait(&sup, &hold, CancellationToken::new());
+    assert_eq!(released(w).await.output, Some(stop_output(STOP_REASON)));
+    // Handed out once.
+    let w = wait(&sup, &hold, CancellationToken::new());
+    assert_eq!(released(w).await, empty());
+
+    // The same for a resume: the late wait answers at once.
+    session_with(&sup, &["y"]).await;
+    sup.pause("sub_y").await.unwrap();
+    let hold = hold_of(&pre_tool(&sup, Some("y"), "tu_2").await);
+    sup.resume("sub_y").await.unwrap();
+    let w = wait(&sup, &hold, CancellationToken::new());
+    assert_eq!(released(w).await, empty());
+}
+
+/// A held call denied by Stop is over: logged as denied, no longer the
+/// subagent's current tool, and an Agent call is no longer pending (a later
+/// subagent cannot take it).
+#[tokio::test]
+async fn stopped_hold_settles_its_call() {
+    let (sup, bus) = setup(LONG).await;
+    session_with(&sup, &["x"]).await;
+    sup.pause("sub_x").await.unwrap();
+    let agent_call = json!({
+        "tool_name": "Agent",
+        "tool_use_id": "tu_agent",
+        "tool_input": {"description": "Nested", "prompt": "Do it", "subagent_type": "general-purpose"},
+    });
+    let r = report(&sup, "PreToolUse", Some("x"), agent_call).await;
+    let hold = hold_of(&r);
+    assert!(summary(&sup, "sub_x").current_tool.is_some());
+    let w = wait(&sup, &hold, CancellationToken::new());
+    sup.stop("sub_x").await.unwrap();
+    assert_eq!(released(w).await.output, Some(stop_output(STOP_REASON)));
+    assert_eq!(summary(&sup, "sub_x").current_tool, None);
+    let denied: Vec<Value> = events(&bus, "sub_x")
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ToolCallDenied)
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["callId"], "tu_agent");
+
+    // A subagent starting now (no `.meta.json`) takes no call by order.
+    report(&sup, "SubagentStart", Some("z"), json!({})).await;
+    let started = events(&bus, "sub_z")
+        .await
+        .into_iter()
+        .find(|e| e.kind == EventKind::SubagentStarted)
+        .unwrap()
+        .payload;
+    assert_eq!(started["parentAgentId"], AGENT);
+    assert_eq!(started.get("toolUseId"), None);
 }
 
 /// Ruling R7: an idle session whose (background) subagents still run stops
