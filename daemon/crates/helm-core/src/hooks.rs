@@ -117,10 +117,15 @@ async fn helm_agent_hook(
     ctx: RequestCtx,
     cancel: CancellationToken,
 ) -> HookReportResult {
+    let live = sup.helm_run_live(&agent_id);
+    if live {
+        // Any hook, a subagent's too, keeps the session's subagents from going stale.
+        sup.hook_seen(&agent_id);
+    }
     if p.event == PERMISSION_REQUEST {
         return answer(helm_agent_permission(sup, agent_id, p, ctx, cancel).await);
     }
-    if !sup.helm_run_live(&agent_id) {
+    if !live {
         return answer(None);
     }
     let payload = &p.payload;
@@ -266,7 +271,7 @@ async fn terminal_hook(
     };
     let agent_id = sup.terminal_session(session_id, info).await?;
     // Any hook, a subagent's too, keeps the session's subagents from going stale.
-    sup.terminal_hook_seen(&agent_id);
+    sup.hook_seen(&agent_id);
     // A hook fired inside a subagent carries its `agent_id` (ADR-0003 #9);
     // one that is not a valid id is treated as the main thread's.
     if let Some(claude_id) = str_field(payload, "agent_id").filter(|id| subagent_id(id).is_some()) {

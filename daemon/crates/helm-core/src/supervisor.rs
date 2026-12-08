@@ -308,6 +308,9 @@ struct AgentEntry {
     /// Helm-run: Pause All on its main thread (a terminal session keeps its
     /// own in [`TerminalSession`]).
     main_pause: MainThreadPause,
+    /// When the session's latest hook arrived, from its main thread or any
+    /// of its subagents (see [`crate::subagents`] on staleness).
+    last_hook: Option<DateTime<Utc>>,
 }
 
 /// Pause flags of a Helm-run agent's main thread, held at its next
@@ -403,9 +406,6 @@ struct TerminalSession {
     /// The latest [`RECENT_PRE_TOOLS`] `PreToolUse` calls, oldest first, each
     /// with the subagent that made it (`None` for the main thread).
     recent_pre_tools: VecDeque<(ToolUse, Option<String>)>,
-    /// When the session's latest hook arrived, from its main thread or any
-    /// of its subagents (see [`crate::subagents`] on staleness).
-    last_hook: Option<DateTime<Utc>>,
     /// Approvals Helm is waiting on, with the call each is about.
     pending: Vec<(String, ToolUse)>,
     /// Messages to deliver at the next `Stop`, oldest first.
@@ -994,6 +994,7 @@ impl Supervisor {
                         terminal: None,
                         background_tasks: 0,
                         main_pause: MainThreadPause::default(),
+                        last_hook: None,
                     },
                 );
             }
@@ -1835,6 +1836,7 @@ impl Supervisor {
                     }),
                     background_tasks: 0,
                     main_pause: MainThreadPause::default(),
+                    last_hook: None,
                 },
             );
             SessionStartedPayload {
@@ -1895,14 +1897,11 @@ impl Supervisor {
             .map(|e| (e.model.clone(), e.cwd.clone(), e.origin))
     }
 
-    /// A hook of terminal session `agent_id` (from any of its threads) arrived.
-    pub(crate) fn terminal_hook_seen(&self, agent_id: &str) {
-        if let Some(t) = self
-            .lock()
-            .get_mut(agent_id)
-            .and_then(|e| e.terminal.as_mut())
-        {
-            t.last_hook = Some(Utc::now());
+    /// A hook of session `agent_id` (a terminal session or a Helm-run
+    /// agent, from any of its threads) arrived.
+    pub(crate) fn hook_seen(&self, agent_id: &str) {
+        if let Some(e) = self.lock().get_mut(agent_id) {
+            e.last_hook = Some(Utc::now());
         }
     }
 
@@ -1910,8 +1909,8 @@ impl Supervisor {
     /// latest hook (a subagent's included), whichever is later.
     pub(crate) fn session_last_seen(&self, agent_id: &str) -> Option<DateTime<Utc>> {
         self.lock().get(agent_id).map(|e| {
-            let hook = e.terminal.as_ref().and_then(|t| t.last_hook);
-            hook.map_or(e.last_activity, |h| h.max(e.last_activity))
+            e.last_hook
+                .map_or(e.last_activity, |h| h.max(e.last_activity))
         })
     }
 

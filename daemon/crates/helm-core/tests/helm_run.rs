@@ -496,3 +496,35 @@ async fn stop_subagent_and_kill_session() {
         );
     }
 }
+
+/// A Helm-run session's hooks, a sibling subagent's included, are its
+/// activity: a quiet subagent is not stale while a sibling works.
+#[tokio::test]
+async fn sibling_hooks_keep_quiet_helm_run_subagent_alive() {
+    let config = SupervisorConfig {
+        stale_after: Duration::from_millis(300),
+        sweep_every: Duration::from_millis(50),
+        ..SupervisorConfig::default()
+    };
+    let (sup, bus, fake) = setup(config, None).await;
+    let id = sup.dispatch(dispatch_params(false)).await.unwrap().agent_id;
+    first_turn_done(&sup, &bus, &id).await;
+    for sub in ["quiet", "busy"] {
+        report(&sup, &id, hook("SubagentStart", Some(sub), json!({}))).await;
+    }
+    for i in 0..14 {
+        let call = format!("u{i}");
+        report(&sup, &id, hook("PreToolUse", Some("busy"), bash(&call))).await;
+        let mut post = bash(&call);
+        post["tool_response"] = json!({"stdout": ""});
+        report(&sup, &id, hook("PostToolUse", Some("busy"), post)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(summary(&sup, "sub_quiet").state, AgentState::Running);
+    // Once the whole session is silent, it is stale.
+    wait_for("quiet ended", async || {
+        summary(&sup, "sub_quiet").state == AgentState::Ended
+    })
+    .await;
+    fake.open_gate();
+}
