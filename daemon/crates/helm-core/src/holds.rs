@@ -1,4 +1,5 @@
-//! Holds: pause, resume and stop for subagents and terminal sessions
+//! Holds: pause, resume and stop for subagents and sessions (terminal
+//! sessions, and the main thread of Helm-run agents, whose Stop is a kill)
 //! (spec G3, G4, §5.2; ADR-0003 finding 9).
 //!
 //! Claude Code waits for a `PreToolUse` hook, and a held one pauses only the
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use helm_protocol::payloads::{PauseReleasedPayload, PauseRequestedPayload, StatePayload};
 use helm_protocol::rpc::HookReportResult;
-use helm_protocol::{AgentOrigin, AgentState, EventKind};
+use helm_protocol::{AgentState, EventKind};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -77,7 +78,7 @@ impl Release {
 /// The tool call a hold holds.
 #[derive(Clone)]
 pub(crate) struct HeldCall {
-    /// The terminal session the call was made in.
+    /// The session the call was made in.
     pub(crate) session: String,
     pub(crate) tool: ToolUse,
 }
@@ -289,7 +290,7 @@ impl HoldTable {
 }
 
 /// An agent's state and its pause and stop flags, as stored for a subagent
-/// or a terminal session.
+/// or a session (see [`Supervisor::session_control`]).
 pub(crate) struct Control<'a> {
     pub(crate) state: &'a mut AgentState,
     pub(crate) pausing: &'a mut bool,
@@ -344,7 +345,7 @@ impl Supervisor {
         }
     }
 
-    /// Run `f` on the [`Control`] of a subagent or terminal session.
+    /// Run `f` on the [`Control`] of a subagent or session.
     fn control<R>(&self, agent_id: &str, f: impl FnOnce(Control<'_>) -> R) -> Option<R> {
         if is_subagent(agent_id) {
             self.subagent_control(agent_id, f)
@@ -353,7 +354,7 @@ impl Supervisor {
         }
     }
 
-    /// Publish an event of a subagent or terminal session.
+    /// Publish an event of a subagent or session.
     async fn publish_for(&self, agent_id: &str, kind: EventKind, payload: Value) {
         if is_subagent(agent_id) {
             self.publish_subagent(agent_id, kind, payload).await;
@@ -379,20 +380,15 @@ impl Supervisor {
             .await;
     }
 
-    /// The state of terminal session `agent_id`, for Pause All, Resume All
-    /// and Stop: not found, or not supported for a Helm-run agent.
+    /// The state of session `agent_id` (terminal or Helm-run), for Pause
+    /// All, Resume All and Stop: else not found.
     fn session_state(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
-        if let Some(state) = self.session_control(agent_id, |c| *c.state) {
-            return Ok(state);
-        }
-        match self.state(agent_id) {
-            Some(_) => Err(SupervisorError::NotSupportedForOrigin(AgentOrigin::Helm)),
-            None => Err(SupervisorError::AgentNotFound(agent_id.to_string())),
-        }
+        self.session_control(agent_id, |c| *c.state)
+            .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))
     }
 
     /// `agent.pause`. A subagent becomes `pausing` (`pause.requested
-    /// {deadline}`), and is held at its next tool call. A terminal session is
+    /// {deadline}`), and is held at its next tool call. A session is
     /// Pause All: its main thread and every subagent still running. Returns
     /// the agent's state; a finished one is `AgentNotRunning`.
     pub async fn pause(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
@@ -439,7 +435,7 @@ impl Supervisor {
     }
 
     /// `agent.resume`: release a held agent, or clear `pausing` if no hold
-    /// has started yet. A terminal session is Resume All. An agent that is
+    /// has started yet. A session is Resume All. An agent that is
     /// neither paused nor pausing (nor, for a session, any of its
     /// subagents) is `AgentNotRunning`.
     pub async fn resume(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
@@ -606,7 +602,7 @@ impl Supervisor {
     }
 
     /// A `PreToolUse` of `agent_id` (a subagent, or a session's main thread)
-    /// for `tool`, in terminal session `session`; `caller` is Claude's id of
+    /// for `tool`, in session `session`; `caller` is Claude's id of
     /// the subagent. Denied while a stop is requested, held while pausing or
     /// already held. The first hold of a pause makes the agent `paused` and
     /// starts the ceiling timer. A held Agent/Task call is pending (see
