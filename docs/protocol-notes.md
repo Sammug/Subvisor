@@ -24,15 +24,17 @@ Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700
 | `agents.list`, `approvals.list`, `hook.report`, `hook.wait`, `sessions.unconnected` | none |
 | `agent.pause`, `agent.resume` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (ended) |
 | `agent.result` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` -32016 (a session or any non-subagent has no result); `NO_RESULT` -32017 (the subagent has not produced one yet) |
-| `agent.kill` | `AGENT_NOT_FOUND` -32001; `NOT_SUPPORTED_FOR_ORIGIN` -32009 (terminal session: use `agent.endSession`); `AGENT_NOT_RUNNING` -32002 (already ended) |
+| `agent.kill` | `AGENT_NOT_FOUND` -32001; `NOT_SUPPORTED_FOR_KIND` (a subagent); `NOT_SUPPORTED_FOR_ORIGIN` -32009 (terminal session: use `agent.endSession`); `AGENT_NOT_RUNNING` -32002 (already ended) |
 | `agent.stop` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (a subagent that already ended; terminal session not in a turn, i.e. `idle` or `created`; Helm-run agent already ended) |
-| `agent.inject` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (ended, finishing, or a terminal session being ended or taken over); `INBOX_FULL` -32015 (64 undelivered messages) |
-| `agent.finish` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_ORIGIN` (terminal session); `AGENT_NOT_RUNNING` |
-| `agent.endSession` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_ORIGIN` (Helm-run agent, or any agent on Windows); `AGENT_NOT_RUNNING` (ended, or another End session / Take over in progress); `NO_PROCESS` -32010 (no verified `claude` pid); `PROCESS_DID_NOT_EXIT` -32014 (survived SIGINT and SIGTERM) |
-| `agent.takeOver` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_ORIGIN`; `TAKEOVER_FAILED` -32011 for everything else, with `data: {sessionId, cwd}` when known so you can offer `claude --resume <sessionId>` in `cwd` |
+| `agent.inject` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` (a subagent); `AGENT_NOT_RUNNING` (ended, finishing, or a terminal session being ended or taken over); `INBOX_FULL` -32015 (64 undelivered messages) |
+| `agent.finish` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` (a subagent); `NOT_SUPPORTED_FOR_ORIGIN` (terminal session); `AGENT_NOT_RUNNING` |
+| `agent.endSession` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` (a subagent); `NOT_SUPPORTED_FOR_ORIGIN` (Helm-run agent, or any agent on Windows); `AGENT_NOT_RUNNING` (ended, or another End session / Take over in progress); `NO_PROCESS` -32010 (no verified `claude` pid); `PROCESS_DID_NOT_EXIT` -32014 (survived SIGINT and SIGTERM) |
+| `agent.takeOver` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` (a subagent); `NOT_SUPPORTED_FOR_ORIGIN`; `TAKEOVER_FAILED` -32011 for everything else, with `data: {sessionId, cwd}` when known so you can offer `claude --resume <sessionId>` in `cwd` |
 | `approval.respond` | `INVALID_PARAMS` (`decision: "none"`); `APPROVAL_NOT_FOUND` -32007; `APPROVAL_RESOLVED` -32008 (someone answered first, or it was settled otherwise) |
 | `worktree.remove` | `AGENT_NOT_FOUND`; `INVALID_PARAMS` (agent still active, or has no worktree); `WORKTREE_ERROR` (`data.changedFiles` lists uncommitted files when the worktree is dirty and `force` is false) |
 | `settings.get`, `settings.set` | none beyond the standard ones |
+
+`NOT_SUPPORTED_FOR_KIND` (-32016) on these session-only methods means the id is a subagent this daemon run knows; an unknown `sub_` id is `AGENT_NOT_FOUND`.
 
 `agent.endSession` can take up to 10 s (2 × the 5 s grace). `agent.takeOver` takes as long, plus the new agent's start.
 
@@ -47,7 +49,9 @@ Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700
 
 Claude Code subagents are agents of their own: `kind: "subagent"`, with `parentAgentId` (the subagent or session that started it), `subagentType`, `model` and `startedAt`. Their id is `sub_<Claude's agent_id>`. A hook whose `agent_id` is not a valid id is treated as a main-thread hook.
 
-**`AgentSummary` fields added.** `kind` (`session` or `subagent`), `toolCalls`, `background`, `pausing`, `resultAvailable` and `runningSubagents` are always serialized. `parentAgentId`, `subagentType`, `model`, `currentTool`, `startedAt` and `pauseDeadline` are omitted when unset. The generated schema marks all of them optional, so a client treats an absent field as its default (`session`, `0`, `false`). `runningSubagents` on a session counts its running subagents; `pausing` is true from `agent.pause` until the hold begins; `pauseDeadline` is set while `paused`.
+**Hooks template version, and sessions from before M2a.** Each hook command of the current template passes its version: `helm hook <Event> --template 2` (`HOOKS_TEMPLATE_VERSION`), and `helm hook` forwards it as `hook.report`'s `hooksTemplate`. A missing or unreadable `--template` is no version, never an error (the hook still fails open). A hook without `hooksTemplate` comes from a session that loaded M1's template (no `SubagentStart`/`SubagentStop`, a 10 s `PreToolUse` timeout), and the daemon handles it exactly as M1 did: no subagent is registered or routed by `agent_id`, its subagents' tool calls are logged on the session, nothing is held, and no Agent/Task call is linked. Such a session shows no subagents until it is restarted; `agent.pause` on it is accepted but never holds anything (it stays `pausing` until `agent.resume`). The plugin's `version` changes with the daemon's (0.2.0), so Claude Code reloads the template.
+
+**`AgentSummary` fields added.** `kind` (`session` or `subagent`), `toolCalls`, `background`, `pausing`, `resultAvailable` and `runningSubagents` are always serialized. `parentAgentId`, `subagentType`, `model`, `currentTool`, `startedAt` and `pauseDeadline` are omitted when unset. The generated schema marks all of them optional, so a client treats an absent field as its default (`session`, `0`, `false`). `runningSubagents` on a session counts its running subagents; `pausing` is true from `agent.pause` until the hold begins; `pauseDeadline` is set while `paused` (and kept while `pausing` again after a dropped hold, see Fail-open). A subagent's `repoRoot` (and `cwd`, if it has none) is its session's, so filter subagents by project the same way as sessions. A terminal session whose turn is over stays `idle` while its background subagents work (their tool calls do not make it `running`); show it as `waiting on {n} subagents`. A session first heard of through a subagent's hook (e.g. the daemon started mid-turn) is `running`.
 
 **Methods.**
 
@@ -56,7 +60,7 @@ Claude Code subagents are agents of their own: `kind: "subagent"`, with `parentA
 | `agent.pause` | `{agentId}` | `{state}` (`running` with `pausing: true` until the agent's next tool call is held, then `paused`) |
 | `agent.resume` | `{agentId}` | `{state}` |
 | `agent.result` | `{agentId}` | `{text, status, transcriptPath?}`; `status` is `completed`, `stopped` or `failed` |
-| `sessions.unconnected` | `{}` | `{sessions: [{pid, cwd, startedAt}]}`: Claude Code processes with no hook connection |
+| `sessions.unconnected` | `{}` | `{sessions: [{pid, cwd, startedAt}]}`: Claude Code processes with no hook connection. After a daemon restart, a terminal session of an earlier run (its latest `session.started` pid, for a process started no later than that event) is not listed while it waits for its next hook. |
 | `hook.wait` | `{holdId}` | `{output?}`, like `hook.report` |
 
 Pausing a session pauses the session and all its subagents; resuming it resumes them. `agent.result` text is stored redacted. The daemon scans the process table every 10 s for `sessions.unconnected`, only while at least one approvals-capable client is connected.
@@ -71,7 +75,7 @@ Pausing a session pauses the session and all its subagents; resuming it resumes 
 
 ```jsonc
 // helm hook -> helmd
-{"jsonrpc":"2.0","id":7,"method":"hook.report","params":{"event":"PreToolUse","payload":{"session_id":"<uuid>","agent_id":"a392f14a922872f72","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"echo A-2"},"tool_use_id":"toolu_01..."}}}
+{"jsonrpc":"2.0","id":7,"method":"hook.report","params":{"event":"PreToolUse","hooksTemplate":2,"payload":{"session_id":"<uuid>","agent_id":"a392f14a922872f72","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"echo A-2"},"tool_use_id":"toolu_01..."}}}
 // helmd -> helm hook (the agent was pausing)
 {"jsonrpc":"2.0","id":7,"result":{"hold":"3f0c2b1e-..."}}
 // helm hook -> helmd, same connection
@@ -83,9 +87,9 @@ Pausing a session pauses the session and all its subagents; resuming it resumes 
 ```
 
 - **Ceiling.** The daemon releases a hold after 3540 s (60 s before the hook's 3600 s timeout) and records `pause.released {reason: "ceiling"}`. `pauseDeadline` is that time.
-- **Fail-open.** If the daemon is gone, `helm hook` exits 0 with no output (within 500 ms when there is no daemon). If the connection of a `hook.wait` drops, the hold is dropped and the call goes ahead; the agent stays `pausing`, so its next call holds. A pause still open after a daemon restart is restored from the log and holds the agent's next call, until its deadline at most.
+- **Fail-open.** If the daemon is gone, `helm hook` exits 0 with no output (within 500 ms when there is no daemon). If the connection of a `hook.wait` drops, the hold is dropped and the call goes ahead; the agent stays `pausing` with the deadline it was given, so its next call holds until then at most (a call after the deadline goes ahead and ends the pause with `pause.released {reason: "ceiling"}`). A pause still open after a daemon restart is restored from the log and holds the agent's next call, until its deadline at most.
 - **Released before `hook.wait`.** A hold released between `hook.report` and `hook.wait` keeps its answer for about 60 s, so the wait still gets it (including a stop's deny). An unknown or already-claimed hold id answers `{}` at once.
-- **Stop.** `agent.stop` on a subagent is a soft stop: its held or next tool call is denied with the stop reason above, and the session continues. Stop on a terminal session stops the main thread and every running subagent the same way (each at its next tool call); a Helm-run session is killed, which ends its subagents. A Stop on a pausing or paused agent releases it with `pause.released {reason: "stopped"}`.
+- **Stop.** `agent.stop` on a subagent is a soft stop: its held or next tool call is denied with the stop reason above, and the session continues. A permission request it waits on is denied with the same reason (`approval.resolved {by: "agentStopped", decision: "deny"}`), a terminal session's subagent's too: Claude Code closes its own prompt and the subagent winds down. Stop on a terminal session stops the main thread and every running subagent the same way (each at its next tool call); a Helm-run session is killed, which ends its subagents. A Stop on a pausing or paused agent releases it with `pause.released {reason: "stopped"}`.
 - **Stale subagents.** A subagent with no hook from it for 30 minutes, in a session with no hook or stream event for 30 minutes, is set to `ended` with reason `no activity` (checked every 60 s). Subagents that are pausing, held or waiting for an approval are never swept. A subagent sitting at a terminal-only permission prompt in a fully silent session can still be ended this way (it looks the same as a dead one).
 - **Helm-run turns with background subagents.** A turn is over when every message Helm wrote has been replayed and its `result` has arrived, and no `local_agent` task is running (ADR-0003 findings 9b/9c). Only `local_agent` tasks count; background shells (`local_bash`) do not hold off `done`, `idle` or the exit of `helm run`. A `result` that arrives with nothing pending closes a handback turn and is not an error.
 - **Latency.** The `PreToolUse` round trip for a Helm-run agent (`helm hook` to `helmd` and back, no hold) measured p50 3.5 ms and p95 4.3 to 4.7 ms (debug build, Apple M4 Pro), against 2.9 ms p95 for a hook that never contacts the daemon.
@@ -96,7 +100,7 @@ Pausing a session pauses the session and all its subagents; resuming it resumes 
 
 **One card per request.** If the same request of a Helm-run agent is reported twice (two copies of the hooks plugin), the daemon joins them: one approval, one answer.
 
-**Labels for `approval.resolved`.** `decision` is `none` (no answer was returned to Claude Code) except when `by` is `client` (`allow` or `deny`) or when a Helm-run agent's request ends as `agentStopped` (`deny`).
+**Labels for `approval.resolved`.** `decision` is `none` (no answer was returned to Claude Code) except when `by` is `client` (`allow` or `deny`), or when a Helm-run agent's request, or any subagent's request when the subagent is stopped, ends as `agentStopped` (`deny`).
 
 | `by` | Terminal session (`origin: terminal`) | Helm-run agent (`origin: helm`) |
 |---|---|---|
