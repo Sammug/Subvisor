@@ -4,7 +4,8 @@
 //! - **Queued messages** are delivered when the turn ends: the `Stop` hook
 //!   blocks with them as its reason, which continues the turn (finding 3).
 //! - **Stop** is soft: the next `PreToolUse` is denied with a stop
-//!   instruction, ending the turn at the next tool boundary (finding 5c).
+//!   instruction, ending the turn at the next tool boundary (finding 5c). A
+//!   stopped subagent is denied with its own instruction (finding 9).
 //! - **End session** sends SIGINT, which ends an interactive session
 //!   gracefully (finding 5), then SIGTERM if it did not.
 //! - **Take over** is End session plus `claude -p --resume` (finding 5b).
@@ -20,6 +21,8 @@ use serde_json::{Value, json};
 const STOP_PREAMBLE: &str = "Message from the developer via Helm:\n";
 /// The `PreToolUse` deny reason while a soft stop is requested.
 const SOFT_STOP_REASON: &str = "The developer stopped this task from Helm. Do not call any more tools; end your turn now with a one-line summary.";
+/// The `PreToolUse` deny reason of a subagent the developer stopped.
+const SUBAGENT_STOP_REASON: &str = "Helm: the developer stopped this subagent. Do not run any more tools. Reply now with what you have so far.";
 /// The resumed agent's first message when Take over has nothing else to say.
 const TAKE_OVER_PROMPT: &str = "Continue where you left off.";
 /// How often End session checks whether the process has exited.
@@ -64,6 +67,17 @@ pub(crate) fn soft_stop_output() -> Value {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": SOFT_STOP_REASON,
+        }
+    })
+}
+
+/// The `PreToolUse` hook output for a stopped subagent.
+pub(crate) fn subagent_stop_output() -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": SUBAGENT_STOP_REASON,
         }
     })
 }

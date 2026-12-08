@@ -17,9 +17,10 @@ use helm_protocol::Event;
 use helm_protocol::rpc::{codes, methods};
 use helm_protocol::{
     AgentIdParams, AgentStateResult, AgentsListResult, ApprovalDecision, ApprovalRespondParams,
-    ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams, InjectParams,
-    InjectResult, KillParams, KillResult, PROTOCOL_VERSION, RequestId, RpcError, RpcRequest,
-    RpcResponse, Settings, SubscribeParams, TakeOverParams, TakeOverResult, WorktreeRemoveParams,
+    ApprovalsListResult, DispatchParams, HelloParams, HelloResult, HookReportParams,
+    HookWaitParams, InjectParams, InjectResult, KillParams, KillResult, PROTOCOL_VERSION,
+    RequestId, RpcError, RpcRequest, RpcResponse, Settings, SubscribeParams, TakeOverParams,
+    TakeOverResult, WorktreeRemoveParams,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -469,10 +470,27 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
                 .map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
-        // Helm-run agents: `agent.kill`. Terminal sessions: soft stop at the next tool call.
+        // Helm-run agents: `agent.kill`. Terminal sessions: soft stop at the
+        // next tool call, and every running subagent stopped. Subagents: denied
+        // at their next tool call.
         methods::AGENT_STOP => {
             let p: AgentIdParams = parse_params(req.params)?;
             let agent_state = state.supervisor.stop(&p.agent_id).await.map_err(sup_err)?;
+            to_result(&AgentStateResult { state: agent_state })
+        }
+        // Subagents and terminal sessions (Pause All): held at the next tool call.
+        methods::AGENT_PAUSE => {
+            let p: AgentIdParams = parse_params(req.params)?;
+            let agent_state = state.supervisor.pause(&p.agent_id).await.map_err(sup_err)?;
+            to_result(&AgentStateResult { state: agent_state })
+        }
+        methods::AGENT_RESUME => {
+            let p: AgentIdParams = parse_params(req.params)?;
+            let agent_state = state
+                .supervisor
+                .resume(&p.agent_id)
+                .await
+                .map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
         // Subagents only: their result, once they have one.
@@ -518,6 +536,17 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
         methods::HOOK_REPORT => {
             let p: HookReportParams = parse_params(req.params)?;
             to_result(&helm_core::hooks::handle_hook(&state.supervisor, p, ctx).await)
+        }
+        // Waits until the hold is released, or this connection closes (which
+        // drops the hold: the tool call goes ahead).
+        methods::HOOK_WAIT => {
+            let p: HookWaitParams = parse_params(req.params)?;
+            to_result(
+                &state
+                    .supervisor
+                    .hook_wait(&p.hold_id, ctx.conn_closed)
+                    .await,
+            )
         }
         methods::APPROVAL_RESPOND => {
             let p: ApprovalRespondParams = parse_params(req.params)?;

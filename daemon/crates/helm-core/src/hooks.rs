@@ -14,7 +14,8 @@
 //! messages and its `PreToolUse` carries a soft stop (see [`crate::terminal`]);
 //! both answer at once. Hooks fired inside a subagent (`agent_id` set),
 //! `SubagentStart` and `SubagentStop` drive that subagent as an agent of its
-//! own (see [`crate::subagents`]).
+//! own (see [`crate::subagents`]). A `PreToolUse` of a paused subagent or
+//! session main thread answers with a hold instead (see [`crate::holds`]).
 //!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
@@ -32,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RequestCtx;
 use crate::approvals::{ApprovalOutcome, NewApproval, Registration, WaitPolicy};
+use crate::holds::PreTool;
 use crate::subagents::subagent_id;
 use crate::supervisor::{
     ApprovalGate, Supervisor, TERMINAL_AGENT_PREFIX, TerminalInfo, ToolUse, valid_session_id,
@@ -47,27 +49,41 @@ pub async fn handle_hook(
     ctx: RequestCtx,
 ) -> HookReportResult {
     let Some(sup) = sup.arc() else {
-        return HookReportResult {
-            output: None,
-            hold: None,
-        };
+        return answer(None);
     };
     // Stops a detached wait if this request is dropped (e.g. aborted after its
     // connection closed); the detached flow still cleans up after itself.
     let cancel = CancellationToken::new();
     let _stop_on_drop = cancel.clone().drop_guard();
     let flow = match p.helm_agent_id.clone() {
-        Some(agent_id) => tokio::spawn(helm_agent_hook(sup, agent_id, p, ctx, cancel)),
-        None => tokio::spawn(terminal_hook(sup, p, ctx, cancel)),
-    };
-    let output = match flow.await {
-        Ok(output) => output,
-        Err(e) => {
-            eprintln!("hooks: hook handler failed: {e}");
-            None
+        Some(agent_id) => {
+            tokio::spawn(
+                async move { answer(helm_agent_hook(sup, agent_id, p, ctx, cancel).await) },
+            )
         }
+        None => tokio::spawn(async move {
+            terminal_hook(sup, p, ctx, cancel)
+                .await
+                .unwrap_or_else(|| answer(None))
+        }),
     };
+    flow.await.unwrap_or_else(|e| {
+        eprintln!("hooks: hook handler failed: {e}");
+        answer(None)
+    })
+}
+
+/// Answer at once with `output`.
+fn answer(output: Option<Value>) -> HookReportResult {
     HookReportResult { output, hold: None }
+}
+
+/// Answer `hold`: the caller waits on `hook.wait`.
+fn hold(hold_id: String) -> HookReportResult {
+    HookReportResult {
+        output: None,
+        hold: Some(hold_id),
+    }
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -169,7 +185,7 @@ async fn terminal_hook(
     p: HookReportParams,
     ctx: RequestCtx,
     cancel: CancellationToken,
-) -> Option<Value> {
+) -> Option<HookReportResult> {
     let payload = &p.payload;
     let session_id = str_field(payload, "session_id").filter(|s| valid_session_id(s))?;
     // The `SessionEnd` of a session already ended (e.g. by End session after
@@ -224,12 +240,24 @@ async fn terminal_hook(
             let call = tool_call(&tool);
             sup.terminal_event(&agent_id, EventKind::ToolCallRequested, call.clone())
                 .await;
-            if stopping {
-                sup.terminal_event(&agent_id, EventKind::ToolCallDenied, call)
-                    .await;
-                return Some(crate::terminal::soft_stop_output());
+            let control = if stopping {
+                PreTool::Stop
+            } else {
+                sup.pre_tool_control(&agent_id).await
+            };
+            match control {
+                PreTool::Stop => {
+                    sup.terminal_event(&agent_id, EventKind::ToolCallDenied, call)
+                        .await;
+                    return Some(answer(Some(crate::terminal::soft_stop_output())));
+                }
+                PreTool::Hold(id) => {
+                    // Pending like any call: it goes ahead unless stopped.
+                    sup.agent_call(&agent_id, None, &tool);
+                    return Some(hold(id));
+                }
+                PreTool::Proceed => sup.agent_call(&agent_id, None, &tool),
             }
-            sup.agent_call(&agent_id, None, &tool);
         }
         "PostToolUse" => {
             let tool = tool_use(payload)?;
@@ -257,11 +285,13 @@ async fn terminal_hook(
         }
         PERMISSION_REQUEST => {
             let tool = tool_use(payload)?;
-            return terminal_permission(sup, agent_id, tool, ctx, cancel).await;
+            return Some(answer(
+                terminal_permission(sup, agent_id, tool, ctx, cancel).await,
+            ));
         }
         // `stop_hook_active` needs no check: a block takes the queue it
         // delivers, so a chained `Stop` with nothing new queued gets `None`.
-        "Stop" => return sup.terminal_stop(&agent_id).await,
+        "Stop" => return Some(answer(sup.terminal_stop(&agent_id).await)),
         "SessionEnd" => {
             let reason = str_field(payload, "reason").unwrap_or("other");
             sup.terminal_end(&agent_id, reason).await;
@@ -275,14 +305,15 @@ async fn terminal_hook(
 /// `session`: logged on the subagent (registered first if Helm never saw it
 /// start). The session sees it as activity, correlates its permission
 /// requests and soft stop with it as before, and an Agent/Task call made by
-/// the subagent is pending like the session's own.
+/// the subagent is pending like the session's own. A stopped subagent's
+/// `PreToolUse` is denied with its own instruction, a paused one's held.
 async fn subagent_tool_hook(
     sup: &Supervisor,
     session: &str,
     claude_id: &str,
     event: &str,
     payload: &Value,
-) -> Option<Value> {
+) -> Option<HookReportResult> {
     let tool = tool_use(payload)?;
     let sub_id = sup.subagent_seen(session, payload).await?;
     match event {
@@ -291,10 +322,20 @@ async fn subagent_tool_hook(
             sup.terminal_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
                 .await;
-            if stopping {
+            let output = match sup.pre_tool_control(&sub_id).await {
+                PreTool::Hold(id) => {
+                    // Pending like any call: it goes ahead unless stopped.
+                    sup.agent_call(session, Some(claude_id), &tool);
+                    return Some(hold(id));
+                }
+                PreTool::Stop => Some(crate::terminal::subagent_stop_output()),
+                PreTool::Proceed if stopping => Some(crate::terminal::soft_stop_output()),
+                PreTool::Proceed => None,
+            };
+            if output.is_some() {
                 sup.subagent_tool(session, &sub_id, EventKind::ToolCallDenied, &tool, None)
                     .await;
-                return Some(crate::terminal::soft_stop_output());
+                return Some(answer(output));
             }
             sup.agent_call(session, Some(claude_id), &tool);
         }

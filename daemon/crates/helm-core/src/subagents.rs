@@ -29,6 +29,7 @@ use helm_protocol::{AgentKind, AgentOrigin, AgentState, EventKind};
 use helm_store::EventDraft;
 use serde_json::Value;
 
+use crate::holds::{Control, Release};
 use crate::hooks::{tool_call, tool_output};
 use crate::supervisor::{
     Supervisor, SupervisorError, TERMINAL_PROVIDER, ToolUse, title_of, valid_session_id,
@@ -47,6 +48,8 @@ const META_MAX_BYTES: u64 = 64 * 1024;
 /// Events read per page when a result is read back from the store.
 const STORE_PAGE: u32 = 1000;
 const COMPLETED: &str = "completed";
+/// `subagent.result.status` of a subagent the developer stopped.
+const STOPPED: &str = "stopped";
 
 /// The agent id of Claude's subagent `claude_agent_id`, if that is a valid id.
 pub(crate) fn subagent_id(claude_agent_id: &str) -> Option<String> {
@@ -168,6 +171,13 @@ struct Subagent {
     transcript_path: Option<String>,
     /// Redacted, as stored.
     result: Option<AgentResult>,
+    /// Pause requested: the next `PreToolUse` is held (see [`crate::holds`]).
+    pausing: bool,
+    /// When the hold is released at the latest, while held.
+    pause_deadline: Option<DateTime<Utc>>,
+    /// Stop requested: every `PreToolUse` is denied, and `SubagentStop`
+    /// records `killed`.
+    stop_requested: bool,
 }
 
 /// What a subagent's `.meta.json` says.
@@ -388,6 +398,9 @@ impl Supervisor {
                     background,
                     transcript_path: transcript_path.clone(),
                     result: None,
+                    pausing: false,
+                    pause_deadline: None,
+                    stop_requested: false,
                 },
             );
             SubagentStartedPayload {
@@ -454,20 +467,16 @@ impl Supervisor {
     }
 
     /// `SubagentStop`: `subagent.result` (the last assistant message,
-    /// redacted), then `state completed`. Registers an unknown subagent first.
+    /// redacted), then `state completed`, or, for a subagent the developer
+    /// stopped, `status: stopped` and `state killed`. Registers an unknown
+    /// subagent first.
     pub(crate) async fn subagent_stop(&self, session_agent_id: &str, payload: &Value) {
         let Some(sub_id) = self.subagent_seen(session_agent_id, payload).await else {
             return;
         };
-        let mut result = to_value(&SubagentResultPayload {
-            text: str_field(payload, "last_assistant_message")
-                .unwrap_or_default()
-                .to_string(),
-            status: COMPLETED.to_string(),
-        });
-        crate::redact::redact(&mut result);
+        let text = str_field(payload, "last_assistant_message").unwrap_or_default();
         let _t = self.transitions.lock().await;
-        {
+        let (result, state) = {
             let mut reg = self.registry();
             let Some(s) = reg.subagents.get_mut(&sub_id) else {
                 return;
@@ -475,29 +484,73 @@ impl Supervisor {
             if s.state.is_terminal() {
                 return;
             }
+            let (status, state) = if s.stop_requested {
+                (STOPPED, AgentState::Killed)
+            } else {
+                (COMPLETED, AgentState::Completed)
+            };
+            let mut result = to_value(&SubagentResultPayload {
+                text: text.to_string(),
+                status: status.to_string(),
+            });
+            crate::redact::redact(&mut result);
             if let Some(path) = str_field(payload, "agent_transcript_path") {
                 s.transcript_path = Some(path.to_string());
             }
-            s.state = AgentState::Completed;
+            s.state = state;
             s.current_tool = None;
+            s.pausing = false;
+            s.pause_deadline = None;
             s.result = Some(AgentResult {
                 text: result["text"].as_str().unwrap_or_default().to_string(),
-                status: COMPLETED.to_string(),
+                status: status.to_string(),
                 transcript_path: s.transcript_path.clone(),
             });
-        }
-        let completed = StatePayload {
-            state: AgentState::Completed,
-            reason: None,
+            (result, state)
+        };
+        // A subagent that ended makes no more calls; nothing may stay held.
+        self.holds.release(&sub_id, Release::Ended);
+        let done = StatePayload {
+            state,
+            reason: (state == AgentState::Killed).then(|| "user".to_string()),
         };
         self.publish_subagent(&sub_id, EventKind::SubagentResult, result)
             .await;
-        self.publish_subagent(&sub_id, EventKind::State, to_value(&completed))
+        self.publish_subagent(&sub_id, EventKind::State, to_value(&done))
             .await;
     }
 
+    /// Run `f` on subagent `sub_id`'s [`Control`] (see [`crate::holds`]).
+    pub(crate) fn subagent_control<R>(
+        &self,
+        sub_id: &str,
+        f: impl FnOnce(Control<'_>) -> R,
+    ) -> Option<R> {
+        let mut reg = self.registry();
+        let s = reg.subagents.get_mut(sub_id)?;
+        Some(f(Control {
+            state: &mut s.state,
+            pausing: &mut s.pausing,
+            pause_deadline: &mut s.pause_deadline,
+            stop_requested: &mut s.stop_requested,
+        }))
+    }
+
+    /// The subagents of session `session_agent_id` that have not finished.
+    pub(crate) fn live_subagents(&self, session_agent_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .registry()
+            .subagents
+            .iter()
+            .filter(|(_, s)| s.session_agent_id == session_agent_id && !s.state.is_terminal())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// Publish an event of subagent `sub_id` and track its latest activity.
-    async fn publish_subagent(&self, sub_id: &str, kind: EventKind, payload: Value) {
+    pub(crate) async fn publish_subagent(&self, sub_id: &str, kind: EventKind, payload: Value) {
         let Some(model) = self
             .registry()
             .subagents
@@ -560,8 +613,8 @@ impl Supervisor {
                         current_tool: s.current_tool.clone(),
                         started_at: Some(rfc3339(&s.started_at)),
                         background: s.background,
-                        pausing: false,
-                        pause_deadline: None,
+                        pausing: s.pausing,
+                        pause_deadline: s.pause_deadline.as_ref().map(rfc3339),
                         result_available: s.result.is_some(),
                         running_subagents: 0,
                     }

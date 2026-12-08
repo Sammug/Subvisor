@@ -1,0 +1,590 @@
+//! Holds: pause, resume and stop for subagents and terminal sessions
+//! (spec G3, G4, §5.2; ADR-0003 finding 9).
+//!
+//! Claude Code waits for a `PreToolUse` hook, and a held one pauses only the
+//! agent that made the call: a subagent, or a session's main thread.
+//! - **Pause** marks the agent `pausing`. Its next `PreToolUse` registers a
+//!   hold: the agent is `paused`, and `hook.report` answers `{hold}`. `helm
+//!   hook` then waits on `hook.wait` until the hold is released. Parallel
+//!   calls of a held agent are held too, and released with it.
+//! - **Resume**, **Stop** or the **ceiling** ([`SupervisorConfig::hold_ceiling`],
+//!   60 s before Claude Code's hook timeout) releases every hold of the agent:
+//!   `state running`, then `pause.released {reason}`. Stop answers with a deny.
+//! - A `hook.wait` whose connection closes drops its hold quietly, and the
+//!   agent stays `pausing`: the call goes ahead (fail-open), the next one holds.
+//!
+//! Every decision about a hold is made under the supervisor's `transitions`
+//! lock. The hold table has its own lock, taken last and never across an await.
+//!
+//! [`SupervisorConfig::hold_ceiling`]: crate::supervisor::SupervisorConfig::hold_ceiling
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, Utc};
+use helm_protocol::payloads::{PauseReleasedPayload, PauseRequestedPayload, StatePayload};
+use helm_protocol::rpc::HookReportResult;
+use helm_protocol::{AgentOrigin, AgentState, EventKind};
+use serde_json::Value;
+use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::fsm::can_transition;
+use crate::subagents::SUBAGENT_AGENT_PREFIX;
+use crate::supervisor::{Supervisor, SupervisorError};
+
+/// Why a hold ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// Resume: the call goes ahead.
+    Resume,
+    /// Stop: the call is denied with the stop instruction.
+    Stop,
+    /// The hold ceiling passed: the call goes ahead.
+    Ceiling,
+    /// The agent ended: the call goes ahead, nothing is logged.
+    Ended,
+}
+
+impl Release {
+    /// `pause.released.reason`.
+    fn reason(self) -> &'static str {
+        match self {
+            Release::Resume => "resumed",
+            Release::Stop => "stopped",
+            Release::Ceiling => "ceiling",
+            Release::Ended => "ended",
+        }
+    }
+}
+
+/// One held `PreToolUse`.
+struct Waiter {
+    tx: oneshot::Sender<Release>,
+    /// Taken by `hook.wait`.
+    rx: Option<oneshot::Receiver<Release>>,
+}
+
+/// The holds of one paused agent.
+struct Paused {
+    /// Tells this pause from a later one of the same agent.
+    generation: u64,
+    waiters: HashMap<String, Waiter>,
+    /// The ceiling timer, aborted when the pause ends otherwise.
+    timer: Option<AbortHandle>,
+}
+
+#[derive(Default)]
+struct Table {
+    agents: HashMap<String, Paused>,
+    /// Hold id → agent id.
+    owners: HashMap<String, String>,
+    next_generation: u64,
+}
+
+/// Held `PreToolUse` hooks, by agent.
+#[derive(Default)]
+pub(crate) struct HoldTable {
+    inner: Mutex<Table>,
+}
+
+impl HoldTable {
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        // Poisoning only means another thread panicked; the map is still usable.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register a hold for `agent_id`. Returns its id, and the generation of
+    /// a new pause if this is the agent's first hold (else `None`).
+    pub(crate) fn hold(&self, agent_id: &str) -> (String, Option<u64>) {
+        let hold_id = format!("hold_{}", Uuid::now_v7().simple());
+        let (tx, rx) = oneshot::channel();
+        let mut t = self.lock();
+        let mut new_pause = None;
+        if !t.agents.contains_key(agent_id) {
+            t.next_generation += 1;
+            let generation = t.next_generation;
+            new_pause = Some(generation);
+            t.agents.insert(
+                agent_id.to_string(),
+                Paused {
+                    generation,
+                    waiters: HashMap::new(),
+                    timer: None,
+                },
+            );
+        }
+        if let Some(p) = t.agents.get_mut(agent_id) {
+            p.waiters
+                .insert(hold_id.clone(), Waiter { tx, rx: Some(rx) });
+        }
+        t.owners.insert(hold_id.clone(), agent_id.to_string());
+        (hold_id, new_pause)
+    }
+
+    /// Whether `agent_id` has a hold.
+    pub(crate) fn is_held(&self, agent_id: &str) -> bool {
+        self.lock().agents.contains_key(agent_id)
+    }
+
+    /// The generation of `agent_id`'s current pause, if held.
+    fn generation(&self, agent_id: &str) -> Option<u64> {
+        self.lock().agents.get(agent_id).map(|p| p.generation)
+    }
+
+    /// Keep the ceiling timer of pause `generation`, to abort it on release.
+    fn set_timer(&self, agent_id: &str, generation: u64, timer: AbortHandle) {
+        match self.lock().agents.get_mut(agent_id) {
+            Some(p) if p.generation == generation => p.timer = Some(timer),
+            _ => timer.abort(),
+        }
+    }
+
+    /// The agent of hold `hold_id` and the receiver its `hook.wait` awaits
+    /// (once: a second wait on the same hold gets `None`).
+    fn waiter(&self, hold_id: &str) -> Option<(String, oneshot::Receiver<Release>)> {
+        let mut t = self.lock();
+        let agent = t.owners.get(hold_id)?.clone();
+        let rx = t
+            .agents
+            .get_mut(&agent)?
+            .waiters
+            .get_mut(hold_id)?
+            .rx
+            .take()?;
+        Some((agent, rx))
+    }
+
+    /// Release every hold of `agent_id` with `release`. False if it had none.
+    pub(crate) fn release(&self, agent_id: &str, release: Release) -> bool {
+        let mut t = self.lock();
+        let Some(p) = t.agents.remove(agent_id) else {
+            return false;
+        };
+        // The ceiling timer is the one releasing: it must not abort itself.
+        if release != Release::Ceiling
+            && let Some(timer) = &p.timer
+        {
+            timer.abort();
+        }
+        for (hold_id, w) in p.waiters {
+            t.owners.remove(&hold_id);
+            let _ = w.tx.send(release);
+        }
+        true
+    }
+
+    /// Drop hold `hold_id` alone (its `hook.wait` is gone). Returns its agent,
+    /// and whether that was the agent's last hold; `None` if already released.
+    fn drop_hold(&self, hold_id: &str) -> Option<(String, bool)> {
+        let mut t = self.lock();
+        let agent = t.owners.remove(hold_id)?;
+        let p = t.agents.get_mut(&agent)?;
+        p.waiters.remove(hold_id);
+        let last = p.waiters.is_empty();
+        if last
+            && let Some(p) = t.agents.remove(&agent)
+            && let Some(timer) = p.timer
+        {
+            timer.abort();
+        }
+        Some((agent, last))
+    }
+}
+
+/// An agent's state and its pause and stop flags, as stored for a subagent
+/// or a terminal session.
+pub(crate) struct Control<'a> {
+    pub(crate) state: &'a mut AgentState,
+    pub(crate) pausing: &'a mut bool,
+    pub(crate) pause_deadline: &'a mut Option<DateTime<Utc>>,
+    pub(crate) stop_requested: &'a mut bool,
+}
+
+/// What a `PreToolUse` gets.
+pub(crate) enum PreTool {
+    /// Answer at once, no decision.
+    Proceed,
+    /// Deny with the stop instruction.
+    Stop,
+    /// Hold: `hook.report` answers with this hold id.
+    Hold(String),
+}
+
+fn is_subagent(agent_id: &str) -> bool {
+    agent_id.starts_with(SUBAGENT_AGENT_PREFIX)
+}
+
+fn to_value<T: serde::Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+fn rfc3339(t: &DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn empty() -> HookReportResult {
+    HookReportResult {
+        output: None,
+        hold: None,
+    }
+}
+
+impl Supervisor {
+    /// Run `f` on the [`Control`] of a subagent or terminal session.
+    fn control<R>(&self, agent_id: &str, f: impl FnOnce(Control<'_>) -> R) -> Option<R> {
+        if is_subagent(agent_id) {
+            self.subagent_control(agent_id, f)
+        } else {
+            self.session_control(agent_id, f)
+        }
+    }
+
+    /// Publish an event of a subagent or terminal session.
+    async fn publish_for(&self, agent_id: &str, kind: EventKind, payload: Value) {
+        if is_subagent(agent_id) {
+            self.publish_subagent(agent_id, kind, payload).await;
+        } else {
+            self.terminal_event(agent_id, kind, payload).await;
+        }
+    }
+
+    async fn publish_state_for(&self, agent_id: &str, state: AgentState) {
+        let payload = StatePayload {
+            state,
+            reason: None,
+        };
+        self.publish_for(agent_id, EventKind::State, to_value(&payload))
+            .await;
+    }
+
+    async fn publish_released(&self, agent_id: &str, release: Release) {
+        let payload = PauseReleasedPayload {
+            reason: release.reason().to_string(),
+        };
+        self.publish_for(agent_id, EventKind::PauseReleased, to_value(&payload))
+            .await;
+    }
+
+    /// The state of terminal session `agent_id`, for Pause All, Resume All
+    /// and Stop: not found, or not supported for a Helm-run agent.
+    fn session_state(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        if let Some(state) = self.session_control(agent_id, |c| *c.state) {
+            return Ok(state);
+        }
+        match self.state(agent_id) {
+            Some(_) => Err(SupervisorError::NotSupportedForOrigin(AgentOrigin::Helm)),
+            None => Err(SupervisorError::AgentNotFound(agent_id.to_string())),
+        }
+    }
+
+    /// `agent.pause`. A subagent becomes `pausing` (`pause.requested
+    /// {deadline}`), and is held at its next tool call. A terminal session is
+    /// Pause All: its main thread and every subagent still running. Returns
+    /// the agent's state; a finished one is `AgentNotRunning`.
+    pub async fn pause(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        let _t = self.transitions.lock().await;
+        if is_subagent(agent_id) {
+            return self
+                .pause_one(agent_id)
+                .await
+                .unwrap_or_else(|| Err(SupervisorError::AgentNotFound(agent_id.to_string())));
+        }
+        let state = self.session_state(agent_id)?;
+        if state.is_terminal() {
+            return Err(SupervisorError::AgentNotRunning(state));
+        }
+        self.pause_one(agent_id).await;
+        for sub in self.live_subagents(agent_id) {
+            self.pause_one(&sub).await;
+        }
+        Ok(self.state(agent_id).unwrap_or(state))
+    }
+
+    /// Mark one agent `pausing`, unless it is already pausing or held.
+    /// `None` if unknown. Under `transitions`.
+    async fn pause_one(&self, agent_id: &str) -> Option<Result<AgentState, SupervisorError>> {
+        let held = self.holds.is_held(agent_id);
+        let (state, newly) = self.control(agent_id, |c| {
+            let newly = !c.state.is_terminal() && !*c.pausing && !held;
+            if newly {
+                *c.pausing = true;
+            }
+            (*c.state, newly)
+        })?;
+        if state.is_terminal() {
+            return Some(Err(SupervisorError::AgentNotRunning(state)));
+        }
+        if newly {
+            let payload = PauseRequestedPayload {
+                deadline: rfc3339(&(Utc::now() + self.config.hold_ceiling)),
+            };
+            self.publish_for(agent_id, EventKind::PauseRequested, to_value(&payload))
+                .await;
+        }
+        Some(Ok(state))
+    }
+
+    /// `agent.resume`: release a held agent, or clear `pausing` if no hold
+    /// has started yet. A terminal session is Resume All. An agent that is
+    /// neither paused nor pausing (nor, for a session, any of its
+    /// subagents) is `AgentNotRunning`.
+    pub async fn resume(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        let _t = self.transitions.lock().await;
+        let state = if is_subagent(agent_id) {
+            self.subagent_control(agent_id, |c| *c.state)
+                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?
+        } else {
+            self.session_state(agent_id)?
+        };
+        let mut any = self.unpause(agent_id, Release::Resume).await;
+        if !is_subagent(agent_id) {
+            for sub in self.live_subagents(agent_id) {
+                any |= self.unpause(&sub, Release::Resume).await;
+            }
+        }
+        if !any {
+            return Err(SupervisorError::AgentNotRunning(state));
+        }
+        Ok(self.control(agent_id, |c| *c.state).unwrap_or(state))
+    }
+
+    /// End an agent's pause with `release` (`Resume` or `Stop`): release its
+    /// holds, or clear `pausing`. Either way `pause.released {reason}` is
+    /// logged. False if it was neither held nor pausing. Under `transitions`.
+    async fn unpause(&self, agent_id: &str, release: Release) -> bool {
+        if self.holds.is_held(agent_id) {
+            self.release_held(agent_id, release).await;
+            return true;
+        }
+        let was = self
+            .control(agent_id, |c| std::mem::take(c.pausing))
+            .unwrap_or(false);
+        if was {
+            self.publish_released(agent_id, release).await;
+        }
+        was
+    }
+
+    /// Release every hold of `agent_id`: `state running`, `pause.released
+    /// {reason}`, then the waiting hooks get their answer. Under `transitions`.
+    async fn release_held(&self, agent_id: &str, release: Release) {
+        let resumed = self
+            .control(agent_id, |c| {
+                *c.pausing = false;
+                *c.pause_deadline = None;
+                let resumed = *c.state == AgentState::Paused;
+                if resumed {
+                    *c.state = AgentState::Running;
+                }
+                resumed
+            })
+            .unwrap_or(false);
+        if resumed {
+            self.publish_state_for(agent_id, AgentState::Running).await;
+        }
+        self.publish_released(agent_id, release).await;
+        self.holds.release(agent_id, release);
+    }
+
+    /// Stop subagent `agent_id`: its next `PreToolUse` is denied (a held one
+    /// at once), and its `SubagentStop` records it `killed`.
+    pub(crate) async fn stop_subagent(
+        &self,
+        agent_id: &str,
+    ) -> Result<AgentState, SupervisorError> {
+        let _t = self.transitions.lock().await;
+        self.stop_subagent_locked(agent_id)
+            .await
+            .unwrap_or_else(|| Err(SupervisorError::AgentNotFound(agent_id.to_string())))
+    }
+
+    /// [`Supervisor::stop_subagent`] under `transitions`; `None` if unknown.
+    async fn stop_subagent_locked(
+        &self,
+        agent_id: &str,
+    ) -> Option<Result<AgentState, SupervisorError>> {
+        let state = self.subagent_control(agent_id, |c| {
+            if !c.state.is_terminal() {
+                *c.stop_requested = true;
+            }
+            *c.state
+        })?;
+        if state.is_terminal() {
+            return Some(Err(SupervisorError::AgentNotRunning(state)));
+        }
+        self.unpause(agent_id, Release::Stop).await;
+        Some(Ok(self
+            .subagent_control(agent_id, |c| *c.state)
+            .unwrap_or(state)))
+    }
+
+    /// `agent.stop` on terminal session `agent_id` (in `state`), under
+    /// `transitions`: stops everything in it (spec G4). In a turn, its main
+    /// thread is soft-stopped (a held call is denied at once); every subagent
+    /// still running is stopped. A session not in a turn with no subagent
+    /// running is `AgentNotRunning`, as in M1.
+    pub(crate) async fn stop_session_locked(
+        &self,
+        agent_id: &str,
+        state: AgentState,
+    ) -> Result<AgentState, SupervisorError> {
+        let in_turn = matches!(
+            state,
+            AgentState::Running | AgentState::AwaitingApproval | AgentState::Paused
+        );
+        let subs = self.live_subagents(agent_id);
+        if state.is_terminal() || (!in_turn && subs.is_empty()) {
+            return Err(SupervisorError::AgentNotRunning(state));
+        }
+        if in_turn {
+            self.session_control(agent_id, |c| *c.stop_requested = true);
+        }
+        self.unpause(agent_id, Release::Stop).await;
+        for sub in subs {
+            self.stop_subagent_locked(&sub).await;
+        }
+        Ok(self.state(agent_id).unwrap_or(state))
+    }
+
+    /// A `PreToolUse` of `agent_id` (a subagent, or a session's main thread):
+    /// denied while a stop is requested, held while pausing or already held.
+    /// The first hold of a pause makes the agent `paused` and starts the
+    /// ceiling timer.
+    pub(crate) async fn pre_tool_control(&self, agent_id: &str) -> PreTool {
+        enum Decision {
+            Proceed,
+            Stop,
+            Hold { first: bool, paused: bool },
+        }
+        let _t = self.transitions.lock().await;
+        let held = self.holds.is_held(agent_id);
+        let deadline = Utc::now() + self.config.hold_ceiling;
+        let decision = self.control(agent_id, |c| {
+            if c.state.is_terminal() {
+                Decision::Proceed
+            } else if *c.stop_requested {
+                Decision::Stop
+            } else if held {
+                Decision::Hold {
+                    first: false,
+                    paused: false,
+                }
+            } else if *c.pausing {
+                *c.pausing = false;
+                *c.pause_deadline = Some(deadline);
+                // E.g. a session awaiting a parallel call's approval is held
+                // but keeps that state.
+                let paused = can_transition(*c.state, AgentState::Paused);
+                if paused {
+                    *c.state = AgentState::Paused;
+                }
+                Decision::Hold {
+                    first: true,
+                    paused,
+                }
+            } else {
+                Decision::Proceed
+            }
+        });
+        match decision.unwrap_or(Decision::Proceed) {
+            Decision::Proceed => PreTool::Proceed,
+            Decision::Stop => PreTool::Stop,
+            Decision::Hold { first, paused } => {
+                let (hold_id, generation) = self.holds.hold(agent_id);
+                if first && paused {
+                    self.publish_state_for(agent_id, AgentState::Paused).await;
+                }
+                if let Some(generation) = generation {
+                    self.start_ceiling(agent_id, generation);
+                }
+                PreTool::Hold(hold_id)
+            }
+        }
+    }
+
+    /// Release pause `generation` of `agent_id` at the hold ceiling.
+    fn start_ceiling(&self, agent_id: &str, generation: u64) {
+        let Some(sup) = self.arc() else {
+            return;
+        };
+        let sup = Arc::downgrade(&sup);
+        let ceiling = self.config.hold_ceiling;
+        let id = agent_id.to_string();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(ceiling).await;
+            let Some(sup) = sup.upgrade() else {
+                return;
+            };
+            let _t = sup.transitions.lock().await;
+            if sup.holds.generation(&id) == Some(generation) {
+                sup.release_held(&id, Release::Ceiling).await;
+            }
+        });
+        self.holds
+            .set_timer(agent_id, generation, timer.abort_handle());
+    }
+
+    /// `hook.wait`: wait for hold `hold_id` to be released. Stop answers with
+    /// the deny for the held agent; everything else with no output. When
+    /// `conn_closed` fires first, the hold is dropped and the agent stays
+    /// `pausing` (see the module docs). An unknown hold answers at once.
+    pub async fn hook_wait(
+        &self,
+        hold_id: &str,
+        conn_closed: CancellationToken,
+    ) -> HookReportResult {
+        let Some((agent_id, rx)) = self.holds.waiter(hold_id) else {
+            return empty();
+        };
+        tokio::select! {
+            r = rx => match r {
+                Ok(Release::Stop) => HookReportResult {
+                    output: Some(if is_subagent(&agent_id) {
+                        crate::terminal::subagent_stop_output()
+                    } else {
+                        crate::terminal::soft_stop_output()
+                    }),
+                    hold: None,
+                },
+                _ => empty(),
+            },
+            () = conn_closed.cancelled() => {
+                // Detached: the server may abort this request now.
+                if let Some(sup) = self.arc() {
+                    let hold_id = hold_id.to_string();
+                    let _ = tokio::spawn(async move { sup.hold_dropped(&hold_id).await }).await;
+                }
+                empty()
+            }
+        }
+    }
+
+    /// A hold's `hook.wait` is gone. If it was the agent's last hold, the
+    /// agent runs again (`state running`), still `pausing`.
+    async fn hold_dropped(&self, hold_id: &str) {
+        let _t = self.transitions.lock().await;
+        let Some((agent_id, true)) = self.holds.drop_hold(hold_id) else {
+            return;
+        };
+        let resumed = self
+            .control(&agent_id, |c| {
+                *c.pause_deadline = None;
+                if c.state.is_terminal() {
+                    return false;
+                }
+                *c.pausing = true;
+                let resumed = *c.state == AgentState::Paused;
+                if resumed {
+                    *c.state = AgentState::Running;
+                }
+                resumed
+            })
+            .unwrap_or(false);
+        if resumed {
+            self.publish_state_for(&agent_id, AgentState::Running).await;
+        }
+    }
+}

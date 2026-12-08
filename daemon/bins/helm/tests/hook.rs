@@ -192,7 +192,7 @@ fn materialize_plugin_substitutes_path() {
     let hooks: serde_json::Value =
         serde_json::from_slice(&std::fs::read(plugin.join("hooks/hooks.json")).unwrap()).unwrap();
     let hooks = hooks["hooks"].as_object().unwrap();
-    assert_eq!(hooks.len(), 8);
+    assert_eq!(hooks.len(), 10);
     for ev in [
         "SessionStart",
         "UserPromptSubmit",
@@ -201,6 +201,8 @@ fn materialize_plugin_substitutes_path() {
         "PermissionRequest",
         "PermissionDenied",
         "Stop",
+        "SubagentStart",
+        "SubagentStop",
         "SessionEnd",
     ] {
         let h = &hooks[ev][0]["hooks"][0];
@@ -213,7 +215,11 @@ fn materialize_plugin_substitutes_path() {
             ),
             "{ev}"
         );
-        let want = if ev == "PermissionRequest" { 3600 } else { 10 };
+        let want = if matches!(ev, "PermissionRequest" | "PreToolUse") {
+            3600
+        } else {
+            10
+        };
         assert_eq!(h["timeout"], want, "{ev}");
     }
     let pj: serde_json::Value =

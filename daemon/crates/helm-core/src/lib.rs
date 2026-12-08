@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod bus;
 mod ctx;
 pub mod fsm;
+mod holds;
 pub mod hooks;
 pub mod ide_context;
 pub mod redact;

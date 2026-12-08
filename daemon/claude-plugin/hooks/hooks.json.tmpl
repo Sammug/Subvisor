@@ -17,7 +17,7 @@
     "PreToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook PreToolUse", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook PreToolUse", "timeout": 3600 }
         ]
       }
     ],
@@ -46,6 +46,20 @@
       {
         "hooks": [
           { "type": "command", "command": "{{HELM_BIN}} hook Stop", "timeout": 10 }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStart", "timeout": 10 }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStop", "timeout": 10 }
         ]
       }
     ],

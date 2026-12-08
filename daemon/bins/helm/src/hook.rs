@@ -6,6 +6,11 @@
 //! A Helm-run agent (`HELM_AGENT_ID` set) only needs `PermissionRequest`: its
 //! stream-json output carries everything else, so every other event exits at
 //! once without asking `ps` or connecting to the daemon.
+//!
+//! A held `PreToolUse` (a paused agent) is two calls on one connection:
+//! `hook.report` answers at once with a hold id, then `hook.wait` waits, with
+//! no timeout of its own, until the daemon releases the hold. If the daemon
+//! dies meanwhile, the connection closes and the tool call goes ahead.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -13,7 +18,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use helm_client::{Client, discovery};
-use helm_protocol::rpc::{HookReportParams, HookReportResult, methods};
+use helm_protocol::rpc::{HookReportParams, HookReportResult, HookWaitParams, methods};
 use serde_json::Value;
 
 /// Largest hook payload forwarded; anything bigger fails open.
@@ -92,7 +97,16 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
             .await
             .map_err(|_| "response timed out".to_owned())?
     };
-    Ok(result.map_err(|e| e.to_string())?.output)
+    let result = result.map_err(|e| e.to_string())?;
+    let Some(hold_id) = result.hold else {
+        return Ok(result.output);
+    };
+    // Held: the daemon releases the hold before Claude Code's hook timeout.
+    let waited: HookReportResult = client
+        .request(methods::HOOK_WAIT, HookWaitParams { hold_id })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(waited.output)
 }
 
 /// The parent's pid when its process name is `claude` (ADR-0003 #6), else `None`.

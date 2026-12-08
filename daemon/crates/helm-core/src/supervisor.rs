@@ -44,7 +44,8 @@ use uuid::Uuid;
 use crate::approvals::{ApprovalBroker, NewApproval, RegisteredApproval, WaitPolicy};
 use crate::bus::EventBus;
 use crate::fsm::can_transition;
-use crate::subagents::SubagentRegistry;
+use crate::holds::{Control, HoldTable};
+use crate::subagents::{SUBAGENT_AGENT_PREFIX, SubagentRegistry};
 
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// How long [`Supervisor::finish`] waits for the agent to reach its terminal state.
@@ -61,6 +62,8 @@ pub const TERMINAL_AGENT_PREFIX: &str = "term_";
 pub(crate) const TERMINAL_PROVIDER: &str = "claude-code";
 /// `settings` key of [`Settings::terminal_approval_timeout_secs`].
 const TERMINAL_TIMEOUT_KEY: &str = "terminalApprovalTimeoutSecs";
+/// How long a hold lasts at most: 60 s before `PreToolUse`'s 3600 s hook timeout.
+const HOLD_CEILING: Duration = Duration::from_secs(3540);
 /// How long a terminal session's permission request waits for the IDE by default.
 pub const DEFAULT_TERMINAL_APPROVAL_TIMEOUT_SECS: u32 = 30;
 /// The longest IDE-first wait that can be set.
@@ -78,6 +81,8 @@ pub struct SupervisorConfig {
     /// Claude Code's projects directory (`~/.claude/projects`): a subagent's
     /// `.meta.json` is read only from inside it.
     pub claude_projects_dir: PathBuf,
+    /// A held `PreToolUse` is released after this long (see [`crate::holds`]).
+    pub hold_ceiling: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -89,6 +94,7 @@ impl Default for SupervisorConfig {
             claude_projects_dir: dirs::home_dir()
                 .map(|h| h.join(".claude").join("projects"))
                 .unwrap_or_default(),
+            hold_ceiling: HOLD_CEILING,
         }
     }
 }
@@ -372,6 +378,10 @@ struct TerminalSession {
     queue: Vec<String>,
     /// Soft stop: deny every `PreToolUse` until the next `Stop` or prompt.
     stop_requested: bool,
+    /// Pause requested: the main thread's next `PreToolUse` is held.
+    pausing: bool,
+    /// When the main thread's hold is released at the latest, while held.
+    pause_deadline: Option<DateTime<Utc>>,
     /// End session (or Take over) is in progress: no second one, no new messages.
     ending: bool,
     /// The session's own directory: the `cwd` of the hook that registered it,
@@ -485,6 +495,8 @@ pub struct Supervisor {
     /// Subagents of terminal sessions (see [`crate::subagents`]). Never
     /// locked while `agents` is held, nor the other way round.
     pub(crate) subagents: Mutex<SubagentRegistry>,
+    /// Held `PreToolUse` hooks (see [`crate::holds`]).
+    pub(crate) holds: HoldTable,
     /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
     shutting_down: AtomicBool,
     /// Test hook: fail `dispatch` right after its worktree was created.
@@ -592,6 +604,7 @@ impl Supervisor {
             kill_grace,
             config,
             subagents: Mutex::new(SubagentRegistry::default()),
+            holds: HoldTable::default(),
             shutting_down: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
             approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
@@ -777,8 +790,12 @@ impl Supervisor {
                 current_tool: None,
                 started_at: None,
                 background: false,
-                pausing: false,
-                pause_deadline: None,
+                pausing: e.terminal.as_ref().is_some_and(|t| t.pausing),
+                pause_deadline: e
+                    .terminal
+                    .as_ref()
+                    .and_then(|t| t.pause_deadline)
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                 result_available: false,
                 running_subagents: running.get(id).copied().unwrap_or(0),
             })
@@ -1432,6 +1449,8 @@ impl Supervisor {
             if let Some(t) = e.terminal.as_mut() {
                 t.queue.clear();
                 t.stop_requested = false;
+                t.pausing = false;
+                t.pause_deadline = None;
             }
             reason
                 .map(str::to_string)
@@ -1710,6 +1729,23 @@ impl Supervisor {
         Some(agent_id)
     }
 
+    /// Run `f` on a terminal session's [`Control`] (see [`crate::holds`]).
+    pub(crate) fn session_control<R>(
+        &self,
+        agent_id: &str,
+        f: impl FnOnce(Control<'_>) -> R,
+    ) -> Option<R> {
+        let mut agents = self.lock();
+        let e = agents.get_mut(agent_id)?;
+        let t = e.terminal.as_mut()?;
+        Some(f(Control {
+            state: &mut e.state,
+            pausing: &mut t.pausing,
+            pause_deadline: &mut t.pause_deadline,
+            stop_requested: &mut t.stop_requested,
+        }))
+    }
+
     /// A terminal session's model and latest cwd, for its subagents.
     pub(crate) fn session_model_cwd(&self, agent_id: &str) -> Option<(Option<String>, String)> {
         self.lock()
@@ -1964,25 +2000,27 @@ impl Supervisor {
 impl Supervisor {
     /// `agent.stop`. Helm-run agents: [`Supervisor::kill`]. Terminal sessions:
     /// a soft stop, denying every `PreToolUse` until the turn ends (its next
-    /// `Stop`). Returns the current state; a session not in a turn (`idle`,
-    /// or `created` before its first prompt) is `AgentNotRunning`.
+    /// `Stop`), and a stop of every subagent still running. Subagents: denied
+    /// at their next `PreToolUse`. Returns the current state; a session not
+    /// in a turn (`idle`, or `created` before its first prompt) with no
+    /// subagent running is `AgentNotRunning`. See [`crate::holds`].
     pub async fn stop(self: &Arc<Self>, agent_id: &str) -> Result<AgentState, SupervisorError> {
+        if agent_id.starts_with(SUBAGENT_AGENT_PREFIX) {
+            return self.stop_subagent(agent_id).await;
+        }
         {
             // Under `transitions`, like the `Stop` hook: a stop decided after
             // that turn ended sees `idle`, never re-arms a finished turn.
             let _t = self.transitions.lock().await;
-            let mut agents = self.lock();
-            let e = agents
-                .get_mut(agent_id)
-                .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
-            if let Some(t) = e.terminal.as_mut() {
-                return match e.state {
-                    AgentState::Running | AgentState::AwaitingApproval => {
-                        t.stop_requested = true;
-                        Ok(e.state)
-                    }
-                    other => Err(SupervisorError::AgentNotRunning(other)),
-                };
+            let session = {
+                let agents = self.lock();
+                let e = agents
+                    .get(agent_id)
+                    .ok_or_else(|| SupervisorError::AgentNotFound(agent_id.to_string()))?;
+                e.terminal.is_some().then_some(e.state)
+            };
+            if let Some(state) = session {
+                return self.stop_session_locked(agent_id, state).await;
             }
         }
         self.kill(agent_id).await
