@@ -9,7 +9,6 @@ import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
-import com.intellij.util.ui.HTMLEditorKitBuilder
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -22,6 +21,12 @@ import java.awt.datatransfer.StringSelection
 import javax.swing.JComponent
 import javax.swing.JEditorPane
 import javax.swing.JPanel
+import javax.swing.text.Element
+import javax.swing.text.View
+import javax.swing.text.ViewFactory
+import javax.swing.text.html.HTML
+import javax.swing.text.html.HTMLEditorKit
+import javax.swing.text.html.InlineView
 
 /**
  * A subagent's result (`agent.result`) above its output: the text rendered as Markdown, with *Copy* and
@@ -33,7 +38,7 @@ internal class ResultView(private val project: Project? = null, private val desc
 
     private val html = JEditorPane().apply {
         isEditable = false
-        editorKit = HTMLEditorKitBuilder().withWordWrapViewFactory().build()
+        editorKit = NoLoadHtmlKit()
         border = JBUI.Borders.empty(4, 8)
     }
     private val plain = JBTextArea().apply {
@@ -101,20 +106,45 @@ internal class ResultView(private val project: Project? = null, private val desc
     }
 }
 
-/** Markdown to an HTML fragment with the platform's `org.intellij.markdown`, or null when that can't be loaded. */
+/**
+ * Markdown to an HTML fragment with the platform's `org.intellij.markdown`, or null when that can't be loaded.
+ *
+ * The result is model-produced text, so it is never trusted to produce markup: raw HTML in the Markdown (blocks and
+ * inline tags) and images (`![alt](url)`) are rendered as escaped text, so the only tags in the output are the ones
+ * the generator itself emits for Markdown syntax. No sanitizing of generated HTML by pattern.
+ */
 internal object MarkdownHtml {
-    // Raw HTML is allowed in Markdown, and Swing's HTML kit loads images and stylesheets from the network: drop them.
-    private val UNSAFE = Regex("<\\s*/?\\s*(img|link|style|script|iframe|object|embed|base|meta)\\b[^>]*>", RegexOption.IGNORE_CASE)
-
     fun render(markdown: String): String? = try {
-        val flavour = org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor()
+        val flavour = SafeFlavour()
         val tree = org.intellij.markdown.parser.MarkdownParser(flavour).buildMarkdownTreeFromString(markdown)
-        org.intellij.markdown.html.HtmlGenerator(markdown, tree, flavour).generateHtml().replace(UNSAFE, "")
+        org.intellij.markdown.html.HtmlGenerator(markdown, tree, flavour).generateHtml()
     } catch (_: LinkageError) {
         null
     } catch (_: RuntimeException) {
         null
     }
+
+    private class SafeFlavour : org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor() {
+        override fun createHtmlGeneratingProviders(
+            linkMap: org.intellij.markdown.parser.LinkMap,
+            baseURI: java.net.URI?,
+        ): Map<org.intellij.markdown.IElementType, org.intellij.markdown.html.GeneratingProvider> {
+            val text = object : org.intellij.markdown.html.GeneratingProvider {
+                override fun processNode(
+                    visitor: org.intellij.markdown.html.HtmlGenerator.HtmlGeneratingVisitor,
+                    text: String,
+                    node: org.intellij.markdown.ast.ASTNode,
+                ) = visitor.consumeHtml(escapeHtml(text.substring(node.startOffset, node.endOffset)))
+            }
+            return super.createHtmlGeneratingProviders(linkMap, baseURI) + mapOf(
+                org.intellij.markdown.MarkdownElementTypes.HTML_BLOCK to text,
+                org.intellij.markdown.MarkdownTokenTypes.HTML_TAG to text,
+                org.intellij.markdown.MarkdownElementTypes.IMAGE to text,
+            )
+        }
+    }
+
+    private fun escapeHtml(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
 /** `<description>.md`: the description with anything outside `[A-Za-z0-9 ._-]` replaced by `_`, cut to 60 chars. */
@@ -126,3 +156,17 @@ internal fun resultFileName(description: String): String {
 /** A read-only in-memory Markdown file holding [text], for *Open in Editor*. */
 internal fun resultFile(description: String, text: String): LightVirtualFile =
     LightVirtualFile(resultFileName(description), text).apply { isWritable = false }
+
+/**
+ * An HTML kit that never fetches anything: views for the tags that load resources (images, objects, applets, frames,
+ * inputs) are plain inline views. A second layer behind [MarkdownHtml], which doesn't emit those tags anyway.
+ */
+internal class NoLoadHtmlKit : HTMLEditorKit() {
+    private val base = super.getViewFactory()
+    private val blocked = setOf(HTML.Tag.IMG, HTML.Tag.OBJECT, HTML.Tag.APPLET, HTML.Tag.FRAME, HTML.Tag.FRAMESET, HTML.Tag.INPUT)
+
+    override fun getViewFactory(): ViewFactory = ViewFactory { elem: Element ->
+        val tag = elem.attributes.getAttribute(javax.swing.text.StyleConstants.NameAttribute)
+        if (tag in blocked) InlineView(elem) as View else base.create(elem)
+    }
+}
