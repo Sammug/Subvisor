@@ -65,6 +65,17 @@ helm hooks uninstall   # remove it
 - If the daemon is down, hooks fail open: Claude Code carries on as if Helm were not installed.
 - `blockedByPolicy` in `helm hooks status` reports managed settings (`disableAllHooks`, `allowManagedHooksOnly`, `strictPluginOnlyCustomization`) that stop plugin hooks.
 
+## Subagents
+
+Claude Code subagents show up in Helm as agents of their own, under the session that started them (needs the hooks plugin for terminal sessions; Helm-run agents have it already). For each one you see its state, type, model, tool-call count and what it is doing now; for a background subagent, the session shows `waiting on {n} subagents` while they run.
+
+- **Pause / Resume:** holds one subagent at its next tool call; the session and the other subagents carry on. Pause on a session pauses it and all its subagents. A pause lasts at most about an hour, then Helm resumes the agent itself.
+- **Stop:** a soft stop at the subagent's next tool call; it replies with what it has so far. Stop on a session stops everything in it.
+- **Result:** when a subagent finishes, its final reply is available to read and copy.
+- **Not connected:** Claude Code sessions running in a terminal without the hooks are listed separately (`sessions.unconnected`); restart them to include them.
+
+Details for client authors (holds, ceiling, stale rule): [docs/protocol-notes.md](docs/protocol-notes.md#subagents).
+
 ## RPC methods
 
 JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`). Error codes per method, event ordering and approval labels for client authors: [docs/protocol-notes.md](docs/protocol-notes.md).
@@ -80,12 +91,16 @@ JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.r
 | `agent.endSession` | End a terminal session. |
 | `agent.finish` | Close a Helm-run agent's conversation. |
 | `agent.takeOver` | End a terminal session and resume it as a Helm-run agent. |
+| `agent.pause` / `agent.resume` | Hold or release an agent (a subagent, or a session and all its subagents) at its next tool call. |
+| `agent.result` | A finished subagent's final reply. |
+| `sessions.unconnected` | Claude Code processes running without a Helm hook connection. |
 | `events.subscribe` | Stream events, replaying from a sequence number. |
 | `event` | Notification carrying one event. |
 | `approvals.list` | List pending approvals. |
 | `approval.respond` | Answer an approval; the first answer wins. |
 | `worktree.remove` | Remove an agent's worktree. |
 | `hook.report` | Used by `helm hook` to report a Claude Code hook event. |
+| `hook.wait` | Used by `helm hook` to wait for a held `PreToolUse` to be released. |
 | `settings.get` / `settings.set` | Read or change daemon settings. |
 
 ## Platform support

@@ -21,9 +21,11 @@ Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700
 |---|---|
 | `session.hello` | `PROTOCOL_MISMATCH` -32004 |
 | `task.dispatch` | `UNKNOWN_PROVIDER` -32003; `INVALID_PARAMS` (bad `model` or `resumeSessionId`); `INVALID_CWD` -32006; `NOT_A_REPO` -32013 (`worktree: true` outside a git repository); `WORKTREE_ERROR` -32012; `INTERNAL_ERROR` while the daemon shuts down |
-| `agents.list`, `approvals.list`, `hook.report` | none |
+| `agents.list`, `approvals.list`, `hook.report`, `hook.wait`, `sessions.unconnected` | none |
+| `agent.pause`, `agent.resume` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (ended) |
+| `agent.result` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_KIND` -32016 (a session or any non-subagent has no result); `NO_RESULT` -32017 (the subagent has not produced one yet) |
 | `agent.kill` | `AGENT_NOT_FOUND` -32001; `NOT_SUPPORTED_FOR_ORIGIN` -32009 (terminal session: use `agent.endSession`); `AGENT_NOT_RUNNING` -32002 (already ended) |
-| `agent.stop` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (terminal session not in a turn, i.e. `idle` or `created`; Helm-run agent already ended) |
+| `agent.stop` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (a subagent that already ended; terminal session not in a turn, i.e. `idle` or `created`; Helm-run agent already ended) |
 | `agent.inject` | `AGENT_NOT_FOUND`; `AGENT_NOT_RUNNING` (ended, finishing, or a terminal session being ended or taken over); `INBOX_FULL` -32015 (64 undelivered messages) |
 | `agent.finish` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_ORIGIN` (terminal session); `AGENT_NOT_RUNNING` |
 | `agent.endSession` | `AGENT_NOT_FOUND`; `NOT_SUPPORTED_FOR_ORIGIN` (Helm-run agent, or any agent on Windows); `AGENT_NOT_RUNNING` (ended, or another End session / Take over in progress); `NO_PROCESS` -32010 (no verified `claude` pid); `PROCESS_DID_NOT_EXIT` -32014 (survived SIGINT and SIGTERM) |
@@ -40,6 +42,53 @@ Every method can also return the standard JSON-RPC errors: `PARSE_ERROR` (-32700
 - **`approval.resolved` may arrive after the agent's terminal `state`** (e.g. `killed`): the hook publishes it when its wait ends, which can be after the kill was recorded. Close the card whenever it arrives.
 - Each approval has exactly one `approval.requested` and one `approval.resolved`, in that order.
 - `approval.requested` carries the same fields as an `Approval` from `approvals.list` (`approvalId`, `agentId`, `toolName`, `toolInput`, `filePath`, `origin`, `requestedAt`), but its `toolInput` is redacted (it is stored). `approvals.list` returns the unredacted input, held in memory only: show that on the card and in the diff.
+
+## Subagents
+
+Claude Code subagents are agents of their own: `kind: "subagent"`, with `parentAgentId` (the subagent or session that started it), `subagentType`, `model` and `startedAt`. Their id is `sub_<Claude's agent_id>`. A hook whose `agent_id` is not a valid id is treated as a main-thread hook.
+
+**`AgentSummary` fields added.** `kind` (`session` or `subagent`), `toolCalls`, `background`, `pausing`, `resultAvailable` and `runningSubagents` are always serialized. `parentAgentId`, `subagentType`, `model`, `currentTool`, `startedAt` and `pauseDeadline` are omitted when unset. The generated schema marks all of them optional, so a client treats an absent field as its default (`session`, `0`, `false`). `runningSubagents` on a session counts its running subagents; `pausing` is true from `agent.pause` until the hold begins; `pauseDeadline` is set while `paused`.
+
+**Methods.**
+
+| Method | Params | Result |
+|---|---|---|
+| `agent.pause` | `{agentId}` | `{state}` (`running` with `pausing: true` until the agent's next tool call is held, then `paused`) |
+| `agent.resume` | `{agentId}` | `{state}` |
+| `agent.result` | `{agentId}` | `{text, status, transcriptPath?}`; `status` is `completed`, `stopped` or `failed` |
+| `sessions.unconnected` | `{}` | `{sessions: [{pid, cwd, startedAt}]}`: Claude Code processes with no hook connection |
+| `hook.wait` | `{holdId}` | `{output?}`, like `hook.report` |
+
+Pausing a session pauses the session and all its subagents; resuming it resumes them. `agent.result` text is stored redacted. The daemon scans the process table every 10 s for `sessions.unconnected`, only while at least one approvals-capable client is connected.
+
+**Events.** `subagent.started` (`parentAgentId`, `sessionAgentId`, `claudeAgentId`, `subagentType?`, `description`, `model?`, `background`, `toolUseId?`, `transcriptPath?`), `subagent.result` (`text`, `status`), `pause.requested` (`deadline`) and `pause.released` (`reason`: `resumed`, `stopped`, `ceiling` or `ended`). `message.user` carries `handback: <subagent agent id>` when the turn hands a background subagent's result back to the session (its prompt starts `<task-notification>`; the `<task-id>` is Claude's `agent_id`). Show it as a subagent result, not as a message from the developer.
+
+**Holds.** Pausing one agent holds only that agent's next `PreToolUse`; the session and other subagents keep running (ADR-0003 finding 9).
+
+1. `helm hook` sends `hook.report` for the `PreToolUse`. If the agent is pausing, the answer is `{hold: "<id>"}` instead of an output.
+2. `helm hook` then sends `hook.wait {holdId}` on the same connection and waits. The agent is `paused`.
+3. `agent.resume`, `agent.stop`, the ceiling or the end of the agent answers it. `{}` lets the call go ahead. After stop, `output` is a `permissionDecision: "deny"` with the stop reason, so Claude Code ends that agent's work.
+
+```jsonc
+// helm hook -> helmd
+{"jsonrpc":"2.0","id":7,"method":"hook.report","params":{"event":"PreToolUse","payload":{"session_id":"<uuid>","agent_id":"a392f14a922872f72","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"echo A-2"},"tool_use_id":"toolu_01..."}}}
+// helmd -> helm hook (the agent was pausing)
+{"jsonrpc":"2.0","id":7,"result":{"hold":"3f0c2b1e-..."}}
+// helm hook -> helmd, same connection
+{"jsonrpc":"2.0","id":8,"method":"hook.wait","params":{"holdId":"3f0c2b1e-..."}}
+// ... later, a client calls agent.resume; helmd answers the wait
+{"jsonrpc":"2.0","id":8,"result":{}}
+// after agent.stop, instead:
+{"jsonrpc":"2.0","id":8,"result":{"output":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Helm: the developer stopped this subagent. Do not run any more tools. Reply now with what you have so far."}}}}
+```
+
+- **Ceiling.** The daemon releases a hold after 3540 s (60 s before the hook's 3600 s timeout) and records `pause.released {reason: "ceiling"}`. `pauseDeadline` is that time.
+- **Fail-open.** If the daemon is gone, `helm hook` exits 0 with no output (within 500 ms when there is no daemon). If the connection of a `hook.wait` drops, the hold is dropped and the call goes ahead; the agent stays `pausing`, so its next call holds. A pause still open after a daemon restart is restored from the log and holds the agent's next call, until its deadline at most.
+- **Released before `hook.wait`.** A hold released between `hook.report` and `hook.wait` keeps its answer for about 60 s, so the wait still gets it (including a stop's deny). An unknown or already-claimed hold id answers `{}` at once.
+- **Stop.** `agent.stop` on a subagent is a soft stop: its held or next tool call is denied with the stop reason above, and the session continues. Stop on a terminal session stops the main thread and every running subagent the same way (each at its next tool call); a Helm-run session is killed, which ends its subagents. A Stop on a pausing or paused agent releases it with `pause.released {reason: "stopped"}`.
+- **Stale subagents.** A subagent with no hook from it for 30 minutes, in a session with no hook or stream event for 30 minutes, is set to `ended` with reason `no activity` (checked every 60 s). Subagents that are pausing, held or waiting for an approval are never swept. A subagent sitting at a terminal-only permission prompt in a fully silent session can still be ended this way (it looks the same as a dead one).
+- **Helm-run turns with background subagents.** A turn is over when every message Helm wrote has been replayed and its `result` has arrived, and no `local_agent` task is running (ADR-0003 findings 9b/9c). Only `local_agent` tasks count; background shells (`local_bash`) do not hold off `done`, `idle` or the exit of `helm run`. A `result` that arrives with nothing pending closes a handback turn and is not an error.
+- **Latency.** The `PreToolUse` round trip for a Helm-run agent (`helm hook` to `helmd` and back, no hold) measured p50 3.5 ms and p95 4.3 to 4.7 ms (debug build, Apple M4 Pro), against 2.9 ms p95 for a hook that never contacts the daemon.
 
 ## Approvals
 
