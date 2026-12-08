@@ -1,7 +1,7 @@
 # Subagent control room: design
 
 - **Date:** 2026-12-08
-- **Status:** Draft, for approval
+- **Status:** Draft, for approval (model override dropped 2026-12-08)
 - **Builds on:** M1, the Android Studio orchestration design (`2026-12-02-android-studio-claude-orchestration-design.md`, called "M1 spec" below), and ADR-0003 findings 9 and 9b (subagents, verified on Claude Code 2.1.337).
 - **Part A of two.** Part B, teams started from Helm, gets its own design later (§9).
 
@@ -14,7 +14,7 @@ They want Helm to orchestrate agents in a way other tools don't:
 - read each agent's result
 - terminate it
 - pause it
-- choose a different model
+- choose a different model (dropped from Part A by the developer on 2026-12-08; it moves to Part B, where Helm starts each agent and picks its model directly)
 
 ## 2. Goals
 
@@ -44,13 +44,7 @@ Selecting a subagent shows its own activity live. When it finishes, the detail v
 - **Stop on a session stops everything in it** (my call). A terminal session soft-stops the main thread **and** every running subagent, each at its next tool call, as *Pause All* does. A Helm-run session is killed, as in M1, which ends its subagents with it. Without this, the main thread of a session waiting on foreground subagents would make no tool call for minutes, and the subagents would keep spending tokens after the developer pressed Stop.
 - End Session and Take Over stay session-only, as in M1.
 
-**G5. Model.**
-- A **subagent model** setting has the choices *Inherit* (the default, no change), *Haiku*, *Sonnet* and *Opus*.
-- It exists globally (Settings → Tools → Helm) and per session (an action on the session row). The per-session value wins.
-- Helm applies it when a subagent starts, by rewriting the `model` field of the Agent tool call. A running subagent can't change model.
-- **Which models it replaces** depends on your answer to the open question in §10.
-- The builder verifies once that `updatedInput.model` also wins over a `model:` set in a custom agent definition. If it doesn't, those subagents show their own model and no "set by Helm" label.
-- A subagent that is done, stopped or failed gets *Re-run with…* and a model choice. This starts a new Helm-run agent with the same task in the same working directory (§5.6).
+**G5. Model: shown, not changed.** Each subagent shows the model it runs on, read from its `.meta.json` or the stream. Choosing or overriding models is Part B (§5.9).
 
 **G6. Board.**
 - The tool window's agent list becomes a tree: sessions, with their subagents nested underneath.
@@ -63,7 +57,7 @@ Selecting a subagent shows its own activity live. When it finishes, the detail v
 ## 3. Non-goals (this part)
 
 - **Hard-killing a single subagent.** Claude Code has no external control for that. Stop at the next tool call is what's possible.
-- **Changing the model of a running subagent.**
+- **Choosing or overriding a subagent's model, and *Re-run with another model*.** The developer dropped both from Part A; model choice comes with Part B.
 - **Teams started from Helm, and slash commands in Helm's message box.** These are Part B.
 - **Seeing subagents of sessions that are not connected.** G7 only shows that such sessions exist.
 - **Agents other than Claude Code.**
@@ -73,7 +67,7 @@ Selecting a subagent shows its own activity live. When it finishes, the detail v
 - **A pause or stop that leaks to other agents.** Pausing one subagent must never hold the session or another subagent.
 - **A subagent left paused forever without the developer knowing.** That includes when the IDE is closed: a pause outlives the IDE, but not the 1-hour ceiling, and the board shows the time remaining.
 - **Helm being down breaks Claude Code.** Every new hook path stays fail-open. If the daemon dies during a hold, the hook exits with no output and the tool call proceeds.
-- **Helm silently changing what the developer asked Claude for.** A model override shows on the subagent's row ("Sonnet, set by Helm"). With the setting on *Inherit*, Helm never touches the Agent call.
+- **Helm changing what the developer asked Claude for.** Helm never rewrites an Agent call.
 - **Subagent results stored unredacted.** Results and subagent events go through the same redaction as every other event.
 
 ## 5. Design
@@ -100,7 +94,7 @@ From ADR-0003 findings 9 and 9b, on 2.1.337:
 |---|---|
 | Pause | Holding the subagent's `PreToolUse` hook pauses that subagent only. Tested for 75 s while the others ran. |
 | Stop | A `PreToolUse` deny with a stop reason ends that subagent. The session continues. |
-| Model | A `PreToolUse` on the Agent call returning `updatedInput` with `model` changes the subagent's model. |
+| Model (not used in Part A) | A `PreToolUse` on the Agent call returning `updatedInput` with `model` changes the subagent's model. Recorded for Part B. |
 
 **Background subagents end the session's turn** (`Stop` fires) while they keep running. Their results come back as new turns of the session, starting with `UserPromptSubmit`.
 
@@ -112,7 +106,6 @@ From ADR-0003 findings 9 and 9b, on 2.1.337:
 - `helm hook PreToolUse` waits for the daemon's answer, and the daemon answers at once unless one of these applies:
   - **paused:** hold until resumed, stopped or the ceiling is reached;
   - **stop requested:** deny with the stop reason;
-  - **Agent call with a model override:** allow with `updatedInput`.
 - Otherwise the M1 behaviour (answer at once, no decision) and the speed budget stay unchanged. This replaces the M1 spec §5.2 rule "PreToolUse never returns a decision". M1's soft stop already broke that rule.
 
 **Ceiling.** The daemon releases a hold itself 60 s before the hook timeout, so Claude Code never times out the hook.
@@ -131,7 +124,7 @@ From ADR-0003 findings 9 and 9b, on 2.1.337:
 - `parentAgentId`
 - `kind`: `session` or `subagent`
 - `subagentType`
-- `model`, plus whether Helm set it
+- `model`
 - `toolCalls`
 - `currentTool`
 - `startedAt`
@@ -186,10 +179,6 @@ The builder records once what an Esc interrupt in the terminal produces, and map
 - `agent.pause {agentId}`
 - `agent.resume {agentId}`
 - `agent.result {agentId}` → `{text, transcriptPath}`
-- `agent.rerun {agentId, model}` → `{newAgentId}`
-- `session.setSubagentModel {agentId, model | null}`
-
-**Settings.** `settings.get/set` gains the global `subagentModel`.
 
 **Error codes.** One is added for "not supported for this kind", for example *Take Over* on a subagent. The existing `NOT_SUPPORTED_FOR_ORIGIN` pattern is reused where it fits.
 
@@ -213,14 +202,7 @@ The daemon scans the developer's processes every 10 s, while an IDE is connected
 
 For each one it reports pid, cwd and start time in a light list, `sessions.unconnected`, not as agents. The builder picks how a VS Code extension session is shown (its cwd is the workspace).
 
-### 5.6 Re-run with another model
-
-*Re-run with…* dispatches a new Helm-run agent:
-- **cwd:** the subagent's working directory;
-- **first message:** the subagent's original prompt, taken from the Agent call's `prompt`, kept unredacted in memory for the session's lifetime, or else read from its transcript;
-- **model:** the chosen model.
-
-The new agent is a top-level Helm agent titled "Re-run of <description> (<model>)", linked back to the original for display. Its result does not flow back into the original session; the developer reads it in Helm.
+### 5.6 (Removed: Re-run with another model, moved to Part B)
 
 ### 5.7 The IDE: tree and board
 
@@ -232,24 +214,24 @@ The detail pane shows the selected agent: live activity, then the result once it
 
 | Row | Actions |
 |---|---|
-| Subagent | *Pause/Resume*, *Stop*, *View Result*, *Re-run with…* |
-| Session | adds *Subagent Model…* and *Pause All/Resume All* |
+| Subagent | *Pause/Resume*, *Stop*, *View Result* |
+| Session | adds *Pause All/Resume All* |
 
 **Board** (*Open as Board*, from the tool window toolbar and Find Action). The board opens in an editor tab, one per project; it shows every agent when "Show agents from all projects" is on.
 
 ```
-┌ Wallantly · bug hunt (Terminal, Opus) ── Idle · waiting on 3 of 5 ─── [Subagent model: Inherit ▾] [Pause all] ┐
+┌ Wallantly · bug hunt (Terminal, Opus) ── Idle · waiting on 3 of 5 ─── [Pause all] ─────────────────────────── ┐
 │ ┌──────────────────────────┐ ┌──────────────────────────┐ ┌──────────────────────────┐                        │
 │ │ ● Bug hunt: app module    │ │ ⏸ Bug hunt: pos UI        │ │ ✓ Backend auth & security │                        │
-│ │ Opus · 4m12s · 23 tools   │ │ Sonnet (Helm) · paused 58m│ │ Opus · 6m40s · 31 tools   │                        │
+│ │ Opus · 4m12s · 23 tools   │ │ Sonnet · paused · 58m left│ │ Opus · 6m40s · 31 tools   │                        │
 │ │ ▸ Bash grep -rn "lookup…" │ │ ▸ held before: Read …     │ │ Found 7 issues: 2 high …  │                        │
-│ │ [Pause] [Stop] [Open]     │ │ [Resume] [Stop] [Open]    │ │ [Result] [Re-run ▾]       │                        │
+│ │ [Pause] [Stop] [Open]     │ │ [Resume] [Stop] [Open]    │ │ [Result] [Copy]           │                        │
 │ └──────────────────────────┘ └──────────────────────────┘ └──────────────────────────┘                        │
 └───────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   Not connected: claude in ~/StudioProjects/Zed Payments (since 1 Dec) — restart to include
 ```
 
-**Cards.** Each card shows the state, the description, the model (marked when Helm set it), the elapsed time, the tool-call count, and one line of what the agent is doing now: the current tool call, the held call, or the first line of its result.
+**Cards.** Each card shows the state, the description, the model, the elapsed time, the tool-call count, and one line of what the agent is doing now: the current tool call, the held call, or the first line of its result.
 
 *Open* puts the agent in a detail pane at the right of the board, which uses the same component as the tool window. Approvals waiting on a subagent show as a badge on its card, and the card opens to the existing approval card.
 
@@ -258,7 +240,6 @@ The detail pane shows the selected agent: live activity, then the result once it
 ### 5.8 Security and data handling
 
 - **Redaction.** Subagent prompts and results can contain code and secrets. They are stored redacted, like every other event.
-- **Re-run.** It uses the unredacted prompt only from memory. Otherwise it reads the developer's own transcript file under `~/.claude/projects/`, which the daemon reads as the same user. Nothing new leaves the machine.
 - **`sessions.unconnected`.** Only processes of the same user are listed, and only pid, cwd and start time; command lines are not exposed. It needs the same authentication as every other method.
 - **Paths from hook payloads.** `agent_transcript_path` comes from a hook payload. The daemon only reads it after checking that it resolves inside `~/.claude/projects/`.
 
@@ -266,7 +247,7 @@ The detail pane shows the selected agent: live activity, then the result once it
 
 Teams started from Helm: the developer gives a task and a team size, and Helm runs each agent as its own Claude process. That gives:
 - an immediate kill;
-- a model per agent;
+- a model per agent, chosen at start, and *Re-run with another model* (moved here from Part A);
 - a worktree per agent;
 - a combined report.
 
@@ -277,7 +258,7 @@ Part B reuses Part A's tree, board, pause, stop and result views.
 ### 5.10 Testing
 
 **Daemon.**
-- Recorded and scrubbed hook sequences for foreground and background subagents, nested subagents, a stop, a pause and resume, and a model override. These are replayed through `helm hook` against a real `helmd`.
+- Recorded and scrubbed hook sequences for foreground and background subagents, nested subagents, a stop, and a pause and resume. These are replayed through `helm hook` against a real `helmd`.
 - The fake CLI is extended to emit the same sequences for Helm-run agents.
 - Hold tests:
   - pause, then resume;
@@ -294,10 +275,8 @@ Part B reuses Part A's tree, board, pause, stop and result views.
 **Manual smoke test, with real Claude Code.** In a terminal session, ask for three subagents, then:
 1. Pause one and resume it.
 2. Stop another.
-3. Set the session's subagent model to Haiku before asking for more.
-4. Read a result.
-5. Re-run one with Sonnet.
-6. Confirm that a session started before the hooks shows as "Not connected".
+3. Read a result.
+4. Confirm that a session started before the hooks shows as "Not connected".
 
 ## 6. Constraints
 
@@ -323,10 +302,6 @@ Part B reuses Part A's tree, board, pause, stop and result views.
 |---|---|---|
 | **1. Subagents become real agents in the daemon** | Every view and control works per subagent, and Part B reuses it. It costs protocol and daemon work up front. | **Picked by the developer.** |
 | 2. Subagents as a display layer in the plugin | Events are grouped under the session, and controls go through the session. It is quicker, but Part B would need its own model, so the work gets done twice. | Rejected. |
-| 3. Read Claude's transcript files only | Rich, and needs no new hooks, but there is no live control (pause, stop, model) and it polls the disk. | Used only for the result, the prompt and the metadata where hooks lack them. |
+| 3. Read Claude's transcript files only | Rich, and needs no new hooks, but there is no live control (pause, stop) and it polls the disk. | Used only for the result and the metadata, such as the model, where hooks lack them. |
 
 **Layout.** The developer chose the tree in the tool window **plus** the *Open as Board* editor tab, over the tree alone, because the bottom panel is too cramped for five or more agents.
-
-## 10. Open question for the developer
-
-- **Model override when a model was already chosen.** The Agent call may already name a model, chosen by Claude or by the developer's own wording ("use Haiku for these"). A custom agent definition may also set one. Should Helm's *Haiku/Sonnet/Opus* setting replace those, or only fill in when no model was named?
