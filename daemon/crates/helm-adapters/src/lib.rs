@@ -38,6 +38,21 @@ pub trait EventSink: Send + Sync {
         let _ = messages;
         self.emit(EventKind::TurnCompleted, payload, None).await
     }
+
+    /// The number of background tasks (e.g. background subagents) still
+    /// running changed to `n`. Claude Code keeps working while they run, and
+    /// hands each result back in a turn of its own (ADR-0003 finding 9c).
+    /// The default ignores it.
+    async fn background_tasks(&self, n: usize) {
+        let _ = n;
+    }
+
+    /// Background task `task_id` (for a subagent, Claude's `agent_id`)
+    /// ended with `status` (`completed`, or another status) and `summary`.
+    /// The default ignores it.
+    async fn task_notification(&self, task_id: &str, status: &str, summary: &str) {
+        let _ = (task_id, status, summary);
+    }
 }
 
 /// Input the supervisor sends to a running adapter.

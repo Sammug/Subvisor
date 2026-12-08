@@ -3,9 +3,12 @@
 //! This runs inside Claude Code's hook machinery, so it must never get in the way:
 //! every failure exits 0 with empty stdout. Set `HELM_HOOK_DEBUG=1` to see why on stderr.
 //!
-//! A Helm-run agent (`HELM_AGENT_ID` set) only needs `PermissionRequest`: its
-//! stream-json output carries everything else, so every other event exits at
-//! once without asking `ps` or connecting to the daemon.
+//! A Helm-run agent (`HELM_AGENT_ID` set) has its main thread in its
+//! stream-json output, so it forwards only approvals, subagent tracking and
+//! holds: `PermissionRequest`, `PreToolUse` (Pause All may hold its main
+//! thread), `SubagentStart`, `SubagentStop`, and `PostToolUse` fired inside a
+//! subagent (its payload has `agent_id`). Every other event exits at once
+//! without connecting to the daemon, and none asks `ps` for the pid.
 //!
 //! A held `PreToolUse` (a paused agent) is two calls on one connection:
 //! `hook.report` answers at once with a hold id, then `hook.wait` waits, with
@@ -26,6 +29,15 @@ const MAX_STDIN: u64 = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PERMISSION_REQUEST: &str = "PermissionRequest";
+const POST_TOOL_USE: &str = "PostToolUse";
+/// The events a Helm-run agent forwards (`PostToolUse` only from a subagent).
+const HELM_AGENT_EVENTS: [&str; 5] = [
+    PERMISSION_REQUEST,
+    "PreToolUse",
+    "SubagentStart",
+    "SubagentStop",
+    POST_TOOL_USE,
+];
 
 pub async fn run(home: &Path, event: &str) -> ExitCode {
     let debug = std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1");
@@ -60,7 +72,7 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
     let helm_agent_id = std::env::var("HELM_AGENT_ID")
         .ok()
         .filter(|s| !s.is_empty());
-    if helm_agent_id.is_some() && event != PERMISSION_REQUEST {
+    if helm_agent_id.is_some() && !HELM_AGENT_EVENTS.contains(&event) {
         // Drained (bounded) so Claude Code's write of the payload never hits a closed pipe.
         let _ = std::io::copy(&mut std::io::stdin().take(MAX_STDIN), &mut std::io::sink());
         return Ok(None);
@@ -74,6 +86,10 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
         return Err("payload exceeds 4 MiB".into());
     }
     let payload: Value = serde_json::from_slice(&raw).map_err(|e| format!("bad payload: {e}"))?;
+    if helm_agent_id.is_some() && event == POST_TOOL_USE && payload.get("agent_id").is_none() {
+        // The main thread's tool call: the stream reports it.
+        return Ok(None);
+    }
 
     let info = discovery::read(home)
         .map_err(|e| format!("discovery file: {e}"))?
@@ -82,10 +98,16 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
         .await
         .map_err(|e| e.to_string())?;
 
+    // Helm started a Helm-run agent's process itself: no `ps` on its hot path.
+    let claude_pid = if helm_agent_id.is_some() {
+        None
+    } else {
+        claude_parent_pid()
+    };
     let params = HookReportParams {
         event: event.to_owned(),
         payload,
-        claude_pid: claude_parent_pid(),
+        claude_pid,
         helm_agent_id,
     };
     let call = client.request::<_, HookReportResult>(methods::HOOK_REPORT, params);

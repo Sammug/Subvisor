@@ -1,10 +1,15 @@
 //! `hook.report`: Claude Code hook events relayed by `helm hook`.
 //!
-//! Helm-run agents (`helmAgentId` set) only need the hook for approvals: their
-//! stream-json output already carries everything else. Their requests wait
-//! for a client's answer, except that one dispatched by a client that cannot
-//! answer approvals (`helm run`) gets no decision at once (a denial) while no
-//! approvals-capable client is connected (see [`Supervisor::dispatch_from`]).
+//! Helm-run agents (`helmAgentId` set) need hooks for approvals and for
+//! their subagents: their stream-json output carries the main thread. Their
+//! requests wait for a client's answer, except that one dispatched by a
+//! client that cannot answer approvals (`helm run`) gets no decision at once
+//! (a denial) while no approvals-capable client is connected (see
+//! [`Supervisor::dispatch_from`]). `SubagentStart`, `SubagentStop` and tool
+//! hooks fired inside a subagent drive that subagent, with the Helm agent as
+//! its session, as for a terminal session; the main thread's `PreToolUse` is
+//! held while Pause All holds it, and an Agent/Task call it makes is pending
+//! for the subagent it starts. Every other hook of theirs is ignored.
 //! Terminal sessions
 //! (`helmAgentId` absent) are registered and driven from their hooks, and
 //! their permission requests go to the IDE first while the terminal prompt
@@ -60,9 +65,7 @@ pub async fn handle_hook(
     let _stop_on_drop = cancel.clone().drop_guard();
     let flow = match p.helm_agent_id.clone() {
         Some(agent_id) => {
-            tokio::spawn(
-                async move { answer(helm_agent_hook(sup, agent_id, p, ctx, cancel).await) },
-            )
+            tokio::spawn(async move { helm_agent_hook(sup, agent_id, p, ctx, cancel).await })
         }
         None => tokio::spawn(async move {
             terminal_hook(sup, p, ctx, cancel)
@@ -105,16 +108,65 @@ fn tool_use(payload: &Value) -> Option<ToolUse> {
     })
 }
 
+/// A hook of Helm-run agent `agent_id` (see the module docs). Nothing for an
+/// agent Helm does not run or that has ended.
 async fn helm_agent_hook(
     sup: Arc<Supervisor>,
     agent_id: String,
     p: HookReportParams,
     ctx: RequestCtx,
     cancel: CancellationToken,
-) -> Option<Value> {
-    if p.event != PERMISSION_REQUEST {
-        return None;
+) -> HookReportResult {
+    if p.event == PERMISSION_REQUEST {
+        return answer(helm_agent_permission(sup, agent_id, p, ctx, cancel).await);
     }
+    if !sup.helm_run_live(&agent_id) {
+        return answer(None);
+    }
+    let payload = &p.payload;
+    if let Some(claude_id) = str_field(payload, "agent_id").filter(|id| subagent_id(id).is_some()) {
+        match p.event.as_str() {
+            "SubagentStart" => sup.subagent_start(&agent_id, payload).await,
+            "SubagentStop" => sup.subagent_stop(&agent_id, payload).await,
+            "PreToolUse" | "PostToolUse" => {
+                if let Some(r) =
+                    subagent_tool_hook(&sup, &agent_id, claude_id, &p.event, payload).await
+                {
+                    return r;
+                }
+            }
+            _ => {}
+        }
+        return answer(None);
+    }
+    if p.event != "PreToolUse" {
+        return answer(None);
+    }
+    let Some(tool) = tool_use(payload) else {
+        return answer(None);
+    };
+    match sup
+        .pre_tool_control(&agent_id, &agent_id, None, &tool)
+        .await
+    {
+        PreTool::Hold(id) => hold(id),
+        // Stop on a Helm-run agent kills it; no stop is ever requested here.
+        PreTool::Stop => answer(Some(crate::terminal::soft_stop_output())),
+        PreTool::Proceed => {
+            sup.agent_call(&agent_id, None, &tool);
+            answer(None)
+        }
+    }
+}
+
+/// A Helm-run agent's `PermissionRequest`.
+async fn helm_agent_permission(
+    sup: Arc<Supervisor>,
+    agent_id: String,
+    p: HookReportParams,
+    ctx: RequestCtx,
+    cancel: CancellationToken,
+) -> Option<Value> {
     let tool = tool_use(&p.payload)?;
     let gate = sup.begin_approval(&agent_id).await?;
     let (target, stopping) = match gate {
@@ -312,12 +364,13 @@ async fn terminal_hook(
     None
 }
 
-/// A tool hook fired inside subagent `claude_id` of terminal session
-/// `session`: logged on the subagent (registered first if Helm never saw it
-/// start). The session sees it as activity, correlates its permission
-/// requests and soft stop with it as before, and an Agent/Task call made by
-/// the subagent is pending like the session's own. A stopped subagent's
-/// `PreToolUse` is denied with its own instruction, a paused one's held.
+/// A tool hook fired inside subagent `claude_id` of session `session` (a
+/// terminal session or a Helm-run agent): logged on the subagent (registered
+/// first if Helm never saw it start). A terminal session sees it as
+/// activity, correlates its permission requests and soft stop with it as
+/// before, and an Agent/Task call made by the subagent is pending like the
+/// session's own. A stopped subagent's `PreToolUse` is denied with its own
+/// instruction, a paused one's held.
 async fn subagent_tool_hook(
     sup: &Supervisor,
     session: &str,

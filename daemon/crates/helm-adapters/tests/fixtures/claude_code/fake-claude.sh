@@ -46,6 +46,53 @@ print_fixture() {
   fi
 }
 
+# Background mode (FAKE_CLAUDE_BACKGROUND=1, with background_subagent.jsonl):
+# a first turn that launches a background subagent, then the handback turn
+# Claude Code runs on its own once the subagent is done (ADR-0003 finding 9c).
+# The fixture carries the replay of the first message. After the first
+# `result` it waits (up to 10 s) for the file FAKE_CLAUDE_GATE, if set: the
+# subagent is running. Just before `background_tasks_changed []` it appends
+# `stdin open` or `stdin closed` to FAKE_CLAUDE_BG_LOG. When stdin closes it
+# creates FAKE_CLAUDE_STDIN_CLOSED; it exits 0 once the fixture is played and
+# stdin is closed.
+if [ -n "$FAKE_CLAUDE_BACKGROUND" ]; then
+  IFS= read -r msg
+  if [ -n "$FAKE_CLAUDE_STDIN_OUT" ]; then
+    printf '%s\n' "$msg" >> "$FAKE_CLAUDE_STDIN_OUT"
+  fi
+  closed=${FAKE_CLAUDE_STDIN_CLOSED:-$(mktemp -u)}
+  # An asynchronous list reads /dev/null unless stdin is redirected explicitly.
+  exec 3<&0
+  { cat > /dev/null; : > "$closed"; } <&3 &
+  exec 3<&-
+  results=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *'"subtype":"background_tasks_changed","tasks":[]'*)
+        if [ -n "$FAKE_CLAUDE_BG_LOG" ]; then
+          if [ -e "$closed" ]; then state=closed; else state=open; fi
+          printf 'stdin %s\n' "$state" >> "$FAKE_CLAUDE_BG_LOG"
+        fi
+        ;;
+    esac
+    printf '%s\n' "$line"
+    case "$line" in
+      *'"type":"result"'*)
+        results=$((results + 1))
+        if [ "$results" -eq 1 ] && [ -n "$FAKE_CLAUDE_GATE" ]; then
+          n=0
+          while [ ! -e "$FAKE_CLAUDE_GATE" ] && [ "$n" -lt 200 ]; do
+            sleep 0.05
+            n=$((n + 1))
+          done
+        fi
+        ;;
+    esac
+  done < "$FAKE_CLAUDE_FIXTURE"
+  wait
+  exit 0
+fi
+
 # Conversation mode: one turn (the fixture) per stdin line; exit 0 on EOF.
 # FAKE_CLAUDE_EXIT_AFTER_TURNS=N: die after N turns with stdin still open
 # (stderr FAKE_CLAUDE_STDERR, status FAKE_CLAUDE_EXIT).

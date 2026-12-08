@@ -23,6 +23,17 @@ pub fn risk_for(tool: &str) -> Risk {
     }
 }
 
+/// A background task's `system` `task_notification` (ADR-0003 finding 9c),
+/// for a task not owned by a subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskNotification {
+    /// For a subagent, Claude's `agent_id`.
+    pub task_id: String,
+    /// `completed`, or another status.
+    pub status: String,
+    pub summary: String,
+}
+
 pub struct Mapper {
     cwd: String,
     cli_version: Option<String>,
@@ -33,6 +44,11 @@ pub struct Mapper {
     results: u64,
     /// `isReplay` user lines: messages from stdin the CLI has consumed.
     replays: u64,
+    /// Tasks in the latest `background_tasks_changed`, without those a
+    /// subagent owns.
+    background_tasks: usize,
+    /// `task_notification`s not taken yet.
+    notifications: Vec<TaskNotification>,
 }
 
 impl Mapper {
@@ -45,6 +61,8 @@ impl Mapper {
             started: false,
             results: 0,
             replays: 0,
+            background_tasks: 0,
+            notifications: Vec::new(),
         }
     }
 
@@ -62,6 +80,19 @@ impl Mapper {
     /// (`--replay-user-messages`, ADR-0003 finding 4b).
     pub fn replays(&self) -> u64 {
         self.replays
+    }
+
+    /// Background tasks still running, from the latest `system`
+    /// `background_tasks_changed` (ADR-0003 finding 9c): its `tasks` without
+    /// `owned_by_subagent: true` (a subagent's own background Bash).
+    pub fn background_tasks(&self) -> usize {
+        self.background_tasks
+    }
+
+    /// The `task_notification`s seen since the last call, oldest first.
+    /// Those of tasks a subagent owns are left out.
+    pub fn take_task_notifications(&mut self) -> Vec<TaskNotification> {
+        std::mem::take(&mut self.notifications)
     }
 
     pub fn map_line(&mut self, line: &str) -> Vec<Mapped> {
@@ -92,8 +123,33 @@ impl Mapper {
     }
 
     fn system(&mut self, v: &Value) -> Vec<Mapped> {
-        if v.get("subtype").and_then(Value::as_str) != Some("init") || self.started {
-            return Vec::new();
+        match v.get("subtype").and_then(Value::as_str) {
+            Some("init") if !self.started => {}
+            Some("background_tasks_changed") => {
+                self.background_tasks =
+                    v.get("tasks").and_then(Value::as_array).map_or(0, |tasks| {
+                        tasks.iter().filter(|t| !owned_by_subagent(t)).count()
+                    });
+                return Vec::new();
+            }
+            Some("task_notification") if !owned_by_subagent(v) => {
+                let text = |k: &str| {
+                    v.get(k)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let task_id = text("task_id");
+                if !task_id.is_empty() {
+                    self.notifications.push(TaskNotification {
+                        task_id,
+                        status: text("status"),
+                        summary: text("summary"),
+                    });
+                }
+                return Vec::new();
+            }
+            _ => return Vec::new(),
         }
         self.started = true;
         let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -213,6 +269,11 @@ impl Mapper {
             (EventKind::TurnCompleted, to_value(&turn), None),
         ]
     }
+}
+
+/// A background task a subagent started (e.g. its own background Bash).
+fn owned_by_subagent(v: &Value) -> bool {
+    v.get("owned_by_subagent").and_then(Value::as_bool) == Some(true)
 }
 
 fn is_subagent(v: &Value) -> bool {
@@ -512,6 +573,57 @@ mod tests {
         assert!(m.map_line("{\"type\":\"rate_limit_event\"}").is_empty());
         assert!(m.map_line("{\"no_type\":1}").is_empty());
         assert!(m.outcome().is_none());
+    }
+
+    /// `background_tasks_changed` carries the live task list (finding 9c):
+    /// the count follows the latest one, without tasks a subagent owns.
+    #[test]
+    fn mapper_counts_background_tasks() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude_code/background_subagent.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut m = Mapper::new("/w".into(), None);
+        let mut counts = Vec::new();
+        let mut notes = Vec::new();
+        for line in text.lines() {
+            let before = m.background_tasks();
+            m.map_line(line);
+            if m.background_tasks() != before {
+                counts.push(m.background_tasks());
+            }
+            notes.extend(m.take_task_notifications());
+        }
+        assert_eq!(counts, vec![1, 0]);
+        assert_eq!(m.background_tasks(), 0);
+        assert_eq!(m.results(), 2);
+        // The subagent's own background Bash (`owned_by_subagent`) is not reported.
+        assert_eq!(
+            notes,
+            vec![TaskNotification {
+                task_id: "afd34d4195ba58e55".into(),
+                status: "completed".into(),
+                summary: "done A".into(),
+            }]
+        );
+
+        let changed = |tasks: Value| json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks});
+        one(
+            &mut m,
+            changed(json!([
+                {"task_id":"a1","task_type":"local_agent"},
+                {"task_id":"b1","task_type":"local_bash","owned_by_subagent":true},
+                {"task_id":"b2","task_type":"local_bash","owned_by_subagent":false}
+            ])),
+        );
+        assert_eq!(m.background_tasks(), 2);
+        one(
+            &mut m,
+            changed(json!([{"task_id":"b1","owned_by_subagent":true}])),
+        );
+        assert_eq!(m.background_tasks(), 0);
+        // A malformed list counts as none.
+        one(&mut m, changed(json!("x")));
+        assert_eq!(m.background_tasks(), 0);
     }
 
     #[test]

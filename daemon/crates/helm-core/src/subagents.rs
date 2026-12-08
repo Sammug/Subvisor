@@ -1,6 +1,7 @@
-//! Subagents of terminal sessions (spec §5.1, §5.3): each Claude Code
-//! subagent a session starts with its Agent/Task tool is an agent of its own,
-//! `sub_<Claude's agent_id>`, with its own event log.
+//! Subagents of terminal sessions and Helm-run agents (spec §5.1, §5.3):
+//! each Claude Code subagent a session starts with its Agent/Task tool is an
+//! agent of its own, `sub_<Claude's agent_id>`, with its own event log. A
+//! Helm-run agent's hooks reach here with the Helm agent as the session.
 //!
 //! A subagent is linked to the Agent call that started it:
 //! - a background call's `PostToolUse` names it (`tool_response.agentId`);
@@ -14,8 +15,9 @@
 //!
 //! A subagent always ends (spec §5.3):
 //! - `SubagentStop`: `completed` (`killed` if the developer stopped it);
-//! - its foreground Agent call returns, or a handback turn reports a status
-//!   other than `completed`, with no `SubagentStop`: `failed`;
+//! - its foreground Agent call returns, or a handback turn (for a Helm-run
+//!   agent, its stream's `task_notification`) reports a status other than
+//!   `completed`, with no `SubagentStop`: `failed`;
 //! - its session ends: `ended`, reason `"session ended"`;
 //! - [`SupervisorConfig::stale_after`] passes with no hook from it and no
 //!   hook or event of its session, a sibling's hooks included (checked every
@@ -178,9 +180,11 @@ impl AgentCall {
     }
 }
 
-/// One subagent of a terminal session.
+/// One subagent of a session.
 struct Subagent {
     session_agent_id: String,
+    /// Its session's origin.
+    origin: AgentOrigin,
     /// `tool_use_id` of the Agent/Task call that started it, if known.
     tool_use_id: Option<String>,
     parent_agent_id: String,
@@ -448,7 +452,8 @@ impl Supervisor {
             }
             None => Meta::default(),
         };
-        let (session_model, cwd) = self.session_model_cwd(session).unwrap_or_default();
+        // A subagent of a session Helm does not know is not registered.
+        let (session_model, cwd, origin) = self.session_model_cwd(session)?;
         let _t = self.transitions.lock().await;
         let started = {
             let mut reg = self.registry();
@@ -487,6 +492,7 @@ impl Supervisor {
                 sub_id.clone(),
                 Subagent {
                     session_agent_id: session.to_string(),
+                    origin,
                     tool_use_id: call.and_then(|c| c.tool_use_id.clone()),
                     parent_agent_id: parent.clone(),
                     state: AgentState::Running,
@@ -721,6 +727,28 @@ impl Supervisor {
         }
     }
 
+    /// A Helm-run agent's stream reports background task `task_id` ended
+    /// with `status` (finding 9c): like a handback turn's prompt (see
+    /// [`Supervisor::subagent_handback`]), a status other than `completed`
+    /// fails the subagent, with `summary` as its result.
+    pub(crate) async fn helm_task_notification(
+        &self,
+        session_agent_id: &str,
+        task_id: &str,
+        status: &str,
+        summary: &str,
+    ) {
+        let Some(agent_id) = subagent_id(task_id) else {
+            return;
+        };
+        let h = Handback {
+            agent_id,
+            status: status.to_string(),
+            text: summary.to_string(),
+        };
+        self.subagent_handback(session_agent_id, &h).await;
+    }
+
     /// End every subagent of session `session_agent_id` still running
     /// (`ended`, reason `"session ended"`). Under `transitions`.
     pub(crate) async fn end_subagents_locked(&self, session_agent_id: &str) {
@@ -873,7 +901,7 @@ impl Supervisor {
                     }
                     AgentSummary {
                         agent_id: id.clone(),
-                        origin: AgentOrigin::Terminal,
+                        origin: s.origin,
                         state: s.state,
                         title: s.description.clone(),
                         cwd: s.cwd.clone(),

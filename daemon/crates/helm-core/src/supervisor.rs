@@ -302,6 +302,22 @@ struct AgentEntry {
     pid: Option<u32>,
     /// Hook correlation state; `Some` exactly for terminal sessions.
     terminal: Option<TerminalSession>,
+    /// Helm-run: background tasks (e.g. background subagents) still running,
+    /// as its stream last reported them (ADR-0003 finding 9c).
+    background_tasks: u32,
+    /// Helm-run: Pause All on its main thread (a terminal session keeps its
+    /// own in [`TerminalSession`]).
+    main_pause: MainThreadPause,
+}
+
+/// Pause flags of a Helm-run agent's main thread, held at its next
+/// `PreToolUse` like a terminal session's (see [`crate::holds`]). Stop on a
+/// Helm-run agent kills it, so `stop_requested` stays false.
+#[derive(Default)]
+struct MainThreadPause {
+    pausing: bool,
+    pause_deadline: Option<DateTime<Utc>>,
+    stop_requested: bool,
 }
 
 /// Git facts about a dispatch, resolved off the async runtime.
@@ -594,6 +610,19 @@ impl EventSink for BusSink {
         sup.turn_completed(&self.agent_id, draft, messages).await?;
         Ok(())
     }
+
+    async fn background_tasks(&self, n: usize) {
+        if let Some(sup) = self.sup.upgrade() {
+            sup.background_tasks(&self.agent_id, u32::try_from(n).unwrap_or(u32::MAX));
+        }
+    }
+
+    async fn task_notification(&self, task_id: &str, status: &str, summary: &str) {
+        if let Some(sup) = self.sup.upgrade() {
+            sup.helm_task_notification(&self.agent_id, task_id, status, summary)
+                .await;
+        }
+    }
 }
 
 impl Supervisor {
@@ -813,14 +842,23 @@ impl Supervisor {
                 current_tool: None,
                 started_at: None,
                 background: false,
-                pausing: e.terminal.as_ref().is_some_and(|t| t.pausing),
+                pausing: e
+                    .terminal
+                    .as_ref()
+                    .map_or(e.main_pause.pausing, |t| t.pausing),
                 pause_deadline: e
                     .terminal
                     .as_ref()
-                    .and_then(|t| t.pause_deadline)
+                    .map_or(e.main_pause.pause_deadline, |t| t.pause_deadline)
                     .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                 result_available: false,
-                running_subagents: running.get(id).copied().unwrap_or(0),
+                // A Helm-run agent's stream also counts background subagents
+                // whose hooks Helm has not seen (e.g. not started yet).
+                running_subagents: running
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(e.background_tasks),
             })
             .collect();
         drop(agents);
@@ -954,6 +992,8 @@ impl Supervisor {
                         dispatcher_approvals: approvals_capable,
                         pid: None,
                         terminal: None,
+                        background_tasks: 0,
+                        main_pause: MainThreadPause::default(),
                     },
                 );
             }
@@ -1147,7 +1187,10 @@ impl Supervisor {
 
     /// Close a Helm-run agent's conversation: send `Finish`, then wait up to
     /// 10 s for its terminal state (`completed` if the last turn succeeded,
-    /// else `failed`). Returns the state reached by then.
+    /// else `failed`). Returns the state reached by then. While background
+    /// subagents run it returns the current state at once: the conversation
+    /// closes once they are done (spec §5.3), and until then their permission
+    /// requests are still asked.
     pub async fn finish(&self, agent_id: &str) -> Result<AgentState, SupervisorError> {
         self.finish_inner(agent_id, None, None).await
     }
@@ -1189,7 +1232,10 @@ impl Supervisor {
                 }
             }
             e.finishing = true;
-            e.finish_requested = true;
+            let background = e.background_tasks > 0;
+            if !background {
+                e.finish_requested = true;
+            }
             if e.finish_reason.is_none() {
                 e.finish_reason = reason.map(str::to_string);
             }
@@ -1197,6 +1243,9 @@ impl Supervisor {
             // should the queue be full.
             if let Some(tx) = e.inbox.take() {
                 let _ = tx.try_send(AdapterInput::Finish);
+            }
+            if background {
+                return Ok(e.state);
             }
             e.done.clone()
         };
@@ -1210,8 +1259,12 @@ impl Supervisor {
 
     /// Persist `turn.completed` for a turn that answered `messages` user
     /// messages (several when Claude Code folds a mid-turn message into the
-    /// turn, ADR-0003 finding 4b). Once every message sent is answered the
-    /// agent moves `running → idle` (unless finishing) and the idle timer starts.
+    /// turn, ADR-0003 finding 4b; none for a background subagent's handback
+    /// turn, finding 9c). Once every message sent is answered the agent moves
+    /// `running → idle` (unless finishing) and the idle timer starts. An idle
+    /// agent stays idle: a turn that answers no message never moves it. The
+    /// main thread's Agent/Task calls that started no subagent by now never
+    /// will (its stream reports no `PostToolUse` to settle them).
     async fn turn_completed(
         &self,
         agent_id: &str,
@@ -1235,6 +1288,7 @@ impl Supervisor {
                 None
             }
         };
+        self.forget_agent_calls(agent_id, false);
         if let Some(epoch) = idle_epoch {
             self.publish_state(agent_id, AgentState::Idle, None).await?;
             self.start_idle_timer(agent_id, epoch);
@@ -1242,12 +1296,14 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Helm-run agents only: a terminal session's idle spell is the developer's.
+    /// Helm-run agents only: a terminal session's idle spell is the
+    /// developer's. Not while background tasks run: it starts once they are
+    /// done (see [`Supervisor::background_tasks`]).
     fn start_idle_timer(&self, agent_id: &str, epoch: u64) {
         if self
             .lock()
             .get(agent_id)
-            .is_none_or(|e| e.origin != AgentOrigin::Helm)
+            .is_none_or(|e| e.origin != AgentOrigin::Helm || e.background_tasks > 0)
         {
             return;
         }
@@ -1273,6 +1329,38 @@ impl Supervisor {
             }
             None => timer.abort(),
         }
+    }
+
+    /// A Helm-run agent's stream reports `n` background tasks running
+    /// (ADR-0003 finding 9c). While any run its idle timer is off; once none
+    /// do, it starts if the agent is idle.
+    fn background_tasks(&self, agent_id: &str, n: u32) {
+        let start = {
+            let mut agents = self.lock();
+            let Some(e) = agents.get_mut(agent_id) else {
+                return;
+            };
+            e.background_tasks = n;
+            if n > 0 {
+                if let Some(t) = e.idle_timer.take() {
+                    t.abort();
+                }
+                None
+            } else {
+                (e.state == AgentState::Idle && !e.finishing && e.idle_timer.is_none())
+                    .then_some(e.idle_epoch)
+            }
+        };
+        if let Some(epoch) = start {
+            self.start_idle_timer(agent_id, epoch);
+        }
+    }
+
+    /// Whether `agent_id` is a Helm-run agent that has not ended.
+    pub(crate) fn helm_run_live(&self, agent_id: &str) -> bool {
+        self.lock()
+            .get(agent_id)
+            .is_some_and(|e| e.origin == AgentOrigin::Helm && !e.state.is_terminal())
     }
 
     /// Track the agent's latest activity and cumulative usage.
@@ -1441,6 +1529,8 @@ impl Supervisor {
     }
 
     /// [`Supervisor::conclude`] for a caller already holding `transitions`.
+    /// A Helm-run agent's subagents still running end with it (`ended`,
+    /// reason `"session ended"`), and its main thread's pause is closed.
     async fn conclude_locked(
         &self,
         agent_id: &str,
@@ -1449,6 +1539,7 @@ impl Supervisor {
         err: Option<&AdapterError>,
     ) -> Result<(), SupervisorError> {
         let via_running;
+        let helm_run;
         let reason = {
             let mut agents = self.lock();
             let Some(e) = agents.get_mut(agent_id) else {
@@ -1467,6 +1558,8 @@ impl Supervisor {
             }
             e.state = to;
             e.inbox = None;
+            e.background_tasks = 0;
+            helm_run = e.terminal.is_none();
             if let Some(t) = e.idle_timer.take() {
                 t.abort();
             }
@@ -1482,6 +1575,11 @@ impl Supervisor {
                 .or_else(|| e.finish_reason.clone())
         };
         self.approvals.cancel_agent(agent_id);
+        if helm_run {
+            self.forget_agent_calls(agent_id, true);
+            self.end_subagents_locked(agent_id).await;
+            self.close_pause_locked(agent_id).await;
+        }
         if via_running {
             self.publish_state(agent_id, AgentState::Running, None)
                 .await?;
@@ -1735,6 +1833,8 @@ impl Supervisor {
                             ..TerminalSession::default()
                         }
                     }),
+                    background_tasks: 0,
+                    main_pause: MainThreadPause::default(),
                 },
             );
             SessionStartedPayload {
@@ -1760,7 +1860,8 @@ impl Supervisor {
         Some(agent_id)
     }
 
-    /// Run `f` on a terminal session's [`Control`] (see [`crate::holds`]).
+    /// Run `f` on a session's [`Control`] (see [`crate::holds`]): a
+    /// terminal session's, or a Helm-run agent's main thread's.
     pub(crate) fn session_control<R>(
         &self,
         agent_id: &str,
@@ -1768,20 +1869,30 @@ impl Supervisor {
     ) -> Option<R> {
         let mut agents = self.lock();
         let e = agents.get_mut(agent_id)?;
-        let t = e.terminal.as_mut()?;
+        let (pausing, pause_deadline, stop_requested) = match e.terminal.as_mut() {
+            Some(t) => (&mut t.pausing, &mut t.pause_deadline, &mut t.stop_requested),
+            None => (
+                &mut e.main_pause.pausing,
+                &mut e.main_pause.pause_deadline,
+                &mut e.main_pause.stop_requested,
+            ),
+        };
         Some(f(Control {
             state: &mut e.state,
-            pausing: &mut t.pausing,
-            pause_deadline: &mut t.pause_deadline,
-            stop_requested: &mut t.stop_requested,
+            pausing,
+            pause_deadline,
+            stop_requested,
         }))
     }
 
-    /// A terminal session's model and latest cwd, for its subagents.
-    pub(crate) fn session_model_cwd(&self, agent_id: &str) -> Option<(Option<String>, String)> {
+    /// A session's model, latest cwd and origin, for its subagents.
+    pub(crate) fn session_model_cwd(
+        &self,
+        agent_id: &str,
+    ) -> Option<(Option<String>, String, AgentOrigin)> {
         self.lock()
             .get(agent_id)
-            .map(|e| (e.model.clone(), e.cwd.clone()))
+            .map(|e| (e.model.clone(), e.cwd.clone(), e.origin))
     }
 
     /// A hook of terminal session `agent_id` (from any of its threads) arrived.
@@ -1816,12 +1927,17 @@ impl Supervisor {
         }
     }
 
-    /// `created`/`idle → running`, under `transitions`. Returns whether it moved.
+    /// `created`/`idle → running` of a terminal session, under
+    /// `transitions`. Returns whether it moved. (A Helm-run agent's state
+    /// follows its stream.)
     async fn terminal_running(&self, agent_id: &str) -> bool {
         let moved = {
             let mut agents = self.lock();
             match agents.get_mut(agent_id) {
-                Some(e) if matches!(e.state, AgentState::Created | AgentState::Idle) => {
+                Some(e)
+                    if e.terminal.is_some()
+                        && matches!(e.state, AgentState::Created | AgentState::Idle) =>
+                {
                     e.state = AgentState::Running;
                     e.outstanding = 1;
                     true

@@ -15,9 +15,16 @@ use tokio_util::sync::CancellationToken;
 
 type Recorded = (EventKind, Value, Option<Usage>);
 
-/// Events, and the number of messages each `turn.completed` answered.
+/// Events, the number of messages each `turn.completed` answered, each
+/// background task count reported, and each task notification
+/// (`task_id`, `status`, `summary`).
 #[derive(Default)]
-struct Rec(Mutex<Vec<Recorded>>, Mutex<Vec<u32>>);
+struct Rec(
+    Mutex<Vec<Recorded>>,
+    Mutex<Vec<u32>>,
+    Mutex<Vec<usize>>,
+    Mutex<Vec<(String, String, String)>>,
+);
 
 #[async_trait]
 impl EventSink for Rec {
@@ -34,6 +41,17 @@ impl EventSink for Rec {
     async fn turn_completed(&self, payload: Value, messages: u32) -> anyhow::Result<()> {
         self.1.lock().unwrap().push(messages);
         self.emit(EventKind::TurnCompleted, payload, None).await
+    }
+
+    async fn background_tasks(&self, n: usize) {
+        self.2.lock().unwrap().push(n);
+    }
+
+    async fn task_notification(&self, task_id: &str, status: &str, summary: &str) {
+        self.3
+            .lock()
+            .unwrap()
+            .push((task_id.into(), status.into(), summary.into()));
     }
 }
 
@@ -800,4 +818,112 @@ async fn result_without_replay_answers_one_message() {
         .unwrap();
     res.unwrap();
     assert_eq!(*rec.1.lock().unwrap(), vec![1, 1]);
+}
+
+/// The fake CLI in background mode (see `fake-claude.sh`): a first turn
+/// that launches a background subagent, held after its `result` until the
+/// returned gate file exists, then the unprompted handback turn. Returns the
+/// binary, the gate, the stdin-closed marker and the log of whether stdin
+/// was open at `background_tasks_changed []`.
+fn background_fake(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let (gate, closed, log) = (
+        dir.join("gate"),
+        dir.join("stdin-closed"),
+        dir.join("bg.log"),
+    );
+    let bin = fake(
+        dir,
+        &[
+            fixture("background_subagent.jsonl"),
+            ("FAKE_CLAUDE_BACKGROUND", "1".into()),
+            ("FAKE_CLAUDE_GATE", gate.display().to_string()),
+            ("FAKE_CLAUDE_STDIN_CLOSED", closed.display().to_string()),
+            ("FAKE_CLAUDE_BG_LOG", log.display().to_string()),
+        ],
+    );
+    (bin, gate, closed, log)
+}
+
+/// Background subagents (ADR-0003 finding 9c): the handback turn's `result`
+/// follows no message Helm sent, so it answers none; the background task
+/// count and the subagent's notification reach the sink.
+#[tokio::test]
+async fn handback_result_is_zero_message_turn() {
+    let d = tempfile::tempdir().unwrap();
+    let (bin, gate, _, _) = background_fake(d.path());
+    std::fs::write(&gate, "").unwrap();
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "launch", CancellationToken::new());
+    let a = adapter(bin, Duration::from_secs(1));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 2).await;
+    tx.send(AdapterInput::Finish).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("adapter did not end after Finish")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 0]);
+    assert_eq!(*rec.2.lock().unwrap(), vec![1, 0]);
+    assert_eq!(
+        *rec.3.lock().unwrap(),
+        vec![(
+            "afd34d4195ba58e55".to_string(),
+            "completed".to_string(),
+            "done A".to_string()
+        )]
+    );
+}
+
+/// `Finish` while a background subagent runs keeps stdin open (and the
+/// process alive) until `background_tasks_changed []`; the run then ends
+/// with the handback turn's outcome.
+#[tokio::test]
+async fn finish_waits_for_background_tasks() {
+    let d = tempfile::tempdir().unwrap();
+    let (bin, gate, closed, log) = background_fake(d.path());
+    let rec = Arc::new(Rec::default());
+    let (ctx, tx) = ctx_with(rec.clone(), "launch", CancellationToken::new());
+    let a = adapter(bin, Duration::from_millis(300));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tx.send(AdapterInput::Finish).await.unwrap();
+    // Longer than the kill grace: a lingering process would be killed by now.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!closed.exists(), "stdin closed while the subagent ran");
+    assert!(!handle.is_finished(), "run ended while the subagent ran");
+    std::fs::write(&gate, "").unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("run did not end after the background task")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "stdin open\n");
+    assert!(closed.exists(), "stdin never closed");
+    assert_eq!(*rec.1.lock().unwrap(), vec![1, 0]);
+}
+
+/// `helm run` (`finish_after_first_result`): the first `result` comes while
+/// the background subagent runs, so the run waits for it and its handback.
+#[tokio::test]
+async fn one_shot_run_waits_for_background_tasks() {
+    let d = tempfile::tempdir().unwrap();
+    let (bin, gate, closed, log) = background_fake(d.path());
+    let rec = Arc::new(Rec::default());
+    let (mut ctx, _tx) = ctx_with(rec.clone(), "launch", CancellationToken::new());
+    ctx.finish_after_first_result = true;
+    let a = adapter(bin, Duration::from_millis(300));
+    let handle = tokio::spawn(async move { a.run(ctx).await });
+    wait_count(&rec, EventKind::TurnCompleted, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!closed.exists(), "stdin closed while the subagent ran");
+    assert!(!handle.is_finished(), "run ended while the subagent ran");
+    std::fs::write(&gate, "").unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("run did not end after the background task")
+        .unwrap();
+    res.unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "stdin open\n");
+    assert_eq!(count(&rec, EventKind::TurnCompleted), 2);
 }

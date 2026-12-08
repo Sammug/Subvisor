@@ -119,11 +119,12 @@ fn hook_fails_open_hung_daemon_non_blocking_event() {
     assert!(dt < Duration::from_millis(2500), "took {dt:?}");
 }
 
-/// A Helm-run agent's hooks only matter for `PermissionRequest` (its stream
-/// carries the rest): every other event exits at once, without touching the
-/// daemon.
+/// A Helm-run agent's stream carries its main thread, so only approvals,
+/// subagent tracking and holds reach the daemon: `PermissionRequest`,
+/// `PreToolUse`, `SubagentStart`, `SubagentStop`, and `PostToolUse` from a
+/// subagent. Every other event exits at once, without touching the daemon.
 #[test]
-fn hook_helm_agent_non_permission_event_exits_without_connecting() {
+fn hook_helm_agent_forwards_only_subagent_and_control_events() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     // Counts connections; holds them open without answering.
@@ -143,11 +144,11 @@ fn hook_helm_agent_non_permission_event_exits_without_connecting() {
     let home = tempfile::tempdir().unwrap();
     write_info(home.path(), port, "tok");
     for event in [
-        "PreToolUse",
         "PostToolUse",
         "Stop",
         "SessionStart",
         "SessionEnd",
+        "UserPromptSubmit",
     ] {
         let (out, dt) = run_hook_as(home.path(), event, PAYLOAD.as_bytes(), Some("ag_1"));
         assert_open(&out);
@@ -155,17 +156,22 @@ fn hook_helm_agent_non_permission_event_exits_without_connecting() {
     }
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(accepted.load(Ordering::SeqCst), 0, "a hook connected");
-    // `PermissionRequest` still goes to the daemon (here: one that never answers
-    // the handshake, so the 300 ms connect timeout fails it open).
-    let (out, _) = run_hook_as(
-        home.path(),
-        "PermissionRequest",
-        PAYLOAD.as_bytes(),
-        Some("ag_1"),
-    );
-    assert_open(&out);
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    // These go to the daemon (here: one that never answers the handshake, so
+    // the 300 ms connect timeout fails them open).
+    let from_subagent = r#"{"hook_event_name":"PostToolUse","session_id":"s","agent_id":"a1"}"#;
+    let forwarded = [
+        ("PermissionRequest", PAYLOAD),
+        ("PreToolUse", PAYLOAD),
+        ("SubagentStart", PAYLOAD),
+        ("SubagentStop", PAYLOAD),
+        ("PostToolUse", from_subagent),
+    ];
+    for (n, (event, payload)) in forwarded.into_iter().enumerate() {
+        let (out, _) = run_hook_as(home.path(), event, payload.as_bytes(), Some("ag_1"));
+        assert_open(&out);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(accepted.load(Ordering::SeqCst), n + 1, "{event}");
+    }
 }
 
 #[test]

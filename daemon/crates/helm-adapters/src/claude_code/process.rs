@@ -150,8 +150,16 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
     // `acked` at the latest `result`; the difference is what that turn answered.
     let mut acked_at_result: u64 = 0;
     // The latest line of note was a `result` and every message sent had been
-    // consumed by then: the conversation is between turns.
-    let mut settled = false;
+    // consumed by then: no turn is under way.
+    let mut turn_settled = false;
+    // The conversation is between turns and no background task (e.g. a
+    // background subagent) runs: only then may stdin close and the process
+    // be left to exit (ADR-0003 findings 4b and 9c).
+    let settled =
+        |turn_settled: bool, mapper: &Mapper| turn_settled && mapper.background_tasks() == 0;
+    // `Finish` (or a one-shot run's first `result`) came while background
+    // tasks ran: stdin closes once they are done.
+    let mut finish_deferred = false;
 
     let tail: Tail = Arc::default();
     let tail_w = tail.clone();
@@ -191,41 +199,54 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                 kill_group(pgid);
                 break finish(&mut child, mapper.outcome(), (&tail, &stderr_task), &ctx.cancel, pgid, linger, cfg).await;
             }
-            msg = ctx.inbox.recv(), if input.is_some() => match msg {
+            msg = ctx.inbox.recv(), if input.is_some() && !finish_deferred => match msg {
                 Some(AdapterInput::Message(text)) => {
                     if let Some(tx) = &input {
                         let _ = tx.send(user_line(&text));
                         sent += 1;
-                        settled = false;
+                        turn_settled = false;
                     }
                 }
                 Some(AdapterInput::Finish) | None => {
-                    input = None;
-                    if settled {
-                        start_linger(&mut linger);
+                    if mapper.background_tasks() > 0 {
+                        finish_deferred = true;
+                    } else {
+                        input = None;
+                        if settled(turn_settled, &mapper) {
+                            start_linger(&mut linger);
+                        }
                     }
                 }
             },
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
                     let (results, replays) = (mapper.results(), mapper.replays());
+                    let background = mapper.background_tasks();
                     let mapped = mapper.map_line(&line);
                     if mapper.replays() > replays {
                         acked = (acked + (mapper.replays() - replays)).min(sent);
-                        settled = false;
+                        turn_settled = false;
                     }
                     let is_result = mapper.results() > results;
                     let mut answered = 0;
                     if is_result {
                         // No echo since the previous `result` (e.g. an error
                         // before the message was consumed): the turn answered
-                        // one message, as without replays.
+                        // one message, as without replays. With nothing
+                        // pending it answered none: a handback turn Claude
+                        // Code ran on its own (finding 9c).
                         if acked == acked_at_result && acked < sent {
                             acked += 1;
                         }
                         answered = u32::try_from(acked - acked_at_result).unwrap_or(u32::MAX);
                         acked_at_result = acked;
-                        settled = acked == sent;
+                        turn_settled = acked == sent;
+                    }
+                    if mapper.background_tasks() != background {
+                        ctx.sink.background_tasks(mapper.background_tasks()).await;
+                    }
+                    for n in mapper.take_task_notifications() {
+                        ctx.sink.task_notification(&n.task_id, &n.status, &n.summary).await;
                     }
                     for (kind, payload, usage) in mapped {
                         let emit = if kind == EventKind::TurnCompleted {
@@ -250,13 +271,17 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                             }
                         }
                     }
-                    if is_result && settled {
-                        if ctx.finish_after_first_result {
-                            input = None;
-                        }
-                        if input.is_none() {
-                            start_linger(&mut linger);
-                        }
+                    // A one-shot run ends after its first settled `result`,
+                    // or, if background tasks still run then, once they are done.
+                    if is_result && turn_settled && ctx.finish_after_first_result && input.is_some() {
+                        finish_deferred = true;
+                    }
+                    if finish_deferred && mapper.background_tasks() == 0 {
+                        finish_deferred = false;
+                        input = None;
+                    }
+                    if is_result && input.is_none() && settled(turn_settled, &mapper) {
+                        start_linger(&mut linger);
                     }
                 }
                 Ok(None) => {
@@ -265,7 +290,7 @@ pub(super) async fn run(cfg: &ClaudeCodeConfig, mut ctx: RunContext) -> Result<(
                     // consumed, or a consumed one without its `result`) the CLI died
                     // mid-conversation and an earlier turn's success must not be
                     // reported as the outcome.
-                    let expected = input.is_none() && settled;
+                    let expected = input.is_none() && settled(turn_settled, &mapper);
                     let outcome = if expected { mapper.outcome() } else { None };
                     // Once a result was seen, the exit wait is bounded either way.
                     let deadline = linger.or_else(|| {
