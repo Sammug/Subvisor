@@ -76,6 +76,13 @@ object AgentActions {
     fun stopLabel(s: AgentSummary): String =
         HelmBundle.message(if (stopKills(s)) "action.stop.kill" else "action.stop.soft")
 
+    /**
+     * The *Done* label key for a Helm-run session: while background subagents still run, the daemon defers the finish
+     * until they are done (spec §5.3), and the button says so.
+     */
+    fun doneLabelKey(s: AgentSummary): String =
+        if (s.runningSubagentsOrZero > 0) "action.done.whenSubagentsFinish" else "action.done"
+
     /** `WORKTREE_ERROR` with `data.changedFiles`: the worktree is dirty, offer `force`. Null for any other error. */
     fun changedFiles(e: RpcException): List<String>? {
         if (e.code != WORKTREE_ERROR) return null
@@ -119,7 +126,8 @@ object AgentActions {
 
     private val HELM_STOPPABLE = setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Idle)
     private val SUBAGENT_RUNNING = setOf(AgentState.Running, AgentState.AwaitingApproval)
-    private val TERMINAL_STOPPABLE = setOf(AgentState.Running, AgentState.AwaitingApproval)
+    /** In a turn: a held (paused) main thread too, whose held call Stop denies at once. */
+    private val TERMINAL_STOPPABLE = setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Paused)
 
     // Error codes (daemon/crates/helm-protocol/src/rpc.rs, `codes`).
     const val AGENT_NOT_FOUND = -32001

@@ -58,9 +58,10 @@ class AgentActionsTest {
             val expected = s in setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Idle)
             assertEquals("helm stop $s", expected, Action.Stop in AgentActions.available(helm(s)))
         }
-        // Stop: terminal in running|awaitingApproval (a soft stop through hooks: no pid needed).
+        // Stop: terminal in running|awaitingApproval|paused (a soft stop through hooks: no pid needed; a paused main
+        // thread, held by Pause All, has its held call denied).
         for (s in AgentState.entries) {
-            val expected = s in setOf(AgentState.Running, AgentState.AwaitingApproval)
+            val expected = s in setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Paused)
             assertEquals("term stop $s", expected, Action.Stop in AgentActions.available(term(s)))
             assertEquals("term stop $s without pid", expected, Action.Stop in AgentActions.available(term(s, hasPid = false)))
         }
@@ -92,6 +93,16 @@ class AgentActionsTest {
                 Action.RemoveWorktree in AgentActions.available(agent(AgentOrigin.Terminal, s, true, "/w")),
             )
         }
+    }
+
+    /** Spec §5.3, ruling R18: while background subagents run, *Done* says the finish waits for them. */
+    @Test
+    fun done_label_while_subagents_run() {
+        fun label(a: AgentSummary) = dev.helm.jetbrains.HelmBundle.message(AgentActions.doneLabelKey(a))
+        assertEquals("Done", label(helm(AgentState.Idle)))
+        assertEquals("Done", label(helm(AgentState.Idle).copy(runningSubagents = 0)))
+        assertEquals("Done when subagents finish", label(helm(AgentState.Idle).copy(runningSubagents = 2)))
+        assertTrue(Action.Done in AgentActions.available(helm(AgentState.Idle).copy(runningSubagents = 2)))
     }
 
     @Test
@@ -180,6 +191,8 @@ class AgentActionsTest {
         assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Idle), running, paused))
         assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Idle), pausing))
         assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Paused)))
+        // A held main thread with no live subagents: Resume All, and Stop too (the daemon denies the held call).
+        assertTrue(Action.Stop in AgentActions.available(session(AgentState.Paused), listOf(done)))
         assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Running, pausing = true)))
         // Nothing left to pause.
         assertEquals(emptySet<Action>(), acts(session(AgentState.Idle), done))

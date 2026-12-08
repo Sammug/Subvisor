@@ -34,7 +34,12 @@ import javax.swing.text.html.InlineView
  * *Open in Editor*. Rendering uses the platform's bundled `org.intellij.markdown` library; if it can't be loaded (an
  * IDE that doesn't expose it), the text is shown as monospace plain text. EDT only.
  */
-internal class ResultView(private val project: Project? = null, private val description: () -> String = { "" }) : JPanel(BorderLayout()), Disposable {
+internal class ResultView(
+    private val project: Project? = null,
+    private val description: () -> String = { "" },
+    // A lambda, not `MarkdownHtml::render`: MarkdownHtml is loaded at the first render, not with this view.
+    private val renderMarkdown: (String) -> String? = { MarkdownHtml.render(it) },
+) : JPanel(BorderLayout()), Disposable {
     private var text = ""
 
     private val html = JEditorPane().apply {
@@ -68,7 +73,12 @@ internal class ResultView(private val project: Project? = null, private val desc
     /** Shows [text], replacing what was shown. */
     fun show(text: String) {
         this.text = text
-        val rendered = MarkdownHtml.render(text)
+        // Linking MarkdownHtml (verifying it loads the library's classes) throws here, outside `render`'s own catch.
+        val rendered = try {
+            renderMarkdown(text)
+        } catch (_: LinkageError) {
+            null
+        }
         if (rendered != null) {
             html.text = "<html><body style=\"font-family:${UIUtil.getLabelFont().family};font-size:${UIUtil.getLabelFont().size}pt\">$rendered</body></html>"
             html.caretPosition = 0

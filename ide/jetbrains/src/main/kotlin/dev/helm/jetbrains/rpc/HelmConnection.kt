@@ -426,6 +426,7 @@ class HelmConnection internal constructor(
 
     private fun updateAgent(ev: Event, s: Sync) {
         val known = _agents.value[ev.agentId]
+        val before = known?.state
         var a = known ?: placeholder(ev).also {
             incomplete += ev.agentId
             s.refreshAgents.trySend(Unit)
@@ -458,7 +459,7 @@ class HelmConnection internal constructor(
             else -> {}
         }
         // Tool counts, the current tool and pause flags are not in the events: take them from agents.list.
-        if (refreshesAgentList(ev.kind, a.kind == AgentKind.Subagent)) {
+        if (refreshesAgentList(ev.kind, a.kind == AgentKind.Subagent) || pauseChanged(ev.kind, before, a.state)) {
             s.refreshAgents.trySend(Unit)
         }
         a = a.copy(lastActivity = ev.ts, pendingApprovals = pendingFor(ev.agentId))
@@ -632,3 +633,10 @@ private val SUBAGENT_REFRESH_KINDS = setOf(
  */
 internal fun refreshesAgentList(kind: EventKind, subagent: Boolean): Boolean =
     kind in LIVE_REFRESH_KINDS || subagent && kind in SUBAGENT_REFRESH_KINDS
+
+/**
+ * Whether a `state` event moved an agent (a session too) into or out of `paused`: its `pausing` flag and
+ * `pauseDeadline` change with it, and they come from agents.list (e.g. Pause All holding a session's main thread).
+ */
+internal fun pauseChanged(kind: EventKind, before: AgentState?, after: AgentState): Boolean =
+    kind == EventKind.State && before != after && (before == AgentState.Paused || after == AgentState.Paused)

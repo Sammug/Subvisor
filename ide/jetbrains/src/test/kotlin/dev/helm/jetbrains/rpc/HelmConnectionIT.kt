@@ -226,8 +226,10 @@ class HelmConnectionIT {
         val client = daemon.client(scope, approvals = true)
         try {
             val session = "f7901dce-a524-496b-a302-4071fb8a77b9"
+            // From the current hooks template, which passes its version (an M1-era one shows no subagents).
             fun hook(event: String, extra: JsonObjectBuilder.() -> Unit = {}) = HookReportParams(
                 event = event,
+                hooksTemplate = 2,
                 payload = buildJsonObject {
                     put("session_id", session)
                     put("cwd", tmp.root.path)

@@ -155,6 +155,19 @@ class AgentTreeTest {
         assertEquals("Opus · paused · 3 tools", subagentDetailText(sub("a", AgentState.Paused), now))
     }
 
+    /** A finished subagent's elapsed time stops at its last activity, in the row, the detail header and the card. */
+    @Test
+    fun finished_subagent_elapsed_stops_at_last_activity() {
+        val done = sub("a", AgentState.Completed).copy(lastActivity = "2026-12-08T09:58:00Z")
+        val later = Instant.parse("2026-12-08T11:00:00Z")
+        assertEquals("2m", elapsedText(done, later))
+        assertEquals("Opus · 2m · 3 tools", subagentDetailText(done, later))
+        assertEquals("3 tool calls · 2m", subagentHeaderLines(done, later)[2])
+        assertEquals("Opus · 2m · 3 tools", dev.helm.jetbrains.board.cardText(done, null, null, later).status)
+        // A running one counts on.
+        assertEquals("1h", elapsedText(sub("a"), later))
+    }
+
     @Test
     fun session_summary_text() {
         fun node(state: AgentState, vararg kids: AgentSummary) = AgentNode(agent("s1", state), kids.map { AgentNode(it, emptyList()) })

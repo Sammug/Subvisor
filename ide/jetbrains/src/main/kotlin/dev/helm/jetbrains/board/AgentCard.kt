@@ -10,10 +10,10 @@ import dev.helm.jetbrains.daemon.TERMINAL_STATES
 import dev.helm.jetbrains.toolwindow.AgentActions
 import dev.helm.jetbrains.toolwindow.AgentActions.Action
 import dev.helm.jetbrains.toolwindow.displayTitle
+import dev.helm.jetbrains.toolwindow.elapsedText
 import dev.helm.jetbrains.toolwindow.hasResult
 import dev.helm.jetbrains.toolwindow.isPausing
 import dev.helm.jetbrains.toolwindow.pauseLeft
-import dev.helm.jetbrains.toolwindow.relativeTime
 import dev.helm.jetbrains.toolwindow.stateIcon
 import dev.helm.jetbrains.toolwindow.toolCallsOrZero
 import dev.helm.protocol.AgentState
@@ -21,7 +21,6 @@ import dev.helm.protocol.AgentSummary
 import java.awt.BorderLayout
 import java.awt.FlowLayout
 import java.time.Instant
-import java.time.format.DateTimeParseException
 import javax.swing.BorderFactory
 import javax.swing.BoxLayout
 import javax.swing.JButton
@@ -63,7 +62,7 @@ internal fun cardText(a: AgentSummary, parentTitle: String?, resultLine: String?
             val tools = a.toolCallsOrZero
             listOfNotNull(
                 a.model?.takeIf { it.isNotBlank() },
-                elapsed(a, if (finished) instantOrNull(a.lastActivity) ?: now else now),
+                elapsedText(a, now),
                 HelmBundle.message(if (tools == 1L) "subagent.tools.one" else "subagent.tools.many", tools.toString()),
             ).joinToString(" · ")
         }
@@ -82,14 +81,6 @@ internal fun cardText(a: AgentSummary, parentTitle: String?, resultLine: String?
         activity,
         a.pendingApprovals.takeIf { it > 0 }?.let { HelmBundle.message("board.card.approvals", it.toString()) },
     )
-}
-
-private fun elapsed(a: AgentSummary, until: Instant): String? = a.startedAt?.let { relativeTime(it, until) }?.ifEmpty { null }
-
-private fun instantOrNull(ts: String): Instant? = try {
-    Instant.parse(ts)
-} catch (_: DateTimeParseException) {
-    null
 }
 
 /**

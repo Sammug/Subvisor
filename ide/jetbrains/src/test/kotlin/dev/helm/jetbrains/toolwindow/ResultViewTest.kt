@@ -13,6 +13,16 @@ class ResultViewTest : BasePlatformTestCase() {
         assertEquals("## Findings\n\n- one\n- two", CopyPasteManager.getInstance().getContents<String>(DataFlavor.stringFlavor))
     }
 
+    /** Without the markdown library, loading the renderer fails where it is called: the text is shown plain. */
+    fun testMissingMarkdownLibraryShowsPlainText() {
+        val view = ResultView(renderMarkdown = { throw NoClassDefFoundError("org/intellij/markdown/parser/MarkdownParser") })
+            .also { Disposer.register(testRootDisposable, it) }
+        view.show("## Findings")
+        assertFalse(view.showsHtml)
+        view.copy()
+        assertEquals("## Findings", CopyPasteManager.getInstance().getContents<String>(DataFlavor.stringFlavor))
+    }
+
     fun testOpenInEditorFileIsReadOnlyMd() {
         val file = resultFile("Find the callers", "# Result")
         assertEquals("Find the callers.md", file.name)

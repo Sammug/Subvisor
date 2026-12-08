@@ -63,10 +63,10 @@
             <action id="Helm.Pause" class="dev.helm.jetbrains.toolwindow.PauseAgentAction" icon="AllIcons.Actions.Pause"/>
             <action id="Helm.Resume" class="dev.helm.jetbrains.toolwindow.ResumeAgentAction" icon="AllIcons.Actions.Resume"/>
             <action id="Helm.StopAgent" class="dev.helm.jetbrains.toolwindow.StopAgentAction" icon="AllIcons.Actions.Suspend"/>
-            <action id="Helm.ViewResult" class="dev.helm.jetbrains.toolwindow.ViewResultAction"/>
+            <action id="Helm.ViewResult" class="dev.helm.jetbrains.toolwindow.ViewResultAction" icon="AllIcons.Actions.Preview"/>
             <separator/>
-            <action id="Helm.PauseAll" class="dev.helm.jetbrains.toolwindow.PauseAllAction"/>
-            <action id="Helm.ResumeAll" class="dev.helm.jetbrains.toolwindow.ResumeAllAction"/>
+            <action id="Helm.PauseAll" class="dev.helm.jetbrains.toolwindow.PauseAllAction" icon="AllIcons.Actions.Pause"/>
+            <action id="Helm.ResumeAll" class="dev.helm.jetbrains.toolwindow.ResumeAllAction" icon="AllIcons.Actions.Execute"/>
             <separator/>
             <action id="Helm.OpenBoard" class="dev.helm.jetbrains.toolwindow.OpenBoardAction" icon="AllIcons.Actions.GroupByModule"/>
         </group>

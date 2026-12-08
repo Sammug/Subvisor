@@ -339,6 +339,11 @@ internal class AgentDetailPanel(
             text = AgentActions.stopLabel(a)
             toolTipText = HelmBundle.message(if (AgentActions.stopKills(a)) "action.stop.kill.tooltip" else "action.stop.soft.tooltip")
         }
+        buttons.getValue(Action.Done).apply {
+            val key = AgentActions.doneLabelKey(a)
+            text = HelmBundle.message(key)
+            toolTipText = HelmBundle.message("$key.tooltip")
+        }
         val canSend = connected && Action.Send in available
         message.isEnabled = canSend
         sendButton.isEnabled = canSend && a.agentId !in busy
@@ -424,7 +429,7 @@ internal class AgentDetailPanel(
 
     private fun done() {
         val a = summary ?: return
-        perform(a, "action.done", { connection.call<AgentIdParams, AgentStateResult>("agent.finish", AgentIdParams(a.agentId)) }) {}
+        perform(a, AgentActions.doneLabelKey(a), { connection.call<AgentIdParams, AgentStateResult>("agent.finish", AgentIdParams(a.agentId)) }) {}
     }
 
     private fun endSession() {

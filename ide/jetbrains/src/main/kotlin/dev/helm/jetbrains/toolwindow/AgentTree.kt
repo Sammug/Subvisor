@@ -70,13 +70,22 @@ fun pauseLeft(a: AgentSummary, now: Instant): String? {
 }
 
 /**
+ * How long the agent has run: from `startedAt` to [now], or to its last activity once it has finished (the tree row,
+ * the detail header and the board card agree). Null without a start.
+ */
+fun elapsedText(a: AgentSummary, now: Instant): String? {
+    val until = if (a.state in TERMINAL_STATES) instantOrNull(a.lastActivity) ?: now else now
+    return a.startedAt?.let { relativeTime(it, until) }?.ifEmpty { null }
+}
+
+/**
  * The subagent detail header, one line each: the description; `{subagentType} · {model}` (either may be missing);
  * `{n} tool calls · {elapsed since it started}`; and `Pausing…` / `Paused · {m}m left` when relevant.
  */
 fun subagentHeaderLines(a: AgentSummary, now: Instant): List<String> {
     val tools = a.toolCallsOrZero
     val toolText = HelmBundle.message(if (tools == 1L) "detail.subagent.toolCalls.one" else "detail.subagent.toolCalls.many", tools.toString())
-    val elapsed = a.startedAt?.let { relativeTime(it, now) }?.ifEmpty { null }
+    val elapsed = elapsedText(a, now)
     val paused = if (a.isPausing) HelmBundle.message("subagent.pausing") else pauseLeft(a, now)
     return listOfNotNull(
         displayTitle(a),
@@ -103,7 +112,7 @@ fun subagentDetailText(a: AgentSummary, now: Instant): String {
     val activity = when {
         a.isPausing -> rowStateText(a, now)
         a.state == AgentState.Paused -> pauseLeft(a, now) ?: a.state.value
-        else -> a.currentTool?.takeIf { it.isNotBlank() } ?: a.startedAt?.let { relativeTime(it, now) }?.ifEmpty { null }
+        else -> a.currentTool?.takeIf { it.isNotBlank() } ?: elapsedText(a, now)
     }
     val tools = a.toolCallsOrZero
     return listOfNotNull(

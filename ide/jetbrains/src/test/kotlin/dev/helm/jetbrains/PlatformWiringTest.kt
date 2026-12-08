@@ -62,4 +62,15 @@ class PlatformWiringTest : BasePlatformTestCase() {
             assertTrue(id, group.getChildren(am).any { it === action })
         }
     }
+
+    /** A toolbar button without an icon renders blank. */
+    fun testEveryAgentTreeActionHasAnIcon() {
+        val am = ActionManager.getInstance()
+        val group = am.getAction("Helm.AgentTree") as DefaultActionGroup
+        val actions = group.getChildren(am).filter { it !is com.intellij.openapi.actionSystem.Separator }
+        assertEquals(7, actions.size)
+        for (action in actions) {
+            assertNotNull(am.getId(action), action.templatePresentation.icon)
+        }
+    }
 }

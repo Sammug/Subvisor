@@ -86,11 +86,11 @@ class TestDaemon(private val tmp: TemporaryFolder) {
     }
 
     /**
-     * Runs `helm hook PermissionRequest` for [agentId] with [toolName]/[toolInputJson], as Claude Code would. The hook
+     * Runs `helm hook PermissionRequest --template 2` (as the current hooks template does) for [agentId] with [toolName]/[toolInputJson], as Claude Code would. The hook
      * waits for an answer and prints the decision JSON on stdout.
      */
     fun permissionRequest(agentId: String, toolName: String, toolInputJson: String): Process {
-        val hook = ProcessBuilder(helm.path, "hook", "PermissionRequest")
+        val hook = ProcessBuilder(helm.path, "hook", "PermissionRequest", "--template", "2")
             .apply {
                 environment()["HELM_HOME"] = home.path
                 environment()["HELM_AGENT_ID"] = agentId

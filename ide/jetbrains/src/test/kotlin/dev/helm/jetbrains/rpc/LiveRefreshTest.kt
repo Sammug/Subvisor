@@ -1,5 +1,6 @@
 package dev.helm.jetbrains.rpc
 
+import dev.helm.protocol.AgentState
 import dev.helm.protocol.EventKind
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -18,5 +19,19 @@ class LiveRefreshTest {
         assertEquals(true, refreshesAgentList(EventKind.State, subagent = true))
         assertEquals(false, refreshesAgentList(EventKind.State, subagent = false))
         assertEquals(false, refreshesAgentList(EventKind.ToolCallApproved, subagent = true))
+    }
+
+    /**
+     * A session's `state` event into or out of `paused` refreshes the list: its `pausing` flag and `pauseDeadline`
+     * change with it (Pause All holding the main thread), or the row stays on "Pausing…".
+     */
+    @Test
+    fun session_state_to_or_from_paused_refreshes_the_list() {
+        assertEquals(true, pauseChanged(EventKind.State, AgentState.Running, AgentState.Paused))
+        assertEquals(true, pauseChanged(EventKind.State, AgentState.Paused, AgentState.Running))
+        assertEquals(false, pauseChanged(EventKind.State, AgentState.Running, AgentState.Idle))
+        assertEquals(false, pauseChanged(EventKind.State, AgentState.Paused, AgentState.Paused))
+        assertEquals(false, pauseChanged(EventKind.ToolCallRequested, AgentState.Running, AgentState.Paused))
+        assertEquals(true, pauseChanged(EventKind.State, null, AgentState.Paused))
     }
 }
