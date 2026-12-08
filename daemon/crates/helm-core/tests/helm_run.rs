@@ -360,16 +360,24 @@ async fn hooks_of_unknown_helm_agent_are_ignored() {
 }
 
 /// A stream `task_notification` with a status other than `completed` fails
-/// its subagent (finding 9c; spec §5.3 Failed row).
+/// its subagent (finding 9c; spec §5.3 Failed row) with `subagent.result
+/// {status: "failed"}` (ruling R12); another status is kept in the text.
 #[tokio::test]
 async fn failed_task_notification_fails_subagent() {
+    notification_fails_subagent("failed", "done A").await;
+    notification_fails_subagent("killed", "killed: done A").await;
+}
+
+async fn notification_fails_subagent(status: &str, text: &str) {
     let fixture = std::fs::read_to_string(adapter_fixtures().join("background_subagent.jsonl"))
         .unwrap()
         .replace(
             r#""task_id":"afd34d4195ba58e55","run_id":"0mxeqshce-9e7b71d8","tool_use_id":"toolu_01Y1JXbRN5TrqSZAiW6imgqF","status":"completed""#,
-            r#""task_id":"afd34d4195ba58e55","run_id":"0mxeqshce-9e7b71d8","tool_use_id":"toolu_01Y1JXbRN5TrqSZAiW6imgqF","status":"failed""#,
+            &format!(
+                r#""task_id":"afd34d4195ba58e55","run_id":"0mxeqshce-9e7b71d8","tool_use_id":"toolu_01Y1JXbRN5TrqSZAiW6imgqF","status":"{status}""#
+            ),
         );
-    assert!(fixture.contains(r#""status":"failed""#));
+    assert!(fixture.contains(&format!(r#""status":"{status}""#)));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("failed.jsonl");
     std::fs::write(&path, fixture).unwrap();
@@ -391,7 +399,7 @@ async fn failed_task_notification_fails_subagent() {
     })
     .await;
     let r = sup.result(SUB).await.unwrap();
-    assert_eq!((r.status.as_str(), r.text.as_str()), ("failed", "done A"));
+    assert_eq!((r.status.as_str(), r.text.as_str()), ("failed", text));
     // The session itself is fine.
     wait_for("the handback turn", async || {
         count(&bus, &id, EventKind::TurnCompleted).await == 2

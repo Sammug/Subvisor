@@ -727,10 +727,12 @@ impl Supervisor {
         }
     }
 
-    /// A Helm-run agent's stream reports background task `task_id` ended
-    /// with `status` (finding 9c): like a handback turn's prompt (see
-    /// [`Supervisor::subagent_handback`]), a status other than `completed`
-    /// fails the subagent, with `summary` as its result.
+    /// A Helm-run agent's stream reports background subagent `task_id`
+    /// ended with `status` (finding 9c). A status other than `completed`
+    /// fails the subagent (ruling R12): `subagent.result {status: "failed"}`
+    /// with `summary` as its text, prefixed with the reported status unless
+    /// that is `failed` itself. `completed` needs nothing: `SubagentStop`
+    /// records it.
     pub(crate) async fn helm_task_notification(
         &self,
         session_agent_id: &str,
@@ -738,13 +740,21 @@ impl Supervisor {
         status: &str,
         summary: &str,
     ) {
+        if status == COMPLETED {
+            return;
+        }
         let Some(agent_id) = subagent_id(task_id) else {
             return;
         };
+        let text = if status == FAILED {
+            summary.to_string()
+        } else {
+            format!("{status}: {summary}")
+        };
         let h = Handback {
             agent_id,
-            status: status.to_string(),
-            text: summary.to_string(),
+            status: FAILED.to_string(),
+            text,
         };
         self.subagent_handback(session_agent_id, &h).await;
     }
