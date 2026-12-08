@@ -12,7 +12,9 @@
 //! matching `PostToolUse`/`PermissionDenied`, by `Stop`, or by the hook's
 //! connection dropping. A terminal session's `Stop` delivers its queued
 //! messages and its `PreToolUse` carries a soft stop (see [`crate::terminal`]);
-//! both answer at once.
+//! both answer at once. Hooks fired inside a subagent (`agent_id` set),
+//! `SubagentStart` and `SubagentStop` drive that subagent as an agent of its
+//! own (see [`crate::subagents`]).
 //!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
@@ -30,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RequestCtx;
 use crate::approvals::{ApprovalOutcome, NewApproval, Registration, WaitPolicy};
+use crate::subagents::subagent_id;
 use crate::supervisor::{
     ApprovalGate, Supervisor, TERMINAL_AGENT_PREFIX, TerminalInfo, ToolUse, valid_session_id,
 };
@@ -191,6 +194,24 @@ async fn terminal_hook(
             && str_field(payload, "source").is_none_or(|s| s == "startup" || s == "resume"),
     };
     let agent_id = sup.terminal_session(session_id, info).await?;
+    // A hook fired inside a subagent carries its `agent_id` (ADR-0003 #9);
+    // one that is not a valid id is treated as the main thread's.
+    if let Some(claude_id) = str_field(payload, "agent_id").filter(|id| subagent_id(id).is_some()) {
+        match p.event.as_str() {
+            "SubagentStart" => {
+                sup.subagent_start(&agent_id, payload).await;
+                return None;
+            }
+            "SubagentStop" => {
+                sup.subagent_stop(&agent_id, payload).await;
+                return None;
+            }
+            "PreToolUse" | "PostToolUse" | "PermissionDenied" => {
+                return subagent_tool_hook(&sup, &agent_id, claude_id, &p.event, payload).await;
+            }
+            _ => {}
+        }
+    }
     match p.event.as_str() {
         "UserPromptSubmit" => {
             let prompt = str_field(payload, "prompt").unwrap_or_default();
@@ -208,10 +229,14 @@ async fn terminal_hook(
                     .await;
                 return Some(crate::terminal::soft_stop_output());
             }
+            sup.agent_call(&agent_id, None, &tool);
         }
         "PostToolUse" => {
             let tool = tool_use(payload)?;
             sup.terminal_tool_settled(&agent_id, &tool);
+            if let Some(response) = payload.get("tool_response") {
+                sup.agent_call_returned(&agent_id, &tool, response);
+            }
             sup.terminal_activity(&agent_id).await;
             let result = ToolResultPayload {
                 call_id: tool.id.unwrap_or_default(),
@@ -225,6 +250,7 @@ async fn terminal_hook(
         "PermissionDenied" => {
             let tool = tool_use(payload)?;
             sup.terminal_tool_settled(&agent_id, &tool);
+            sup.agent_call_returned(&agent_id, &tool, &Value::Null);
             sup.terminal_activity(&agent_id).await;
             sup.terminal_event(&agent_id, EventKind::ToolCallDenied, tool_call(&tool))
                 .await;
@@ -241,6 +267,60 @@ async fn terminal_hook(
             sup.terminal_end(&agent_id, reason).await;
         }
         _ => {}
+    }
+    None
+}
+
+/// A tool hook fired inside subagent `claude_id` of terminal session
+/// `session`: logged on the subagent (registered first if Helm never saw it
+/// start). The session sees it as activity, correlates its permission
+/// requests and soft stop with it as before, and an Agent/Task call made by
+/// the subagent is pending like the session's own.
+async fn subagent_tool_hook(
+    sup: &Supervisor,
+    session: &str,
+    claude_id: &str,
+    event: &str,
+    payload: &Value,
+) -> Option<Value> {
+    let tool = tool_use(payload)?;
+    let sub_id = sup.subagent_seen(session, payload).await?;
+    match event {
+        "PreToolUse" => {
+            let stopping = sup.terminal_pre_tool(session, tool.clone());
+            sup.terminal_activity(session).await;
+            sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
+                .await;
+            if stopping {
+                sup.subagent_tool(session, &sub_id, EventKind::ToolCallDenied, &tool, None)
+                    .await;
+                return Some(crate::terminal::soft_stop_output());
+            }
+            sup.agent_call(session, Some(claude_id), &tool);
+        }
+        "PostToolUse" => {
+            sup.terminal_tool_settled(session, &tool);
+            let response = payload.get("tool_response");
+            if let Some(response) = response {
+                sup.agent_call_returned(session, &tool, response);
+            }
+            sup.terminal_activity(session).await;
+            sup.subagent_tool(
+                session,
+                &sub_id,
+                EventKind::ToolCallCompleted,
+                &tool,
+                response,
+            )
+            .await;
+        }
+        _ => {
+            sup.terminal_tool_settled(session, &tool);
+            sup.agent_call_returned(session, &tool, &Value::Null);
+            sup.terminal_activity(session).await;
+            sup.subagent_tool(session, &sub_id, EventKind::ToolCallDenied, &tool, None)
+                .await;
+        }
     }
     None
 }
@@ -290,7 +370,7 @@ async fn terminal_permission(
     }
 }
 
-fn tool_call(tool: &ToolUse) -> Value {
+pub(crate) fn tool_call(tool: &ToolUse) -> Value {
     to_value(&ToolCallPayload {
         call_id: tool.id.clone().unwrap_or_default(),
         tool: tool.name.clone(),
@@ -301,7 +381,7 @@ fn tool_call(tool: &ToolUse) -> Value {
 
 /// `tool_response` as text (JSON unless it is a string), redacted before it
 /// is cut to 2048 chars so no secret is split past the redactor.
-fn tool_output(response: Option<&Value>) -> String {
+pub(crate) fn tool_output(response: Option<&Value>) -> String {
     let mut v = response.cloned().unwrap_or(Value::Null);
     crate::redact::redact(&mut v);
     let text = match v {

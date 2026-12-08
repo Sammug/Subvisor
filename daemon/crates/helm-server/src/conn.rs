@@ -475,6 +475,17 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
             let agent_state = state.supervisor.stop(&p.agent_id).await.map_err(sup_err)?;
             to_result(&AgentStateResult { state: agent_state })
         }
+        // Subagents only: their result, once they have one.
+        methods::AGENT_RESULT => {
+            let p: AgentIdParams = parse_params(req.params)?;
+            to_result(
+                &state
+                    .supervisor
+                    .result(&p.agent_id)
+                    .await
+                    .map_err(sup_err)?,
+            )
+        }
         methods::WORKTREE_REMOVE => {
             let p: WorktreeRemoveParams = parse_params(req.params)?;
             state

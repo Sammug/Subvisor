@@ -44,6 +44,7 @@ use uuid::Uuid;
 use crate::approvals::{ApprovalBroker, NewApproval, RegisteredApproval, WaitPolicy};
 use crate::bus::EventBus;
 use crate::fsm::can_transition;
+use crate::subagents::SubagentRegistry;
 
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// How long [`Supervisor::finish`] waits for the agent to reach its terminal state.
@@ -57,7 +58,7 @@ const TITLE_CHARS: usize = 80;
 /// A terminal session's agent id is this plus its Claude Code session id.
 pub const TERMINAL_AGENT_PREFIX: &str = "term_";
 /// Terminal sessions are Claude Code sessions.
-const TERMINAL_PROVIDER: &str = "claude-code";
+pub(crate) const TERMINAL_PROVIDER: &str = "claude-code";
 /// `settings` key of [`Settings::terminal_approval_timeout_secs`].
 const TERMINAL_TIMEOUT_KEY: &str = "terminalApprovalTimeoutSecs";
 /// How long a terminal session's permission request waits for the IDE by default.
@@ -74,6 +75,9 @@ pub struct SupervisorConfig {
     pub idle_timeout: Duration,
     /// End session waits this long after SIGINT before SIGTERM, and again after SIGTERM.
     pub end_session_grace: Duration,
+    /// Claude Code's projects directory (`~/.claude/projects`): a subagent's
+    /// `.meta.json` is read only from inside it.
+    pub claude_projects_dir: PathBuf,
 }
 
 impl Default for SupervisorConfig {
@@ -82,6 +86,9 @@ impl Default for SupervisorConfig {
             plugin_dir: None,
             idle_timeout: IDLE_TIMEOUT,
             end_session_grace: END_SESSION_GRACE,
+            claude_projects_dir: dirs::home_dir()
+                .map(|h| h.join(".claude").join("projects"))
+                .unwrap_or_default(),
         }
     }
 }
@@ -447,7 +454,7 @@ fn valid_model(m: &str) -> bool {
 }
 
 /// The first prompt, redacted like every event payload, cut to 80 chars.
-fn title_of(prompt: &str) -> String {
+pub(crate) fn title_of(prompt: &str) -> String {
     let mut v = Value::String(prompt.to_string());
     crate::redact::redact(&mut v);
     v.as_str()
@@ -468,13 +475,16 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
 }
 
 pub struct Supervisor {
-    bus: Arc<EventBus>,
+    pub(crate) bus: Arc<EventBus>,
     approvals: ApprovalBroker,
     adapters: HashMap<String, Arc<dyn Adapter>>,
     agents: Mutex<HashMap<String, AgentEntry>>,
     /// How long a kill waits for the adapter to stop before aborting it.
     kill_grace: Duration,
-    config: SupervisorConfig,
+    pub(crate) config: SupervisorConfig,
+    /// Subagents of terminal sessions (see [`crate::subagents`]). Never
+    /// locked while `agents` is held, nor the other way round.
+    pub(crate) subagents: Mutex<SubagentRegistry>,
     /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
     shutting_down: AtomicBool,
     /// Test hook: fail `dispatch` right after its worktree was created.
@@ -485,7 +495,7 @@ pub struct Supervisor {
     #[cfg(test)]
     dispatch_delay_ms: std::sync::atomic::AtomicU64,
     /// Held while a state change is decided and published (see module docs).
-    transitions: tokio::sync::Mutex<()>,
+    pub(crate) transitions: tokio::sync::Mutex<()>,
     /// Connected clients whose `session.hello` said `approvals: true`.
     approvals_capable_clients: Arc<AtomicUsize>,
     /// For timers spawned from `&self` methods.
@@ -581,6 +591,7 @@ impl Supervisor {
             agents: Mutex::new(HashMap::new()),
             kill_grace,
             config,
+            subagents: Mutex::new(SubagentRegistry::default()),
             shutting_down: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
             approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
@@ -734,6 +745,7 @@ impl Supervisor {
 
     /// A snapshot of every agent this daemon run knows, oldest first.
     pub fn list(&self) -> Vec<AgentSummary> {
+        let (subagents, running) = self.subagent_summaries();
         let agents = self.lock();
         let mut out: Vec<AgentSummary> = agents
             .iter()
@@ -768,10 +780,13 @@ impl Supervisor {
                 pausing: false,
                 pause_deadline: None,
                 result_available: false,
-                running_subagents: 0,
+                running_subagents: running.get(id).copied().unwrap_or(0),
             })
             .collect();
-        // Agent ids are UUIDv7, so id order is creation order.
+        drop(agents);
+        out.extend(subagents);
+        // Helm-run agent ids are UUIDv7, so id order is creation order;
+        // `sub_`/`term_` ids sort after them (clients order the tree).
         out.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
         out
     }
@@ -1693,6 +1708,13 @@ impl Supervisor {
             eprintln!("supervisor: failed to record terminal session {agent_id}: {e}");
         }
         Some(agent_id)
+    }
+
+    /// A terminal session's model and latest cwd, for its subagents.
+    pub(crate) fn session_model_cwd(&self, agent_id: &str) -> Option<(Option<String>, String)> {
+        self.lock()
+            .get(agent_id)
+            .map(|e| (e.model.clone(), e.cwd.clone()))
     }
 
     /// The `claude` pid last reported by a terminal session's hooks.

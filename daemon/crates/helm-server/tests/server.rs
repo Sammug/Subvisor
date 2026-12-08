@@ -840,3 +840,43 @@ async fn terminal_control_over_rpc() {
         "{r}"
     );
 }
+
+/// `agent.result` over RPC: a subagent's result once `SubagentStop` reported
+/// it, and the errors for a session and a subagent still running.
+#[tokio::test]
+async fn agent_result_over_rpc() {
+    let s = start(fake(10, None), 1024).await;
+    let mut c = Client::connect(s.port).await;
+    c.hello().await;
+    for (event, extra) in [
+        ("SubagentStart", json!({"agent_id": "r1"})),
+        ("SubagentStart", json!({"agent_id": "r2"})),
+        (
+            "SubagentStop",
+            json!({"agent_id": "r1", "last_assistant_message": "done r1"}),
+        ),
+    ] {
+        let r = c.call("hook.report", terminal_hook(event, extra)).await;
+        assert_eq!(r["result"], json!({}), "{r}");
+    }
+    let r = c.call("agent.result", json!({"agentId": "sub_r1"})).await;
+    assert_eq!(r["result"]["text"], "done r1", "{r}");
+    assert_eq!(r["result"]["status"], "completed", "{r}");
+    let r = c.call("agent.result", json!({"agentId": "sub_r2"})).await;
+    assert_eq!(r["error"]["code"], -32017, "{r}");
+    let r = c.call("agent.result", json!({"agentId": "term_s-2"})).await;
+    assert_eq!(r["error"]["code"], -32016, "{r}");
+    let r = c
+        .call("agent.result", json!({"agentId": "sub_nobody"}))
+        .await;
+    assert_eq!(r["error"]["code"], -32001, "{r}");
+
+    let r = c.call("agents.list", json!({})).await;
+    let agents = r["result"]["agents"].as_array().unwrap();
+    let sub = agents.iter().find(|a| a["agentId"] == "sub_r1").unwrap();
+    assert_eq!(sub["kind"], "subagent", "{r}");
+    assert_eq!(sub["parentAgentId"], "term_s-2", "{r}");
+    assert_eq!(sub["resultAvailable"], true, "{r}");
+    let session = agents.iter().find(|a| a["agentId"] == "term_s-2").unwrap();
+    assert_eq!(session["runningSubagents"], 1, "{r}");
+}

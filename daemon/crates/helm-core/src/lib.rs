@@ -7,6 +7,7 @@ pub mod fsm;
 pub mod hooks;
 pub mod ide_context;
 pub mod redact;
+pub mod subagents;
 pub mod supervisor;
 pub mod terminal;
 
