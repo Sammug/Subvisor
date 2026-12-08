@@ -68,6 +68,8 @@ const HOLD_CEILING: Duration = Duration::from_secs(3540);
 const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
 /// How often subagents are checked for staleness.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// How often the process table is scanned for unconnected sessions.
+const SCAN_EVERY: Duration = Duration::from_secs(10);
 /// `PreToolUse` calls a terminal session remembers, for matching a
 /// `PermissionRequest` to the call (and the subagent) it is about.
 const RECENT_PRE_TOOLS: usize = 16;
@@ -95,6 +97,9 @@ pub struct SupervisorConfig {
     pub stale_after: Duration,
     /// How often subagents are checked for [`SupervisorConfig::stale_after`].
     pub sweep_every: Duration,
+    /// How often `claude` processes that do not report are looked for, while
+    /// an approvals-capable client is connected (see [`crate::procscan`]).
+    pub scan_every: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -109,6 +114,7 @@ impl Default for SupervisorConfig {
             hold_ceiling: HOLD_CEILING,
             stale_after: STALE_AFTER,
             sweep_every: SWEEP_EVERY,
+            scan_every: SCAN_EVERY,
         }
     }
 }
@@ -536,6 +542,8 @@ pub struct Supervisor {
     pub(crate) sweep_stop: CancellationToken,
     /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
     shutting_down: AtomicBool,
+    /// The last process scan's result (see [`crate::procscan`]).
+    pub(crate) unconnected: Mutex<Vec<helm_protocol::UnconnectedSession>>,
     /// Test hook: fail `dispatch` right after its worktree was created.
     #[cfg(test)]
     fail_after_worktree: AtomicBool,
@@ -657,6 +665,7 @@ impl Supervisor {
             holds: HoldTable::default(),
             sweep_stop: CancellationToken::new(),
             shutting_down: AtomicBool::new(false),
+            unconnected: Mutex::new(Vec::new()),
             transitions: tokio::sync::Mutex::new(()),
             approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
             me: me.clone(),
@@ -668,6 +677,11 @@ impl Supervisor {
             dispatch_delay_ms: std::sync::atomic::AtomicU64::new(0),
         });
         crate::subagents::start_sweep(&sup);
+        crate::procscan::start_scan(
+            &sup,
+            sup.config.scan_every,
+            crate::procscan::system_scanner(),
+        );
         sup
     }
 
@@ -1939,6 +1953,15 @@ impl Supervisor {
             e.last_hook
                 .map_or(e.last_activity, |h| h.max(e.last_activity))
         })
+    }
+
+    /// The pids of live terminal sessions' `claude` processes.
+    pub(crate) fn reporting_terminal_pids(&self) -> std::collections::HashSet<u32> {
+        self.lock()
+            .values()
+            .filter(|e| e.origin == AgentOrigin::Terminal && !e.state.is_terminal())
+            .filter_map(|e| e.pid)
+            .collect()
     }
 
     /// The `claude` pid last reported by a terminal session's hooks.

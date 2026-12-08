@@ -7,6 +7,7 @@ pub mod fsm;
 mod holds;
 pub mod hooks;
 pub mod ide_context;
+mod procscan;
 pub mod redact;
 pub mod subagents;
 pub mod supervisor;

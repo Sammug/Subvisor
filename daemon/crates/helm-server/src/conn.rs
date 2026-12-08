@@ -504,6 +504,7 @@ async fn call(state: &AppState, req: RpcRequest, ctx: RequestCtx) -> Result<Valu
                     .map_err(sup_err)?,
             )
         }
+        methods::SESSIONS_UNCONNECTED => to_result(&state.supervisor.unconnected_sessions()),
         methods::WORKTREE_REMOVE => {
             let p: WorktreeRemoveParams = parse_params(req.params)?;
             state
