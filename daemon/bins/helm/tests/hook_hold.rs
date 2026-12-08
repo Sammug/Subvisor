@@ -221,3 +221,98 @@ fn no_daemon_exits_fast() {
     assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
     assert!(dt < Duration::from_millis(500), "took {dt:?}");
 }
+
+/// Wall time of `helm hook <event>` for a Helm-run agent's main-thread
+/// `PreToolUse` payload, `n` runs, sorted.
+fn time_hook_runs(home: &Path, event: &str, agent: &str, n: usize) -> Vec<Duration> {
+    let call = json!({
+        "session_id": SID,
+        "transcript_path": "/home/dev/.claude/projects/x/s.jsonl",
+        "cwd": "/home/dev/app",
+        "hook_event_name": event,
+        "tool_name": "Bash",
+        "tool_input": {"command": "ls"},
+        "tool_use_id": "tu_1",
+    })
+    .to_string();
+    let mut times: Vec<Duration> = (0..n)
+        .map(|_| {
+            let started = Instant::now();
+            let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
+                .args(["hook", event])
+                .env("HELM_HOME", home)
+                .env("HELM_AGENT_ID", agent)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(call.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let dt = started.elapsed();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
+            dt
+        })
+        .collect();
+    times.sort();
+    times
+}
+
+/// R10 (spec §5.2 speed budget): a Helm-run agent's `PreToolUse` now makes a
+/// daemon round-trip on every tool call; p95 must stay under 50 ms. A
+/// measurement, not a test of the normal suite (timings flake under load):
+/// `cargo test -p helm --test hook_hold -- --ignored --nocapture pre_tool_use_latency`,
+/// ideally with `--release`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement: run on demand with --ignored --nocapture"]
+async fn helm_run_pre_tool_use_latency() {
+    const RUNS: usize = 50;
+    let home = tempfile::tempdir().unwrap();
+    let _daemon = spawn_helmd(home.path());
+    let c = Client::connect_discovered(home.path()).await.unwrap();
+    // A live Helm-run agent (the endless fake adapter) to report for.
+    let dispatched: Value = c
+        .request(
+            methods::TASK_DISPATCH,
+            json!({
+                "prompt": "latency",
+                "provider": "fake",
+                "cwd": std::env::temp_dir().to_string_lossy(),
+                "finishAfterFirstResult": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let agent = dispatched["agentId"].as_str().unwrap().to_string();
+    let home_path = home.path().to_path_buf();
+    let (forwarded, local) = tokio::task::spawn_blocking(move || {
+        // Warm-up (page cache, first connection).
+        time_hook_runs(&home_path, "PreToolUse", &agent, 5);
+        (
+            time_hook_runs(&home_path, "PreToolUse", &agent, RUNS),
+            // Not forwarded: process start-up and stdin only.
+            time_hook_runs(&home_path, "Stop", &agent, RUNS),
+        )
+    })
+    .await
+    .unwrap();
+    let pct = |t: &[Duration], p: usize| t[(t.len() * p / 100).min(t.len() - 1)];
+    for (what, t) in [
+        ("PreToolUse (forwarded)", &forwarded),
+        ("Stop (local)", &local),
+    ] {
+        println!(
+            "{what}: n={} p50={:?} p95={:?} max={:?}",
+            t.len(),
+            pct(t, 50),
+            pct(t, 95),
+            t[t.len() - 1]
+        );
+    }
+}
