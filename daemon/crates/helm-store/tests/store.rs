@@ -173,3 +173,55 @@ async fn settings_get_and_set() {
         Some("x")
     );
 }
+
+fn pause_draft(agent: &str, kind: EventKind, payload: serde_json::Value) -> EventDraft {
+    EventDraft {
+        agent_id: agent.into(),
+        task_id: None,
+        provider: "claude-code".into(),
+        model: None,
+        kind,
+        payload,
+        usage: None,
+    }
+}
+
+#[tokio::test]
+async fn unreleased_pauses_ignores_released_and_expired() {
+    let store = Store::open_memory().await.unwrap();
+    let future = (chrono::Utc::now() + chrono::Duration::minutes(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let past = "2000-01-01T00:00:00.000Z";
+    let requested = |d: &str| json!({"deadline": d});
+    let released = json!({"reason": "resumed"});
+    for (agent, kind, payload) in [
+        // Paused, still in time: restored.
+        ("sub_a", EventKind::PauseRequested, requested(&future)),
+        // Released.
+        ("sub_b", EventKind::PauseRequested, requested(&future)),
+        ("sub_b", EventKind::PauseReleased, released.clone()),
+        // Expired.
+        ("sub_c", EventKind::PauseRequested, requested(past)),
+        // Released, then paused again.
+        ("term_d", EventKind::PauseRequested, requested(&future)),
+        ("term_d", EventKind::PauseReleased, released.clone()),
+        ("term_d", EventKind::PauseRequested, requested(&future)),
+        // A bad deadline is ignored.
+        ("sub_e", EventKind::PauseRequested, requested("soon")),
+    ] {
+        store
+            .append(pause_draft(agent, kind, payload))
+            .await
+            .unwrap();
+    }
+    // Other events after a pause do not matter.
+    store.append(state_draft("sub_a", "paused")).await.unwrap();
+    let got = store.unreleased_pauses().await.unwrap();
+    assert_eq!(
+        got,
+        vec![
+            ("sub_a".to_string(), future.clone()),
+            ("term_d".to_string(), future.clone())
+        ]
+    );
+}

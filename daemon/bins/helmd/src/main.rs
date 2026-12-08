@@ -85,13 +85,6 @@ async fn main() -> anyhow::Result<ExitCode> {
             .await
             .context("reading event log")?,
     );
-    for agent in reconcile(&bus)
-        .await
-        .context("reconciling unfinished agents")?
-    {
-        tracing::warn!(%agent, "agent from previous run: marked ended (terminal) or failed");
-    }
-
     match find_claude(cli.claude_bin.as_deref()) {
         Some(bin) => {
             let v = claude_version(&bin)
@@ -121,6 +114,20 @@ async fn main() -> anyhow::Result<ExitCode> {
             ..SupervisorConfig::default()
         },
     );
+    // Before `reconcile` ends the paused agents of the previous run, and
+    // before any hook: a pause survives a restart (spec §5.3).
+    let pauses = bus
+        .store()
+        .unreleased_pauses()
+        .await
+        .context("reading pauses")?;
+    supervisor.restore_pauses(pauses);
+    for agent in reconcile(&bus)
+        .await
+        .context("reconciling unfinished agents")?
+    {
+        tracing::warn!(%agent, "agent from previous run: marked ended (terminal) or failed");
+    }
 
     let (listener, addr) = bind(cli.port).await.context("binding listener")?;
     let mut raw = [0u8; 32];

@@ -12,13 +12,30 @@
 //! `SubagentStart` was missed) registers it on the spot, linked only through
 //! `.meta.json` or a background launch: by then, order says nothing.
 //!
+//! A subagent always ends (spec §5.3):
+//! - `SubagentStop`: `completed` (`killed` if the developer stopped it);
+//! - its foreground Agent call returns, or a handback turn reports a status
+//!   other than `completed`, with no `SubagentStop`: `failed`;
+//! - its session ends: `ended`, reason `"session ended"`;
+//! - [`SupervisorConfig::stale_after`] passes with no hook from it and no
+//!   event of its session (checked every [`SupervisorConfig::sweep_every`]),
+//!   unless it is held: `ended`, reason `"no activity"`.
+//!
+//! Claude may continue a subagent after its `SubagentStop`. It keeps its
+//! state, its calls are still logged on it, and each later `SubagentStop`
+//! publishes a newer `subagent.result`.
+//!
 //! The registry is behind its own `std::sync::Mutex`, never held across an
 //! await and never together with the supervisor's `agents` lock. State
 //! changes are decided and published under `transitions`, like the sessions'.
+//!
+//! [`SupervisorConfig::stale_after`]: crate::supervisor::SupervisorConfig::stale_after
+//! [`SupervisorConfig::sweep_every`]: crate::supervisor::SupervisorConfig::sweep_every
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use helm_protocol::payloads::{
@@ -29,7 +46,7 @@ use helm_protocol::{AgentKind, AgentOrigin, AgentState, EventKind};
 use helm_store::EventDraft;
 use serde_json::Value;
 
-use crate::holds::{Control, Release};
+use crate::holds::Control;
 use crate::hooks::{tool_call, tool_output};
 use crate::supervisor::{
     Supervisor, SupervisorError, TERMINAL_PROVIDER, ToolUse, title_of, valid_session_id,
@@ -50,6 +67,13 @@ const STORE_PAGE: u32 = 1000;
 const COMPLETED: &str = "completed";
 /// `subagent.result.status` of a subagent the developer stopped.
 const STOPPED: &str = "stopped";
+/// `subagent.result.status` of a foreground call that returned without a stop.
+const FAILED: &str = "failed";
+/// A handback turn's prompt starts with this (finding 9c).
+const HANDBACK_MARKER: &str = "<task-notification>";
+/// Reasons a subagent is `ended`.
+const SESSION_ENDED: &str = "session ended";
+const NO_ACTIVITY: &str = "no activity";
 
 /// The agent id of Claude's subagent `claude_agent_id`, if that is a valid id.
 pub(crate) fn subagent_id(claude_agent_id: &str) -> Option<String> {
@@ -68,8 +92,8 @@ pub(crate) struct SubagentRegistry {
     /// agent id, oldest first.
     pending: HashMap<String, Vec<AgentCall>>,
     /// Background calls whose `PostToolUse` named their subagent before its
-    /// `SubagentStart`, by Claude's agent id.
-    launched: HashMap<String, AgentCall>,
+    /// `SubagentStart`, by Claude's agent id, with their session's agent id.
+    launched: HashMap<String, (String, AgentCall)>,
 }
 
 impl SubagentRegistry {
@@ -83,7 +107,7 @@ impl SubagentRegistry {
         meta_tool_use_id: Option<&str>,
         by_order: bool,
     ) -> Option<AgentCall> {
-        if let Some(call) = self.launched.remove(claude_id) {
+        if let Some((_, call)) = self.launched.remove(claude_id) {
             return Some(call);
         }
         let queue = self.pending.get_mut(session)?;
@@ -155,6 +179,8 @@ impl AgentCall {
 /// One subagent of a terminal session.
 struct Subagent {
     session_agent_id: String,
+    /// `tool_use_id` of the Agent/Task call that started it, if known.
+    tool_use_id: Option<String>,
     parent_agent_id: String,
     state: AgentState,
     description: String,
@@ -243,6 +269,78 @@ fn launched_in_background(response: &Value) -> bool {
         || str_field(response, "status") == Some("async_launched")
 }
 
+/// A handback turn: Claude Code hands a background subagent's result to the
+/// session in a prompt of its own.
+pub(crate) struct Handback {
+    /// The subagent's agent id (`<task-id>` is Claude's `agent_id`).
+    pub(crate) agent_id: String,
+    /// `<status>`: `completed`, or another status.
+    status: String,
+    /// `<result>`, else `<summary>`.
+    text: String,
+}
+
+/// Whether `prompt` is a handback turn's.
+pub(crate) fn is_handback(prompt: &str) -> bool {
+    prompt.starts_with(HANDBACK_MARKER)
+}
+
+/// The text between the first `<tag>` and the last `</tag>` of `text`.
+fn tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text.rfind(&close)?;
+    text.get(start..end).map(str::trim)
+}
+
+/// The handback a prompt carries (finding 9c): it starts with
+/// `<task-notification>` and names a valid `<task-id>`.
+pub(crate) fn handback(prompt: &str) -> Option<Handback> {
+    if !is_handback(prompt) {
+        return None;
+    }
+    let agent_id = subagent_id(tag_text(prompt, "task-id")?)?;
+    Some(Handback {
+        agent_id,
+        status: tag_text(prompt, "status").unwrap_or_default().to_string(),
+        text: tag_text(prompt, "result")
+            .or_else(|| tag_text(prompt, "summary"))
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// Start `sup`'s stale-subagent sweep, every [`SupervisorConfig::sweep_every`].
+/// It holds the supervisor weakly, and stops on [`Supervisor::shutdown`] or
+/// once the supervisor is dropped. Not started outside a Tokio runtime.
+///
+/// [`SupervisorConfig::sweep_every`]: crate::supervisor::SupervisorConfig::sweep_every
+pub(crate) fn start_sweep(sup: &Arc<Supervisor>) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(sup);
+    let every = sup.config.sweep_every.max(Duration::from_millis(1));
+    let stop = sup.sweep_stop.clone();
+    rt.spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate.
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let Some(sup) = weak.upgrade() else {
+                return;
+            };
+            sup.end_stale_subagents().await;
+        }
+    });
+}
+
 fn to_value<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -300,7 +398,8 @@ impl Supervisor {
             None => {
                 let mut call = call.unwrap_or_else(|| AgentCall::new(tool, None));
                 call.background = true;
-                reg.launched.insert(claude_id.to_string(), call);
+                reg.launched
+                    .insert(claude_id.to_string(), (session_agent_id.to_string(), call));
             }
         }
     }
@@ -380,11 +479,13 @@ impl Supervisor {
             let transcript_path = subagent_file(transcript, claude_id, "jsonl")
                 .map(|p| p.to_string_lossy().into_owned());
             let background = call.is_some_and(|c| c.background);
+            let restored = self.holds.take_restored(&sub_id);
             let now = Utc::now();
             reg.subagents.insert(
                 sub_id.clone(),
                 Subagent {
                     session_agent_id: session.to_string(),
+                    tool_use_id: call.and_then(|c| c.tool_use_id.clone()),
                     parent_agent_id: parent.clone(),
                     state: AgentState::Running,
                     description: description.clone(),
@@ -398,8 +499,9 @@ impl Supervisor {
                     background,
                     transcript_path: transcript_path.clone(),
                     result: None,
-                    pausing: false,
-                    pause_deadline: None,
+                    // A pause from before a daemon restart holds on.
+                    pausing: restored.is_some(),
+                    pause_deadline: restored,
                     stop_requested: false,
                 },
             );
@@ -469,55 +571,230 @@ impl Supervisor {
     /// `SubagentStop`: `subagent.result` (the last assistant message,
     /// redacted), then `state completed`, or, for a subagent the developer
     /// stopped, `status: stopped` and `state killed`. Registers an unknown
-    /// subagent first.
+    /// subagent first. A subagent that already ended (Claude continued it)
+    /// keeps its state and gets the newer result.
     pub(crate) async fn subagent_stop(&self, session_agent_id: &str, payload: &Value) {
         let Some(sub_id) = self.subagent_seen(session_agent_id, payload).await else {
             return;
         };
         let text = str_field(payload, "last_assistant_message").unwrap_or_default();
         let _t = self.transitions.lock().await;
-        let (result, state) = {
+        let (status, state) = {
             let mut reg = self.registry();
             let Some(s) = reg.subagents.get_mut(&sub_id) else {
                 return;
             };
-            if s.state.is_terminal() {
-                return;
-            }
-            let (status, state) = if s.stop_requested {
-                (STOPPED, AgentState::Killed)
-            } else {
-                (COMPLETED, AgentState::Completed)
-            };
-            let mut result = to_value(&SubagentResultPayload {
-                text: text.to_string(),
-                status: status.to_string(),
-            });
-            crate::redact::redact(&mut result);
             if let Some(path) = str_field(payload, "agent_transcript_path") {
                 s.transcript_path = Some(path.to_string());
             }
-            s.state = state;
-            s.current_tool = None;
-            s.pausing = false;
-            s.pause_deadline = None;
-            s.result = Some(AgentResult {
-                text: result["text"].as_str().unwrap_or_default().to_string(),
-                status: status.to_string(),
-                transcript_path: s.transcript_path.clone(),
-            });
-            (result, state)
+            let status = if s.stop_requested { STOPPED } else { COMPLETED };
+            let state = if s.state.is_terminal() {
+                None
+            } else if s.stop_requested {
+                Some(AgentState::Killed)
+            } else {
+                Some(AgentState::Completed)
+            };
+            (status, state)
         };
-        // A subagent that ended makes no more calls; nothing may stay held.
-        self.holds.release(&sub_id, Release::Ended);
-        let done = StatePayload {
-            state,
-            reason: (state == AgentState::Killed).then(|| "user".to_string()),
+        let reason = (state == Some(AgentState::Killed)).then(|| "user".to_string());
+        self.finish_subagent_locked(&sub_id, state, reason, Some((text, status)))
+            .await;
+    }
+
+    /// Subagent `sub_id` finishes, under `transitions`: a pause still open
+    /// is closed (see [`Supervisor::close_pause_locked`]), then
+    /// `subagent.result {text, status}` (redacted) if `result` is given, then
+    /// `state` (with `reason`) if `state` is given. Nothing if `state` is
+    /// given but the subagent has already finished.
+    async fn finish_subagent_locked(
+        &self,
+        sub_id: &str,
+        state: Option<AgentState>,
+        reason: Option<String>,
+        result: Option<(&str, &str)>,
+    ) {
+        if state.is_some() {
+            let live = self
+                .registry()
+                .subagents
+                .get(sub_id)
+                .is_some_and(|s| !s.state.is_terminal());
+            if !live {
+                return;
+            }
+            // A subagent that ended makes no more calls; nothing may stay held.
+            self.close_pause_locked(sub_id).await;
+        }
+        let published = {
+            let mut reg = self.registry();
+            let Some(s) = reg.subagents.get_mut(sub_id) else {
+                return;
+            };
+            if let Some(state) = state {
+                s.state = state;
+                s.current_tool = None;
+            }
+            result.map(|(text, status)| {
+                let mut payload = to_value(&SubagentResultPayload {
+                    text: text.to_string(),
+                    status: status.to_string(),
+                });
+                crate::redact::redact(&mut payload);
+                s.result = Some(AgentResult {
+                    text: payload["text"].as_str().unwrap_or_default().to_string(),
+                    status: status.to_string(),
+                    transcript_path: s.transcript_path.clone(),
+                });
+                payload
+            })
         };
-        self.publish_subagent(&sub_id, EventKind::SubagentResult, result)
+        if let Some(payload) = published {
+            self.publish_subagent(sub_id, EventKind::SubagentResult, payload)
+                .await;
+        }
+        if let Some(state) = state {
+            let done = StatePayload { state, reason };
+            self.publish_subagent(sub_id, EventKind::State, to_value(&done))
+                .await;
+        }
+    }
+
+    /// Subagent `sub_id` failed (unless it already finished):
+    /// `subagent.result {text, status}`, then `state failed`.
+    async fn fail_subagent(&self, sub_id: &str, text: &str, status: &str) {
+        let _t = self.transitions.lock().await;
+        self.finish_subagent_locked(sub_id, Some(AgentState::Failed), None, Some((text, status)))
             .await;
-        self.publish_subagent(&sub_id, EventKind::State, to_value(&done))
+    }
+
+    /// `PostToolUse` of an Agent/Task call in session `session_agent_id`:
+    /// a foreground call returns once its subagent is done, so a subagent
+    /// still running never stopped (an error, or the turn was interrupted).
+    /// It failed, with the call's output as its result. The subagent is the
+    /// one `tool_response.agentId` names, else the one the call started.
+    pub(crate) async fn agent_call_finished(
+        &self,
+        session_agent_id: &str,
+        tool: &ToolUse,
+        response: &Value,
+    ) {
+        if !is_agent_tool(&tool.name) || launched_in_background(response) {
+            return;
+        }
+        let named = str_field(response, "agentId").and_then(subagent_id);
+        let sub_id = {
+            let reg = self.registry();
+            let of_session = |s: &Subagent| s.session_agent_id == session_agent_id;
+            match named {
+                Some(id) => reg.subagents.get(&id).filter(|s| of_session(s)).map(|_| id),
+                None => tool.id.as_ref().and_then(|call| {
+                    reg.subagents
+                        .iter()
+                        .find(|(_, s)| of_session(s) && s.tool_use_id.as_ref() == Some(call))
+                        .map(|(id, _)| id.clone())
+                }),
+            }
+        };
+        if let Some(sub_id) = sub_id {
+            self.fail_subagent(&sub_id, &tool_output(Some(response)), FAILED)
+                .await;
+        }
+    }
+
+    /// A handback turn's prompt in session `session_agent_id` (see
+    /// [`handback`]): a status other than `completed` fails its subagent,
+    /// with that status and the notification's result.
+    pub(crate) async fn subagent_handback(&self, session_agent_id: &str, h: &Handback) {
+        if h.status == COMPLETED {
+            return;
+        }
+        let ours = self
+            .registry()
+            .subagents
+            .get(&h.agent_id)
+            .is_some_and(|s| s.session_agent_id == session_agent_id);
+        if ours {
+            self.fail_subagent(&h.agent_id, &h.text, &h.status).await;
+        }
+    }
+
+    /// End every subagent of session `session_agent_id` still running
+    /// (`ended`, reason `"session ended"`). Under `transitions`.
+    pub(crate) async fn end_subagents_locked(&self, session_agent_id: &str) {
+        for sub_id in self.live_subagents(session_agent_id) {
+            self.finish_subagent_locked(
+                &sub_id,
+                Some(AgentState::Ended),
+                Some(SESSION_ENDED.to_string()),
+                None,
+            )
             .await;
+        }
+    }
+
+    /// Forget session `session_agent_id`'s Agent/Task calls that will never
+    /// start a subagent: at its main thread's `Stop`, the main thread's
+    /// pending calls (answered in the terminal or interrupted, with no
+    /// `PostToolUse`); at its end (`all`), every call and background launch.
+    pub(crate) fn forget_agent_calls(&self, session_agent_id: &str, all: bool) {
+        let mut reg = self.registry();
+        if all {
+            reg.pending.remove(session_agent_id);
+            reg.launched
+                .retain(|_, (session, _)| session != session_agent_id);
+            return;
+        }
+        if let Some(queue) = reg.pending.get_mut(session_agent_id) {
+            queue.retain(|c| c.caller.is_some());
+            if queue.is_empty() {
+                reg.pending.remove(session_agent_id);
+            }
+        }
+    }
+
+    /// End every subagent with no hook of its own and no event of its
+    /// session for [`SupervisorConfig::stale_after`]: `ended`, reason
+    /// `"no activity"`. A held subagent is waiting for the developer, not
+    /// stale.
+    ///
+    /// [`SupervisorConfig::stale_after`]: crate::supervisor::SupervisorConfig::stale_after
+    async fn end_stale_subagents(&self) {
+        let Ok(stale_after) = chrono::TimeDelta::from_std(self.config.stale_after) else {
+            return;
+        };
+        let _t = self.transitions.lock().await;
+        let live: Vec<(String, String, DateTime<Utc>)> = self
+            .registry()
+            .subagents
+            .iter()
+            .filter(|(_, s)| !s.state.is_terminal())
+            .map(|(id, s)| (id.clone(), s.session_agent_id.clone(), s.last_activity))
+            .collect();
+        let now = Utc::now();
+        for (sub_id, session, last) in live {
+            let latest = self
+                .last_activity(&session)
+                .map_or(last, |session_last| session_last.max(last));
+            if now - latest < stale_after || self.holds.is_held(&sub_id) {
+                continue;
+            }
+            self.finish_subagent_locked(
+                &sub_id,
+                Some(AgentState::Ended),
+                Some(NO_ACTIVITY.to_string()),
+                None,
+            )
+            .await;
+        }
+    }
+
+    /// The model of subagent `sub_id`, if known.
+    pub(crate) fn subagent_model(&self, sub_id: &str) -> Option<String> {
+        self.registry()
+            .subagents
+            .get(sub_id)
+            .and_then(|s| s.model.clone())
     }
 
     /// Run `f` on subagent `sub_id`'s [`Control`] (see [`crate::holds`]).

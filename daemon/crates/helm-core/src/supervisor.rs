@@ -12,7 +12,7 @@
 //! registered and moved through the same states from their hooks (see
 //! [`crate::hooks`]); Helm never owns their process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -64,6 +64,13 @@ pub(crate) const TERMINAL_PROVIDER: &str = "claude-code";
 const TERMINAL_TIMEOUT_KEY: &str = "terminalApprovalTimeoutSecs";
 /// How long a hold lasts at most: 60 s before `PreToolUse`'s 3600 s hook timeout.
 const HOLD_CEILING: Duration = Duration::from_secs(3540);
+/// A subagent silent this long, in a silent session, is `ended`.
+const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
+/// How often subagents are checked for staleness.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// `PreToolUse` calls a terminal session remembers, for matching a
+/// `PermissionRequest` to the call (and the subagent) it is about.
+const RECENT_PRE_TOOLS: usize = 16;
 /// How long a terminal session's permission request waits for the IDE by default.
 pub const DEFAULT_TERMINAL_APPROVAL_TIMEOUT_SECS: u32 = 30;
 /// The longest IDE-first wait that can be set.
@@ -83,6 +90,11 @@ pub struct SupervisorConfig {
     pub claude_projects_dir: PathBuf,
     /// A held `PreToolUse` is released after this long (see [`crate::holds`]).
     pub hold_ceiling: Duration,
+    /// A subagent with no hook of its own and no event of its session for
+    /// this long is `ended` (see [`crate::subagents`]).
+    pub stale_after: Duration,
+    /// How often subagents are checked for [`SupervisorConfig::stale_after`].
+    pub sweep_every: Duration,
 }
 
 impl Default for SupervisorConfig {
@@ -95,6 +107,8 @@ impl Default for SupervisorConfig {
                 .map(|h| h.join(".claude").join("projects"))
                 .unwrap_or_default(),
             hold_ceiling: HOLD_CEILING,
+            stale_after: STALE_AFTER,
+            sweep_every: SWEEP_EVERY,
         }
     }
 }
@@ -370,8 +384,9 @@ impl ToolUse {
 /// control Helm has asked for (see [`crate::terminal`]).
 #[derive(Default)]
 struct TerminalSession {
-    /// The latest `PreToolUse`.
-    last_pre_tool: Option<ToolUse>,
+    /// The latest [`RECENT_PRE_TOOLS`] `PreToolUse` calls, oldest first, each
+    /// with the subagent that made it (`None` for the main thread).
+    recent_pre_tools: VecDeque<(ToolUse, Option<String>)>,
     /// Approvals Helm is waiting on, with the call each is about.
     pending: Vec<(String, ToolUse)>,
     /// Messages to deliver at the next `Stop`, oldest first.
@@ -497,6 +512,8 @@ pub struct Supervisor {
     pub(crate) subagents: Mutex<SubagentRegistry>,
     /// Held `PreToolUse` hooks (see [`crate::holds`]).
     pub(crate) holds: HoldTable,
+    /// Stops the stale-subagent sweep (see [`crate::subagents`]).
+    pub(crate) sweep_stop: CancellationToken,
     /// Set by [`Supervisor::shutdown`]; new dispatches are refused from then on.
     shutting_down: AtomicBool,
     /// Test hook: fail `dispatch` right after its worktree was created.
@@ -596,7 +613,7 @@ impl Supervisor {
             .into_iter()
             .map(|a| (a.provider().to_string(), a))
             .collect();
-        Arc::new_cyclic(|me| Supervisor {
+        let sup = Arc::new_cyclic(|me| Supervisor {
             approvals: ApprovalBroker::new(bus.clone()),
             bus,
             adapters,
@@ -605,6 +622,7 @@ impl Supervisor {
             config,
             subagents: Mutex::new(SubagentRegistry::default()),
             holds: HoldTable::default(),
+            sweep_stop: CancellationToken::new(),
             shutting_down: AtomicBool::new(false),
             transitions: tokio::sync::Mutex::new(()),
             approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
@@ -615,7 +633,9 @@ impl Supervisor {
             fail_after_worktree: AtomicBool::new(false),
             #[cfg(test)]
             dispatch_delay_ms: std::sync::atomic::AtomicU64::new(0),
-        })
+        });
+        crate::subagents::start_sweep(&sup);
+        sup
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, AgentEntry>> {
@@ -1361,9 +1381,11 @@ impl Supervisor {
     }
 
     /// Refuse new dispatches and terminal-session registrations, then kill
-    /// every non-terminal Helm-run agent concurrently. Terminal sessions are
-    /// the developer's and keep running; the next start marks them ended.
+    /// every non-terminal Helm-run agent concurrently, and stop the
+    /// stale-subagent sweep. Terminal sessions are the developer's and keep
+    /// running; the next start marks them ended.
     pub async fn shutdown(self: &Arc<Self>) {
+        self.sweep_stop.cancel();
         let ids: Vec<String> = {
             let agents = self.lock();
             self.shutting_down.store(true, Ordering::SeqCst);
@@ -1700,9 +1722,15 @@ impl Supervisor {
                     awaiting: 0,
                     dispatcher_approvals: false,
                     pid: info.pid,
-                    terminal: Some(TerminalSession {
-                        session_cwd: info.cwd.clone(),
-                        ..TerminalSession::default()
+                    terminal: Some({
+                        // A pause from before a daemon restart holds on.
+                        let restored = self.holds.take_restored(&agent_id);
+                        TerminalSession {
+                            session_cwd: info.cwd.clone(),
+                            pausing: restored.is_some(),
+                            pause_deadline: restored,
+                            ..TerminalSession::default()
+                        }
                     }),
                 },
             );
@@ -1753,6 +1781,11 @@ impl Supervisor {
             .map(|e| (e.model.clone(), e.cwd.clone()))
     }
 
+    /// When an agent of this registry last published an event.
+    pub(crate) fn last_activity(&self, agent_id: &str) -> Option<DateTime<Utc>> {
+        self.lock().get(agent_id).map(|e| e.last_activity)
+    }
+
     /// The `claude` pid last reported by a terminal session's hooks.
     pub fn terminal_pid(&self, agent_id: &str) -> Option<u32> {
         self.lock().get(agent_id).and_then(|e| e.pid)
@@ -1789,12 +1822,19 @@ impl Supervisor {
     }
 
     /// `UserPromptSubmit`: `message.user`, then `running`. The first prompt
-    /// names the session. A new turn starts, so a soft stop of the previous
-    /// one (which may have ended without `Stop`, e.g. interrupted) is over.
-    pub(crate) async fn terminal_prompt(&self, agent_id: &str, prompt: &str) {
+    /// names the session, unless it hands a subagent's result back
+    /// (`handback`: that subagent). A new turn starts, so a soft stop of the
+    /// previous one (which may have ended without `Stop`, e.g. interrupted)
+    /// is over.
+    pub(crate) async fn terminal_prompt(
+        &self,
+        agent_id: &str,
+        prompt: &str,
+        handback: Option<String>,
+    ) {
         let _t = self.transitions.lock().await;
         if let Some(e) = self.lock().get_mut(agent_id) {
-            if e.title.is_empty() {
+            if e.title.is_empty() && !crate::subagents::is_handback(prompt) {
                 e.title = title_of(prompt);
             }
             if let Some(t) = e.terminal.as_mut() {
@@ -1803,7 +1843,7 @@ impl Supervisor {
         }
         let msg = to_value(&MessagePayload {
             text: prompt.to_string(),
-            handback: None,
+            handback,
         });
         self.terminal_event(agent_id, EventKind::MessageUser, msg)
             .await;
@@ -1817,22 +1857,79 @@ impl Supervisor {
         self.terminal_running(agent_id).await;
     }
 
-    /// `PreToolUse`: remember the call, for correlating a following
-    /// `PermissionRequest`. It settles no pending approval: parallel tool
-    /// calls and subagents report `PreToolUse` under the same session id.
-    /// Returns whether a soft stop is requested (the call is to be denied).
-    pub(crate) fn terminal_pre_tool(&self, agent_id: &str, tool: ToolUse) -> bool {
+    /// `PreToolUse` (by `subagent`, if any): remember the call, for
+    /// correlating a following `PermissionRequest`. It settles no pending
+    /// approval: parallel tool calls and subagents report `PreToolUse` under
+    /// the same session id. Returns whether a soft stop is requested (the
+    /// call is to be denied).
+    pub(crate) fn terminal_pre_tool(
+        &self,
+        agent_id: &str,
+        tool: ToolUse,
+        subagent: Option<&str>,
+    ) -> bool {
         match self
             .lock()
             .get_mut(agent_id)
             .and_then(|e| e.terminal.as_mut())
         {
             Some(t) => {
-                t.last_pre_tool = Some(tool);
+                if t.recent_pre_tools.len() == RECENT_PRE_TOOLS {
+                    t.recent_pre_tools.pop_front();
+                }
+                t.recent_pre_tools
+                    .push_back((tool, subagent.map(str::to_string)));
                 t.stop_requested
             }
             None => false,
         }
+    }
+
+    /// The `PreToolUse` a terminal session's `PermissionRequest` for `tool`
+    /// (which has no id) is about: the newest remembered call with the same
+    /// name and input (ADR-0003 decision 3). Returns `tool` with that call's
+    /// id, and the subagent that made it (`None`: the main thread, or no
+    /// match).
+    pub(crate) fn terminal_pre_tool_of(
+        &self,
+        agent_id: &str,
+        mut tool: ToolUse,
+    ) -> (ToolUse, Option<String>) {
+        let agents = self.lock();
+        let found = agents
+            .get(agent_id)
+            .and_then(|e| e.terminal.as_ref())
+            .and_then(|t| {
+                t.recent_pre_tools
+                    .iter()
+                    .rev()
+                    .find(|(pre, _)| pre.name == tool.name && pre.input == tool.input)
+            });
+        let Some((pre, subagent)) = found else {
+            return (tool, None);
+        };
+        tool.id.clone_from(&pre.id);
+        (tool, subagent.clone())
+    }
+
+    /// What a subagent's `PermissionRequest` in terminal session `agent_id`
+    /// needs: the session's stamps and cancel token. Unlike
+    /// [`Supervisor::begin_approval`] it leaves the session's state alone: its
+    /// main thread is not the one waiting. `None` if the session is unknown,
+    /// ended or being stopped.
+    pub(crate) fn terminal_approval_target(&self, agent_id: &str) -> Option<ApprovalTarget> {
+        let agents = self.lock();
+        let e = agents.get(agent_id)?;
+        if e.state.is_terminal() || e.cancel.is_cancelled() {
+            return None;
+        }
+        Some(ApprovalTarget {
+            task_id: e.task_id.clone(),
+            provider: e.provider.clone(),
+            model: e.model.clone(),
+            cancel: e.cancel.clone(),
+            helm_wait: WaitPolicy::UntilAnswered,
+        })
     }
 
     /// `PostToolUse`/`PermissionDenied`: the developer answered this call's
@@ -1859,25 +1956,19 @@ impl Supervisor {
         }
     }
 
-    /// Register a terminal session's approval for `tool` (which has no id:
-    /// `PermissionRequest` carries none). It takes the id of the latest
-    /// `PreToolUse` with the same name and input (ADR-0003 decision 3). Done
-    /// under the registry lock, so a terminal answer arriving at any point
-    /// after this finds the approval.
+    /// Register a terminal session's approval `req` (the session's, or a
+    /// subagent's: `req.agent_id`) for `tool`, matched by
+    /// [`Supervisor::terminal_pre_tool_of`]. The session correlates it with
+    /// its terminal answers either way. Done under the registry lock, so a
+    /// terminal answer arriving at any point after this finds the approval.
     pub(crate) fn terminal_register_approval(
         &self,
         agent_id: &str,
         req: NewApproval,
-        mut tool: ToolUse,
+        tool: ToolUse,
     ) -> Option<RegisteredApproval> {
         let mut agents = self.lock();
         let t = agents.get_mut(agent_id)?.terminal.as_mut()?;
-        if let Some(pre) = &t.last_pre_tool
-            && pre.name == tool.name
-            && pre.input == tool.input
-        {
-            tool.id.clone_from(&pre.id);
-        }
         let registered = self.approvals.register(req);
         t.pending.push((registered.id().to_string(), tool));
         Some(registered)
@@ -1968,7 +2059,9 @@ impl Supervisor {
     }
 
     /// `SessionEnd` (or End session without one): `session.ended {reason}`,
-    /// then `ended`. Nothing if the session has ended already.
+    /// its subagents still running `ended` (reason `"session ended"`), its
+    /// main thread's hold released, then `ended`. Nothing if the session has
+    /// ended already.
     pub(crate) async fn terminal_end(&self, agent_id: &str, reason: &str) {
         // Checked and recorded under `transitions`, so a `SessionEnd` racing
         // End session records one `session.ended`.
@@ -1982,6 +2075,9 @@ impl Supervisor {
         });
         self.terminal_event(agent_id, EventKind::SessionEnded, ended)
             .await;
+        self.forget_agent_calls(agent_id, true);
+        self.end_subagents_locked(agent_id).await;
+        self.close_pause_locked(agent_id).await;
         if let Err(e) = self
             .conclude_locked(agent_id, AgentState::Ended, Some(reason), None)
             .await
@@ -2284,14 +2380,16 @@ impl Supervisor {
 }
 
 /// At daemon start: agents a previous run left non-terminal can never finish
-/// under this one. Terminal sessions (`term_*`) become `ended` (a later hook
-/// re-registers them), Helm-run agents `failed`, both with reason
-/// `"daemon restarted"`. Returns the agent ids changed.
+/// under this one. Terminal sessions (`term_*`) and their subagents (`sub_*`)
+/// become `ended` (a later hook re-registers them), Helm-run agents `failed`,
+/// both with reason `"daemon restarted"`. Returns the agent ids changed.
 pub async fn reconcile(bus: &EventBus) -> Result<Vec<String>, StoreError> {
     let orphans = bus.store().agents_without_terminal_state().await?;
     let mut changed = Vec::with_capacity(orphans.len());
     for o in orphans {
-        let state = if o.agent_id.starts_with(TERMINAL_AGENT_PREFIX) {
+        let state = if o.agent_id.starts_with(TERMINAL_AGENT_PREFIX)
+            || o.agent_id.starts_with(SUBAGENT_AGENT_PREFIX)
+        {
             AgentState::Ended
         } else {
             AgentState::Failed

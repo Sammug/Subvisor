@@ -252,4 +252,38 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Pauses a restart must keep: agent id and deadline (as stored) of each
+    /// agent whose latest `pause.*` event is `pause.requested` with a
+    /// deadline still in the future (ordered by that event).
+    pub async fn unreleased_pauses(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT agent_id, kind, payload FROM events e \
+             WHERE kind IN ('pause.requested', 'pause.released') \
+               AND seq = (SELECT MAX(seq) FROM events \
+                          WHERE agent_id = e.agent_id \
+                            AND kind IN ('pause.requested', 'pause.released')) \
+             ORDER BY seq ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for row in &rows {
+            let kind: String = row.try_get("kind")?;
+            if kind_from_str(&kind)? != EventKind::PauseRequested {
+                continue;
+            }
+            let payload: String = row.try_get("payload")?;
+            let v: Value = serde_json::from_str(&payload)?;
+            let Some(deadline) = v.get("deadline").and_then(Value::as_str) else {
+                continue;
+            };
+            let in_time = DateTime::parse_from_rfc3339(deadline).is_ok_and(|d| d > now);
+            if in_time {
+                out.push((row.try_get("agent_id")?, deadline.to_string()));
+            }
+        }
+        Ok(out)
+    }
 }

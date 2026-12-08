@@ -12,6 +12,14 @@
 //!   `state running`, then `pause.released {reason}`. Stop answers with a deny.
 //! - A `hook.wait` whose connection closes drops its hold quietly, and the
 //!   agent stays `pausing`: the call goes ahead (fail-open), the next one holds.
+//! - An agent that ends has its holds released at once (`{}`), and an open
+//!   pause is closed in the log with `pause.released {reason: "ended"}`.
+//! - **Across a restart**, a pause still open in the log is restored
+//!   ([`Supervisor::restore_pauses`]): the agent, registered again by its next
+//!   hook, is `pausing` with the deadline it was given, and its next tool call
+//!   holds until then at most. A deadline past by the time the agent is
+//!   registered is dropped; one that passes before its next tool call ends
+//!   the pause there (`pause.released {reason: "ceiling"}`).
 //!
 //! Every decision about a hold is made under the supervisor's `transitions`
 //! lock. The hold table has its own lock, taken last and never across an await.
@@ -106,6 +114,9 @@ struct Table {
     owners: HashMap<String, String>,
     /// Released holds not claimed by a `hook.wait` yet, by hold id.
     unclaimed: HashMap<String, Unclaimed>,
+    /// Pauses from before a restart, by agent id, until the agent is
+    /// registered again: their deadlines.
+    restored: HashMap<String, DateTime<Utc>>,
     next_generation: u64,
 }
 
@@ -162,6 +173,20 @@ impl HoldTable {
         }
         t.owners.insert(hold_id.clone(), agent_id.to_string());
         (hold_id, new_pause)
+    }
+
+    /// Keep a pause of `agent_id` from before a restart, until `deadline`.
+    fn restore(&self, agent_id: String, deadline: DateTime<Utc>) {
+        self.lock().restored.insert(agent_id, deadline);
+    }
+
+    /// The deadline of `agent_id`'s pause from before a restart, once (for
+    /// the agent being registered), if not past.
+    pub(crate) fn take_restored(&self, agent_id: &str) -> Option<DateTime<Utc>> {
+        let mut t = self.lock();
+        let now = Utc::now();
+        t.restored.retain(|_, d| *d > now);
+        t.restored.remove(agent_id)
     }
 
     /// Whether `agent_id` has a hold.
@@ -302,6 +327,23 @@ fn empty() -> HookReportResult {
 }
 
 impl Supervisor {
+    /// At daemon start, before any hook: the pauses the log left open
+    /// (agent id and `pause.requested.deadline`, see
+    /// `helm_store::Store::unreleased_pauses`). Each agent is `pausing` with
+    /// that deadline once a hook registers it again. A deadline that is past
+    /// or unreadable is ignored.
+    pub fn restore_pauses(&self, pauses: Vec<(String, String)>) {
+        let now = Utc::now();
+        for (agent_id, deadline) in pauses {
+            match DateTime::parse_from_rfc3339(&deadline) {
+                Ok(d) if d.with_timezone(&Utc) > now => {
+                    self.holds.restore(agent_id, d.with_timezone(&Utc));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Run `f` on the [`Control`] of a subagent or terminal session.
     fn control<R>(&self, agent_id: &str, f: impl FnOnce(Control<'_>) -> R) -> Option<R> {
         if is_subagent(agent_id) {
@@ -429,7 +471,11 @@ impl Supervisor {
             return true;
         }
         let was = self
-            .control(agent_id, |c| std::mem::take(c.pausing))
+            .control(agent_id, |c| {
+                // Set while pausing only for a pause restored after a restart.
+                *c.pause_deadline = None;
+                std::mem::take(c.pausing)
+            })
             .unwrap_or(false);
         if was {
             self.publish_released(agent_id, release).await;
@@ -465,6 +511,23 @@ impl Supervisor {
             self.deny_held(agent_id, call).await;
         }
         self.holds.release(agent_id, release);
+    }
+
+    /// Agent `agent_id` ends: its holds answer at once with no output, and a
+    /// pause still open (held or pausing) is logged as `pause.released
+    /// {reason: "ended"}`, so a restart does not restore it. Under
+    /// `transitions`, before the agent's terminal state is published.
+    pub(crate) async fn close_pause_locked(&self, agent_id: &str) {
+        let pausing = self
+            .control(agent_id, |c| {
+                *c.pause_deadline = None;
+                std::mem::take(c.pausing)
+            })
+            .unwrap_or(false);
+        let held = self.holds.release(agent_id, Release::Ended);
+        if pausing || held {
+            self.publish_released(agent_id, Release::Ended).await;
+        }
     }
 
     /// A held call of `agent_id` is denied by Stop: logged as the immediate
@@ -559,22 +622,36 @@ impl Supervisor {
         enum Decision {
             Proceed,
             Stop,
-            Hold { first: bool, paused: bool },
+            Hold {
+                first: bool,
+                paused: bool,
+                deadline: DateTime<Utc>,
+            },
+            /// A pause restored after a restart whose deadline passed.
+            Expired,
         }
         let _t = self.transitions.lock().await;
         let held = self.holds.is_held(agent_id);
-        let deadline = Utc::now() + self.config.hold_ceiling;
+        let now = Utc::now();
         let decision = self.control(agent_id, |c| {
             if c.state.is_terminal() {
                 Decision::Proceed
             } else if *c.stop_requested {
                 Decision::Stop
             } else if held {
+                // Joins the pause under way: no new deadline or timer.
                 Decision::Hold {
                     first: false,
                     paused: false,
+                    deadline: now,
                 }
+            } else if *c.pausing && c.pause_deadline.is_some_and(|d| d <= now) {
+                *c.pausing = false;
+                *c.pause_deadline = None;
+                Decision::Expired
             } else if *c.pausing {
+                // A restored pause keeps its deadline; a new one gets the ceiling.
+                let deadline = c.pause_deadline.unwrap_or(now + self.config.hold_ceiling);
                 *c.pausing = false;
                 *c.pause_deadline = Some(deadline);
                 // E.g. a session awaiting a parallel call's approval is held
@@ -586,6 +663,7 @@ impl Supervisor {
                 Decision::Hold {
                     first: true,
                     paused,
+                    deadline,
                 }
             } else {
                 Decision::Proceed
@@ -594,7 +672,15 @@ impl Supervisor {
         match decision.unwrap_or(Decision::Proceed) {
             Decision::Proceed => PreTool::Proceed,
             Decision::Stop => PreTool::Stop,
-            Decision::Hold { first, paused } => {
+            Decision::Expired => {
+                self.publish_released(agent_id, Release::Ceiling).await;
+                PreTool::Proceed
+            }
+            Decision::Hold {
+                first,
+                paused,
+                deadline,
+            } => {
                 self.agent_call(session, caller, tool);
                 let call = HeldCall {
                     session: session.to_string(),
@@ -605,23 +691,24 @@ impl Supervisor {
                     self.publish_state_for(agent_id, AgentState::Paused).await;
                 }
                 if let Some(generation) = generation {
-                    self.start_ceiling(agent_id, generation);
+                    let after = (deadline - now).to_std().unwrap_or(Duration::ZERO);
+                    self.start_ceiling(agent_id, generation, after);
                 }
                 PreTool::Hold(hold_id)
             }
         }
     }
 
-    /// Release pause `generation` of `agent_id` at the hold ceiling.
-    fn start_ceiling(&self, agent_id: &str, generation: u64) {
+    /// Release pause `generation` of `agent_id` at its deadline, `after`
+    /// from now (the hold ceiling, or what is left of a restored pause's).
+    fn start_ceiling(&self, agent_id: &str, generation: u64, after: Duration) {
         let Some(sup) = self.arc() else {
             return;
         };
         let sup = Arc::downgrade(&sup);
-        let ceiling = self.config.hold_ceiling;
         let id = agent_id.to_string();
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(ceiling).await;
+            tokio::time::sleep(after).await;
             let Some(sup) = sup.upgrade() else {
                 return;
             };

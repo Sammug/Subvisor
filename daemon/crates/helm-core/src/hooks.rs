@@ -16,6 +16,9 @@
 //! `SubagentStart` and `SubagentStop` drive that subagent as an agent of its
 //! own (see [`crate::subagents`]). A `PreToolUse` of a paused subagent or
 //! session main thread answers with a hold instead (see [`crate::holds`]).
+//! A permission request matched to a subagent's `PreToolUse` is that
+//! subagent's approval, and leaves the session's state alone. A prompt that
+//! hands a background subagent's result back is labelled with it.
 //!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
@@ -231,11 +234,16 @@ async fn terminal_hook(
     match p.event.as_str() {
         "UserPromptSubmit" => {
             let prompt = str_field(payload, "prompt").unwrap_or_default();
-            sup.terminal_prompt(&agent_id, prompt).await;
+            let handback = crate::subagents::handback(prompt);
+            let label = handback.as_ref().map(|h| h.agent_id.clone());
+            sup.terminal_prompt(&agent_id, prompt, label).await;
+            if let Some(h) = handback {
+                sup.subagent_handback(&agent_id, &h).await;
+            }
         }
         "PreToolUse" => {
             let tool = tool_use(payload)?;
-            let stopping = sup.terminal_pre_tool(&agent_id, tool.clone());
+            let stopping = sup.terminal_pre_tool(&agent_id, tool.clone(), None);
             sup.terminal_activity(&agent_id).await;
             let call = tool_call(&tool);
             sup.terminal_event(&agent_id, EventKind::ToolCallRequested, call.clone())
@@ -261,6 +269,7 @@ async fn terminal_hook(
             sup.terminal_tool_settled(&agent_id, &tool);
             if let Some(response) = payload.get("tool_response") {
                 sup.agent_call_returned(&agent_id, &tool, response);
+                sup.agent_call_finished(&agent_id, &tool, response).await;
             }
             sup.terminal_activity(&agent_id).await;
             let result = ToolResultPayload {
@@ -288,7 +297,10 @@ async fn terminal_hook(
         }
         // `stop_hook_active` needs no check: a block takes the queue it
         // delivers, so a chained `Stop` with nothing new queued gets `None`.
-        "Stop" => return Some(answer(sup.terminal_stop(&agent_id).await)),
+        "Stop" => {
+            sup.forget_agent_calls(&agent_id, false);
+            return Some(answer(sup.terminal_stop(&agent_id).await));
+        }
         "SessionEnd" => {
             let reason = str_field(payload, "reason").unwrap_or("other");
             sup.terminal_end(&agent_id, reason).await;
@@ -315,7 +327,7 @@ async fn subagent_tool_hook(
     let sub_id = sup.subagent_seen(session, payload).await?;
     match event {
         "PreToolUse" => {
-            let stopping = sup.terminal_pre_tool(session, tool.clone());
+            let stopping = sup.terminal_pre_tool(session, tool.clone(), Some(&sub_id));
             sup.terminal_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
                 .await;
@@ -340,6 +352,7 @@ async fn subagent_tool_hook(
             let response = payload.get("tool_response");
             if let Some(response) = response {
                 sup.agent_call_returned(session, &tool, response);
+                sup.agent_call_finished(session, &tool, response).await;
             }
             sup.terminal_activity(session).await;
             sup.subagent_tool(
@@ -365,7 +378,8 @@ async fn subagent_tool_hook(
 /// Ask the IDE (see [`Supervisor::terminal_wait_policy`]) while the terminal
 /// prompt is also open. Only an IDE answer produces output; on timeout, an
 /// answer in the terminal or a dropped connection the hook returns nothing
-/// and Claude Code's own prompt decides.
+/// and Claude Code's own prompt decides. A request about a subagent's call
+/// is that subagent's approval: the session's state does not change.
 async fn terminal_permission(
     sup: Arc<Supervisor>,
     agent_id: String,
@@ -375,31 +389,50 @@ async fn terminal_permission(
 ) -> Option<Value> {
     sup.terminal_activity(&agent_id).await;
     let wait = sup.terminal_wait_policy().await;
-    let ApprovalGate::Ask(target) = sup.begin_approval(&agent_id).await? else {
-        // Only Helm-run agents finish; nothing to pair with `end_approval`.
-        return None;
+    let (tool, subagent) = sup.terminal_pre_tool_of(&agent_id, tool);
+    let target = match &subagent {
+        Some(_) => sup.terminal_approval_target(&agent_id)?,
+        None => {
+            let ApprovalGate::Ask(target) = sup.begin_approval(&agent_id).await? else {
+                // Only Helm-run agents finish; nothing to pair with `end_approval`.
+                return None;
+            };
+            target
+        }
+    };
+    let main_thread = subagent.is_none();
+    let (owner, model) = match subagent {
+        Some(sub) => {
+            let model = sup.subagent_model(&sub).or(target.model);
+            (sub, model)
+        }
+        None => (agent_id.clone(), target.model),
     };
     let req = NewApproval {
-        agent_id: agent_id.clone(),
+        agent_id: owner.clone(),
         tool_name: tool.name.clone(),
         tool_input: tool.input.clone(),
         file_path: None,
         origin: AgentOrigin::Terminal,
         task_id: target.task_id,
         provider: target.provider,
-        model: target.model,
+        model,
     };
     let Some(registered) = sup.terminal_register_approval(&agent_id, req, tool) else {
-        sup.end_approval(&agent_id).await;
+        if main_thread {
+            sup.end_approval(&agent_id).await;
+        }
         return None;
     };
     let approval_id = registered.id().to_string();
-    let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
+    let watcher = watch(&sup, &owner, ctx.conn_closed, target.cancel, &cancel);
     let outcome = registered.wait(wait, cancel.clone()).await;
     cancel.cancel();
     watcher.abort();
     sup.terminal_approval_done(&agent_id, &approval_id);
-    sup.end_approval(&agent_id).await;
+    if main_thread {
+        sup.end_approval(&agent_id).await;
+    }
     if outcome.by == ApprovalResolver::Client {
         permission_output(&outcome)
     } else {

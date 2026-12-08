@@ -9,10 +9,10 @@ use std::time::Duration;
 use helm_core::RequestCtx;
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
-use helm_core::supervisor::{Supervisor, SupervisorConfig};
+use helm_core::supervisor::{Supervisor, SupervisorConfig, reconcile};
 use helm_protocol::payloads::SubagentStartedPayload;
-use helm_protocol::rpc::{AgentSummary, HookReportParams, codes};
-use helm_protocol::{AgentKind, AgentState, Event, EventKind};
+use helm_protocol::rpc::{AgentSummary, HookReportParams, HookReportResult, Settings, codes};
+use helm_protocol::{AgentKind, AgentState, ApprovalDecision, Event, EventKind};
 use helm_store::Store;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -614,4 +614,487 @@ async fn invalid_agent_id_is_a_main_thread_hook() {
         of_kind(&events(&bus, AGENT).await, EventKind::ToolCallRequested).len(),
         1
     );
+}
+
+// ---- Lifecycle edges, approvals, handback turns, pause across restart ----
+
+const NO_META: &str = "/nonexistent/claude/projects";
+
+/// Report one hook payload; the whole answer (a hold included).
+async fn report_full(sup: &Supervisor, payload: Value) -> HookReportResult {
+    let event = payload["hook_event_name"].as_str().unwrap().to_string();
+    let p = HookReportParams {
+        event,
+        payload,
+        helm_agent_id: None,
+        claude_pid: Some(4242),
+    };
+    tokio::time::timeout(Duration::from_secs(2), handle_hook(sup, p, ctx()))
+        .await
+        .expect("hook must answer quickly")
+}
+
+/// A hook of session [`SID`] from subagent `claude_id` (or the main thread).
+fn sub_hook(event: &str, claude_id: Option<&str>, extra: Value) -> Value {
+    let mut p = hook(event, NO_TRANSCRIPT, extra);
+    if let Some(id) = claude_id {
+        p["agent_id"] = json!(id);
+        p["agent_type"] = json!("general-purpose");
+    }
+    p
+}
+
+fn bash(call: &str) -> Value {
+    json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": call})
+}
+
+fn summary(sup: &Supervisor, id: &str) -> AgentSummary {
+    sup.list()
+        .into_iter()
+        .find(|a| a.agent_id == id)
+        .unwrap_or_else(|| panic!("{id} not listed"))
+}
+
+/// `(state, reason)` of every `state` event of `id`.
+async fn state_events(bus: &EventBus, id: &str) -> Vec<(String, Option<String>)> {
+    of_kind(&events(bus, id).await, EventKind::State)
+        .into_iter()
+        .map(|p| {
+            (
+                p["state"].as_str().unwrap().to_string(),
+                p["reason"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+fn no_answer() -> HookReportResult {
+    HookReportResult {
+        output: None,
+        hold: None,
+    }
+}
+
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..400 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// Review focus 5: a session's end ends its children, held or not, and a
+/// held call's `hook.wait` answers with nothing.
+#[tokio::test]
+async fn session_end_ends_children_and_releases_holds() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    report(
+        &sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+    )
+    .await;
+    report(&sup, sub_hook("SubagentStart", Some("a"), json!({}))).await;
+    report(&sup, sub_hook("SubagentStart", Some("b"), json!({}))).await;
+    sup.pause("sub_a").await.unwrap();
+    let r = report_full(&sup, sub_hook("PreToolUse", Some("a"), bash("u1"))).await;
+    let hold = r.hold.clone().unwrap_or_else(|| panic!("no hold: {r:?}"));
+    assert_eq!(summary(&sup, "sub_a").state, AgentState::Paused);
+    let wait = {
+        let sup = sup.clone();
+        tokio::spawn(async move { sup.hook_wait(&hold, CancellationToken::new()).await })
+    };
+
+    report(
+        &sup,
+        sub_hook("SessionEnd", None, json!({"reason": "other"})),
+    )
+    .await;
+
+    let answer = tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .expect("hook.wait must return when the session ends")
+        .unwrap();
+    assert_eq!(answer, no_answer());
+    for id in ["sub_a", "sub_b"] {
+        let s = summary(&sup, id);
+        assert_eq!(s.state, AgentState::Ended, "{s:?}");
+        assert!(!s.pausing && s.pause_deadline.is_none(), "{s:?}");
+        let last = state_events(&bus, id).await.pop().unwrap();
+        assert_eq!(last, ("ended".into(), Some("session ended".into())));
+    }
+    // The pause is closed in the log, so no later restart restores it.
+    let released = of_kind(&events(&bus, "sub_a").await, EventKind::PauseReleased);
+    assert_eq!(released, vec![json!({"reason": "ended"})]);
+    assert_eq!(summary(&sup, AGENT).running_subagents, 0);
+}
+
+/// A foreground Agent call that returns while its subagent never stopped:
+/// the subagent failed, with the call's output as its result.
+#[tokio::test]
+async fn foreground_post_without_stop_is_failed() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t1"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("f1"), json!({}))).await;
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t2"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("f2"), json!({}))).await;
+
+    // f1's call names it; f2's carries only its tool_use_id.
+    let mut post = agent_call("t1");
+    post["tool_response"] = json!({"status": "error", "agentId": "f1",
+                                   "content": [{"type": "text", "text": "API Error"}]});
+    report(&sup, hook("PostToolUse", NO_TRANSCRIPT, post)).await;
+    let mut post = agent_call("t2");
+    post["tool_response"] = json!("[Request interrupted by user for tool use]");
+    report(&sup, hook("PostToolUse", NO_TRANSCRIPT, post)).await;
+
+    for id in ["sub_f1", "sub_f2"] {
+        assert_eq!(summary(&sup, id).state, AgentState::Failed);
+        let results = of_kind(&events(&bus, id).await, EventKind::SubagentResult);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["status"], "failed");
+        assert_eq!(sup.result(id).await.unwrap().status, "failed");
+    }
+    let f1 = sup.result("sub_f1").await.unwrap().text;
+    assert!(f1.contains("API Error"), "{f1}");
+    assert_eq!(
+        sup.result("sub_f2").await.unwrap().text,
+        "[Request interrupted by user for tool use]"
+    );
+
+    // A call whose subagent stopped first is a normal return.
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t3"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("f3"), json!({}))).await;
+    report(
+        &sup,
+        sub_hook(
+            "SubagentStop",
+            Some("f3"),
+            json!({"last_assistant_message": "ok"}),
+        ),
+    )
+    .await;
+    let mut post = agent_call("t3");
+    post["tool_response"] = json!({"status": "completed", "agentId": "f3"});
+    report(&sup, hook("PostToolUse", NO_TRANSCRIPT, post)).await;
+    assert_eq!(summary(&sup, "sub_f3").state, AgentState::Completed);
+    assert_eq!(sup.result("sub_f3").await.unwrap().status, "completed");
+}
+
+fn notification(task_id: &str, status: &str, result: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>{task_id}</task-id>\n<tool-use-id>t1</tool-use-id>\n\
+         <status>{status}</status>\n<summary>Agent \"Bg\" {status}</summary>\n\
+         <result>{result}</result>\n</task-notification>"
+    )
+}
+
+/// A handback whose status is not `completed`, for a subagent that never
+/// stopped: failed, with that status.
+#[tokio::test]
+async fn handback_notification_failed_status() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    let mut call = agent_call("t1");
+    call["tool_input"]["run_in_background"] = json!(true);
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, call.clone())).await;
+    let mut post = call;
+    post["tool_response"] = json!({"isAsync": true, "status": "async_launched", "agentId": "bg1"});
+    report(&sup, hook("PostToolUse", NO_TRANSCRIPT, post)).await;
+    report(&sup, sub_hook("SubagentStart", Some("bg1"), json!({}))).await;
+    report(&sup, sub_hook("Stop", None, json!({}))).await;
+
+    let prompt = notification("bg1", "killed", "partial sk-ant-api03-abcdefghijk");
+    report(
+        &sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": prompt})),
+    )
+    .await;
+
+    assert_eq!(summary(&sup, "sub_bg1").state, AgentState::Failed);
+    let results = of_kind(&events(&bus, "sub_bg1").await, EventKind::SubagentResult);
+    assert_eq!(
+        results,
+        vec![json!({"text": "partial [REDACTED]", "status": "killed"})]
+    );
+    let r = sup.result("sub_bg1").await.unwrap();
+    assert_eq!(
+        (r.text.as_str(), r.status.as_str()),
+        ("partial [REDACTED]", "killed")
+    );
+    let msgs = of_kind(&events(&bus, AGENT).await, EventKind::MessageUser);
+    assert_eq!(msgs.last().unwrap()["handback"], "sub_bg1");
+}
+
+/// A subagent with neither a hook of its own nor any event of its session
+/// for `stale_after` is ended; a held one is not.
+#[tokio::test]
+async fn stale_subagent_is_ended() {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 4096));
+    let config = SupervisorConfig {
+        claude_projects_dir: NO_META.into(),
+        stale_after: Duration::from_millis(300),
+        sweep_every: Duration::from_millis(50),
+        ..SupervisorConfig::default()
+    };
+    let sup = Supervisor::new(bus.clone(), vec![], config);
+    report(
+        &sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+    )
+    .await;
+    report(&sup, sub_hook("SubagentStart", Some("s1"), json!({}))).await;
+    report(&sup, sub_hook("SubagentStart", Some("s2"), json!({}))).await;
+    sup.pause("sub_s2").await.unwrap();
+    let r = report_full(&sup, sub_hook("PreToolUse", Some("s2"), bash("u1"))).await;
+    assert!(r.hold.is_some(), "{r:?}");
+    // Not stale yet.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(summary(&sup, "sub_s1").state, AgentState::Running);
+
+    eventually("s1 ended", || {
+        summary(&sup, "sub_s1").state == AgentState::Ended
+    })
+    .await;
+    let last = state_events(&bus, "sub_s1").await.pop().unwrap();
+    assert_eq!(last, ("ended".into(), Some("no activity".into())));
+    assert_eq!(summary(&sup, "sub_s2").state, AgentState::Paused);
+}
+
+#[tokio::test]
+async fn nested_subagent_links_to_caller() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    report(&sup, sub_hook("SubagentStart", Some("p1"), json!({}))).await;
+    report(&sup, sub_hook("PreToolUse", Some("p1"), agent_call("t1"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("c1"), json!({}))).await;
+    assert_eq!(started(&bus, "sub_c1").await.parent_agent_id, "sub_p1");
+    assert_eq!(
+        summary(&sup, "sub_c1").parent_agent_id.as_deref(),
+        Some("sub_p1")
+    );
+}
+
+/// A permission request matched to a subagent's `PreToolUse` (not the
+/// latest one) is that subagent's approval, and does not touch the state of
+/// its session, here paused.
+#[tokio::test]
+async fn subagent_permission_request_belongs_to_subagent() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    sup.set_settings(Settings {
+        terminal_approval_timeout_secs: 30,
+        approvals_available: false,
+    })
+    .await
+    .unwrap();
+    let _ide = sup.approvals_client_connected();
+    report(
+        &sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+    )
+    .await;
+    // The session's main thread is held.
+    sup.pause(AGENT).await.unwrap();
+    let r = report_full(&sup, sub_hook("PreToolUse", None, bash("m1"))).await;
+    assert!(r.hold.is_some(), "{r:?}");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Paused));
+
+    report(&sup, sub_hook("SubagentStart", Some("w1"), json!({}))).await;
+    let write = json!({"tool_name": "Write", "tool_use_id": "w-1",
+                       "tool_input": {"file_path": "/home/dev/app/a.txt", "content": "hi"}});
+    report(&sup, sub_hook("PreToolUse", Some("w1"), write.clone())).await;
+    report(&sup, sub_hook("PreToolUse", Some("w1"), bash("w-2"))).await;
+
+    let mut request = write.clone();
+    request.as_object_mut().unwrap().remove("tool_use_id");
+    request["permission_suggestions"] = json!([]);
+    let h = {
+        let sup = sup.clone();
+        let p = sub_hook("PermissionRequest", Some("w1"), request);
+        tokio::spawn(async move { report_full(&sup, p).await })
+    };
+    eventually("approval pending", || !sup.approvals().pending().is_empty()).await;
+    let pending = sup.approvals().pending();
+    assert_eq!(pending[0].agent_id, "sub_w1");
+    assert_eq!(summary(&sup, "sub_w1").pending_approvals, 1);
+    assert_eq!(summary(&sup, AGENT).pending_approvals, 0);
+    assert_eq!(sup.state(AGENT), Some(AgentState::Paused));
+
+    sup.approvals()
+        .respond(&pending[0].approval_id, ApprovalDecision::Allow, None)
+        .unwrap();
+    let out = h.await.unwrap().output.unwrap();
+    assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    assert_eq!(sup.state(AGENT), Some(AgentState::Paused));
+    assert!(
+        of_kind(&events(&bus, "sub_w1").await, EventKind::ApprovalRequested).len() == 1,
+        "the approval is logged on the subagent"
+    );
+    assert!(of_kind(&events(&bus, AGENT).await, EventKind::ApprovalRequested).is_empty());
+
+    // Resuming the session still records `running`.
+    sup.resume(AGENT).await.unwrap();
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    let states = state_events(&bus, AGENT).await;
+    assert_eq!(states.last().unwrap().0, "running");
+    assert!(
+        !states.iter().any(|(s, _)| s == "awaitingApproval"),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn handback_prompt_is_labelled() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    replay(&sup, "hooks-background.jsonl").await;
+    let session = "term_88e367b3-7e38-4bbb-bff7-9e833220d280";
+    let msgs = of_kind(&events(&bus, session).await, EventKind::MessageUser);
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
+    assert!(msgs[0].get("handback").is_none(), "{msgs:?}");
+    assert_eq!(msgs[1]["handback"], "sub_afd34d4195ba58e55");
+    let title = summary(&sup, session).title;
+    assert!(title.starts_with("Launch one subagent"), "{title}");
+    // A completed handback changes nothing on the subagent.
+    assert_eq!(
+        summary(&sup, "sub_afd34d4195ba58e55").state,
+        AgentState::Completed
+    );
+}
+
+/// An in-process restart over the same database: a pause requested before
+/// it holds the subagent's first tool call after it, with the same deadline.
+#[tokio::test]
+async fn pause_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("helm.db");
+    let config = || SupervisorConfig {
+        claude_projects_dir: NO_META.into(),
+        ..SupervisorConfig::default()
+    };
+    let deadline = {
+        let bus = Arc::new(
+            EventBus::open(Store::open(&db).await.unwrap(), 4096)
+                .await
+                .unwrap(),
+        );
+        let sup = Supervisor::new(bus.clone(), vec![], config());
+        report(
+            &sup,
+            sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+        )
+        .await;
+        report(&sup, sub_hook("SubagentStart", Some("x"), json!({}))).await;
+        sup.pause("sub_x").await.unwrap();
+        let requested = of_kind(&events(&bus, "sub_x").await, EventKind::PauseRequested);
+        requested[0]["deadline"].as_str().unwrap().to_string()
+    };
+
+    let bus = Arc::new(
+        EventBus::open(Store::open(&db).await.unwrap(), 4096)
+            .await
+            .unwrap(),
+    );
+    let sup = Supervisor::new(bus.clone(), vec![], config());
+    let mut pauses = bus.store().unreleased_pauses().await.unwrap();
+    assert_eq!(pauses, vec![("sub_x".to_string(), deadline.clone())]);
+    // A pause whose deadline has passed is ignored.
+    pauses.push(("sub_y".into(), "2000-01-01T00:00:00.000Z".into()));
+    sup.restore_pauses(pauses);
+    let ended = reconcile(&bus).await.unwrap();
+    assert!(ended.contains(&"sub_x".to_string()), "{ended:?}");
+    let last = state_events(&bus, "sub_x").await.pop().unwrap();
+    assert_eq!(last, ("ended".into(), Some("daemon restarted".into())));
+
+    let r = report_full(&sup, sub_hook("PreToolUse", Some("x"), bash("u1"))).await;
+    assert!(r.hold.is_some(), "{r:?}");
+    let s = summary(&sup, "sub_x");
+    assert_eq!(s.state, AgentState::Paused);
+    assert_eq!(s.pause_deadline.as_deref(), Some(deadline.as_str()));
+    let r = report_full(&sup, sub_hook("PreToolUse", Some("y"), bash("u2"))).await;
+    assert_eq!(r, no_answer());
+}
+
+/// A main-thread Agent call that never returned (rejected at the terminal
+/// prompt, or the turn interrupted) is forgotten at the turn's `Stop`, and
+/// every pending call of a session at its end.
+#[tokio::test]
+async fn stale_agent_calls_are_cleared() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t1"))).await;
+    report(&sup, sub_hook("Stop", None, json!({}))).await;
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t2"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("s2"), json!({}))).await;
+    assert_eq!(
+        started(&bus, "sub_s2").await.tool_use_id.as_deref(),
+        Some("t2")
+    );
+
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t3"))).await;
+    let mut bg = agent_call("t4");
+    bg["tool_input"]["run_in_background"] = json!(true);
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, bg.clone())).await;
+    bg["tool_response"] = json!({"isAsync": true, "status": "async_launched", "agentId": "s4"});
+    report(&sup, hook("PostToolUse", NO_TRANSCRIPT, bg)).await;
+    report(
+        &sup,
+        sub_hook("SessionEnd", None, json!({"reason": "other"})),
+    )
+    .await;
+    report(
+        &sup,
+        sub_hook("SessionStart", None, json!({"source": "resume"})),
+    )
+    .await;
+    report(&sup, hook("PreToolUse", NO_TRANSCRIPT, agent_call("t5"))).await;
+    report(&sup, sub_hook("SubagentStart", Some("s5"), json!({}))).await;
+    assert_eq!(
+        started(&bus, "sub_s5").await.tool_use_id.as_deref(),
+        Some("t5")
+    );
+    // The background launch of the ended session is gone too.
+    report(&sup, sub_hook("SubagentStart", Some("s4"), json!({}))).await;
+    let s4 = started(&bus, "sub_s4").await;
+    assert_eq!(s4.tool_use_id, None);
+    assert!(!s4.background);
+}
+
+/// Claude may continue a subagent after its `SubagentStop`: it stays
+/// completed, its calls are still logged on it, and its next stop publishes
+/// a newer result.
+#[tokio::test]
+async fn subagent_continued_after_stop_gets_a_new_result() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    report(&sup, sub_hook("SubagentStart", Some("r1"), json!({}))).await;
+    report(
+        &sup,
+        sub_hook(
+            "SubagentStop",
+            Some("r1"),
+            json!({"last_assistant_message": "first"}),
+        ),
+    )
+    .await;
+    report(&sup, sub_hook("PreToolUse", Some("r1"), bash("u1"))).await;
+    report(
+        &sup,
+        sub_hook(
+            "SubagentStop",
+            Some("r1"),
+            json!({"last_assistant_message": "second"}),
+        ),
+    )
+    .await;
+    let evs = events(&bus, "sub_r1").await;
+    let texts: Vec<Value> = of_kind(&evs, EventKind::SubagentResult)
+        .into_iter()
+        .map(|p| p["text"].clone())
+        .collect();
+    assert_eq!(texts, vec![json!("first"), json!("second")]);
+    assert_eq!(of_kind(&evs, EventKind::ToolCallRequested).len(), 1);
+    assert_eq!(
+        state_events(&bus, "sub_r1").await,
+        vec![("running".into(), None), ("completed".into(), None)]
+    );
+    assert_eq!(summary(&sup, "sub_r1").state, AgentState::Completed);
+    assert_eq!(sup.result("sub_r1").await.unwrap().text, "second");
 }
