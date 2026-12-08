@@ -63,8 +63,30 @@ class ResultViewTest : BasePlatformTestCase() {
     }
 
     fun testNoLoadKitDoesNotCreateImageViews() {
-        val pane = javax.swing.JEditorPane().apply { editorKit = NoLoadHtmlKit(); text = "<html><body><img src=\"http://evil.invalid/a.png\"></body></html>" }
+        val pane = javax.swing.JEditorPane().apply { editorKit = noLoadHtmlKit(); text = "<html><body><img src=\"http://evil.invalid/a.png\"></body></html>" }
         fun walk(v: javax.swing.text.View): List<javax.swing.text.View> = listOf(v) + (0 until v.viewCount).flatMap { walk(v.getView(it)) }
         assertTrue(walk(pane.ui.getRootView(pane)).none { it is javax.swing.text.html.ImageView })
+    }
+
+    fun testNoLoadKitBlocksAllResourceTags() {
+        val pane = javax.swing.JEditorPane().apply {
+            editorKit = noLoadHtmlKit()
+            text = "<html><body><object data=\"http://evil.invalid/a\"></object><applet code=x></applet><input type=image src=\"http://evil.invalid/b\"></body></html>"
+        }
+        fun walk(v: javax.swing.text.View): List<javax.swing.text.View> = listOf(v) + (0 until v.viewCount).flatMap { walk(v.getView(it)) }
+        assertTrue(walk(pane.ui.getRootView(pane)).none { it is javax.swing.text.html.ImageView || it is javax.swing.text.html.ObjectView || it is javax.swing.text.html.FormView })
+    }
+
+    fun testNoLoadKitTextFollowsPaneForeground() {
+        val pane = javax.swing.JEditorPane().apply {
+            editorKit = noLoadHtmlKit()
+            foreground = java.awt.Color.WHITE
+            text = "<html><body>plain text</body></html>"
+        }
+        fun walk(v: javax.swing.text.View): List<javax.swing.text.View> = listOf(v) + (0 until v.viewCount).flatMap { walk(v.getView(it)) }
+        pane.setSize(200, 100)
+        pane.preferredSize
+        val inline = walk(pane.ui.getRootView(pane)).filterIsInstance<javax.swing.text.GlyphView>().first()
+        assertEquals(java.awt.Color.WHITE, inline.foreground)
     }
 }

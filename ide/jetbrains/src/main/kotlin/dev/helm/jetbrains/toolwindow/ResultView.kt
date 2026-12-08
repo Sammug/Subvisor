@@ -9,6 +9,7 @@ import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.HTMLEditorKitBuilder
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -23,7 +24,7 @@ import javax.swing.JEditorPane
 import javax.swing.JPanel
 import javax.swing.text.Element
 import javax.swing.text.View
-import javax.swing.text.ViewFactory
+import javax.swing.text.StyleConstants
 import javax.swing.text.html.HTML
 import javax.swing.text.html.HTMLEditorKit
 import javax.swing.text.html.InlineView
@@ -38,7 +39,7 @@ internal class ResultView(private val project: Project? = null, private val desc
 
     private val html = JEditorPane().apply {
         isEditable = false
-        editorKit = NoLoadHtmlKit()
+        editorKit = noLoadHtmlKit()
         border = JBUI.Borders.empty(4, 8)
     }
     private val plain = JBTextArea().apply {
@@ -158,15 +159,15 @@ internal fun resultFile(description: String, text: String): LightVirtualFile =
     LightVirtualFile(resultFileName(description), text).apply { isWritable = false }
 
 /**
- * An HTML kit that never fetches anything: views for the tags that load resources (images, objects, applets, frames,
- * inputs) are plain inline views. A second layer behind [MarkdownHtml], which doesn't emit those tags anyway.
+ * IntelliJ's theme-aware, word-wrapping HTML kit that never fetches anything: views for the tags that load resources
+ * (images, objects, applets, frames, inputs) are plain inline views. A second layer behind [MarkdownHtml], which
+ * doesn't emit those tags anyway.
  */
-internal class NoLoadHtmlKit : HTMLEditorKit() {
-    private val base = super.getViewFactory()
-    private val blocked = setOf(HTML.Tag.IMG, HTML.Tag.OBJECT, HTML.Tag.APPLET, HTML.Tag.FRAME, HTML.Tag.FRAMESET, HTML.Tag.INPUT)
+internal fun noLoadHtmlKit(): HTMLEditorKit = HTMLEditorKitBuilder()
+    .withWordWrapViewFactory()
+    .withViewFactoryExtensions({ elem: Element, view: View ->
+        if (elem.attributes.getAttribute(StyleConstants.NameAttribute) in BLOCKED_TAGS) InlineView(elem) else view
+    })
+    .build()
 
-    override fun getViewFactory(): ViewFactory = ViewFactory { elem: Element ->
-        val tag = elem.attributes.getAttribute(javax.swing.text.StyleConstants.NameAttribute)
-        if (tag in blocked) InlineView(elem) as View else base.create(elem)
-    }
-}
+private val BLOCKED_TAGS = setOf(HTML.Tag.IMG, HTML.Tag.OBJECT, HTML.Tag.APPLET, HTML.Tag.FRAME, HTML.Tag.FRAMESET, HTML.Tag.INPUT)
