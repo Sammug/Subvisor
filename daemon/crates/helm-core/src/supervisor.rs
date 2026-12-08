@@ -544,6 +544,9 @@ pub struct Supervisor {
     shutting_down: AtomicBool,
     /// The last process scan's result (see [`crate::procscan`]).
     pub(crate) unconnected: Mutex<Vec<helm_protocol::UnconnectedSession>>,
+    /// The `claude` pids of terminal sessions in the log, with when each
+    /// session started (see [`Supervisor::seed_terminal_pids`]).
+    pub(crate) logged_terminal_pids: Mutex<HashMap<u32, DateTime<Utc>>>,
     /// Test hook: fail `dispatch` right after its worktree was created.
     #[cfg(test)]
     fail_after_worktree: AtomicBool,
@@ -666,6 +669,7 @@ impl Supervisor {
             sweep_stop: CancellationToken::new(),
             shutting_down: AtomicBool::new(false),
             unconnected: Mutex::new(Vec::new()),
+            logged_terminal_pids: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             approvals_capable_clients: Arc::new(AtomicUsize::new(0)),
             me: me.clone(),
@@ -1968,13 +1972,40 @@ impl Supervisor {
         })
     }
 
-    /// The pids of live terminal sessions' `claude` processes.
-    pub(crate) fn reporting_terminal_pids(&self) -> std::collections::HashSet<u32> {
-        self.lock()
+    /// The `claude` processes the process scan must not list: the pids of
+    /// live terminal sessions, and those of terminal sessions in the log
+    /// (see [`Supervisor::seed_terminal_pids`]).
+    pub(crate) fn known_terminal_pids(&self) -> crate::procscan::KnownPids {
+        let reporting = self
+            .lock()
             .values()
             .filter(|e| e.origin == AgentOrigin::Terminal && !e.state.is_terminal())
             .filter_map(|e| e.pid)
-            .collect()
+            .collect();
+        let logged = self
+            .logged_terminal_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        crate::procscan::KnownPids { reporting, logged }
+    }
+
+    /// At daemon start: the `claude` pid and start time of each terminal
+    /// session in the log (`helm_store::Store::terminal_session_pids`).
+    /// After a restart a session registers again only at its next hook; until
+    /// then, a process with one of these pids that started no later than its
+    /// session is that session, not an unconnected one.
+    pub fn seed_terminal_pids(&self, pids: Vec<(u32, DateTime<Utc>)>) {
+        let mut logged = self
+            .logged_terminal_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (pid, started) in pids {
+            logged
+                .entry(pid)
+                .and_modify(|t| *t = (*t).max(started))
+                .or_insert(started);
+        }
     }
 
     /// The `claude` pid last reported by a terminal session's hooks.

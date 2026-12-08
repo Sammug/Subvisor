@@ -122,6 +122,14 @@ async fn main() -> anyhow::Result<ExitCode> {
         .await
         .context("reading pauses")?;
     supervisor.restore_pauses(pauses);
+    // Before `reconcile` ends the terminal sessions of the previous run: their
+    // processes are not "unconnected" until their next hook (spec §5.5).
+    let terminal_pids = bus
+        .store()
+        .terminal_session_pids()
+        .await
+        .context("reading terminal sessions")?;
+    supervisor.seed_terminal_pids(terminal_pids);
     for agent in reconcile(&bus)
         .await
         .context("reconciling unfinished agents")?

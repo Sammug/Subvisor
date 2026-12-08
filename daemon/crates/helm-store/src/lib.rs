@@ -253,6 +253,37 @@ impl Store {
         Ok(out)
     }
 
+    /// The `claude` pid and the time of the latest `session.started` of each
+    /// terminal session (`term_` agent) that has one with a pid. After a
+    /// restart, those processes are known sessions until their next hook
+    /// registers them again.
+    pub async fn terminal_session_pids(&self) -> Result<Vec<(u32, DateTime<Utc>)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT ts, payload FROM events e \
+             WHERE kind = 'session.started' AND substr(agent_id, 1, 5) = 'term_' \
+               AND seq = (SELECT MAX(seq) FROM events \
+                          WHERE agent_id = e.agent_id AND kind = 'session.started') \
+             ORDER BY seq ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let payload: String = row.try_get("payload")?;
+            let v: Value = serde_json::from_str(&payload)?;
+            let Some(pid) = v
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|p| u32::try_from(p).ok())
+            else {
+                continue;
+            };
+            let ts: String = row.try_get("ts")?;
+            out.push((pid, DateTime::parse_from_rfc3339(&ts)?.with_timezone(&Utc)));
+        }
+        Ok(out)
+    }
+
     /// Pauses a restart must keep: agent id and deadline (as stored) of each
     /// agent whose latest `pause.*` event is `pause.requested` with a
     /// deadline still in the future (ordered by that event).

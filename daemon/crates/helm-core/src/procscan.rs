@@ -6,7 +6,9 @@
 //! never read: `ps` is asked for `comm` (the executable) and nothing more.
 //!
 //! A `claude` does not count when
-//! - a reporting terminal session has its pid,
+//! - a reporting terminal session has its pid, or a terminal session in the
+//!   log does and the process started no later than that session (after a
+//!   daemon restart, until the session's next hook registers it again),
 //! - it is a Helm-run agent's process or a descendant of one (found by
 //!   ancestry from the daemon's own pid, so the adapters need not record
 //!   child pids), or
@@ -32,9 +34,31 @@ pub(crate) struct ProcRow {
     pub comm: String,
 }
 
-/// Looks up the unconnected sessions, given the pids of reporting terminal
-/// sessions. Blocking: it runs `ps` and `lsof`.
-pub(crate) type Scanner = Arc<dyn Fn(&HashSet<u32>) -> Vec<UnconnectedSession> + Send + Sync>;
+/// The `claude` processes that are terminal sessions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KnownPids {
+    /// Pids of live terminal sessions in this daemon run.
+    pub reporting: HashSet<u32>,
+    /// Pids of terminal sessions in the log, with when each session started.
+    pub logged: HashMap<u32, DateTime<Utc>>,
+}
+
+impl KnownPids {
+    /// Whether `row` is a known session's process. A logged pid counts only
+    /// for a process that started no later than its session (`lstart` has
+    /// whole seconds, so it never reads later): a reused pid does not.
+    fn covers(&self, row: &ProcRow) -> bool {
+        self.reporting.contains(&row.pid)
+            || self
+                .logged
+                .get(&row.pid)
+                .is_some_and(|started| row.started_at <= *started)
+    }
+}
+
+/// Looks up the unconnected sessions, given the known sessions' pids.
+/// Blocking: it runs `ps` and `lsof`.
+pub(crate) type Scanner = Arc<dyn Fn(&KnownPids) -> Vec<UnconnectedSession> + Send + Sync>;
 
 /// `lstart` is `Tue Dec  8 15:45:09 2026`, in local time.
 fn parse_lstart(fields: &[&str]) -> Option<DateTime<Utc>> {
@@ -90,7 +114,7 @@ pub(crate) fn descendants(rows: &[ProcRow], root: u32) -> HashSet<u32> {
 /// The pids of `claude` processes in `rows` that do not report to Helm.
 pub(crate) fn unconnected(
     rows: &[ProcRow],
-    known: &HashSet<u32>,
+    known: &KnownPids,
     helm_children: &HashSet<u32>,
 ) -> Vec<u32> {
     let claude: HashSet<u32> = rows
@@ -100,7 +124,7 @@ pub(crate) fn unconnected(
         .collect();
     rows.iter()
         .filter(|r| r.comm == "claude")
-        .filter(|r| !known.contains(&r.pid))
+        .filter(|r| !known.covers(r))
         .filter(|r| !helm_children.contains(&r.pid) && !helm_children.contains(&r.ppid))
         .filter(|r| !claude.contains(&r.ppid))
         .map(|r| r.pid)
@@ -155,7 +179,7 @@ pub(crate) fn system_scanner() -> Scanner {
 
 #[cfg(unix)]
 fn scan_system(
-    known: &HashSet<u32>,
+    known: &KnownPids,
     cwds: &Mutex<HashMap<(u32, DateTime<Utc>), String>>,
 ) -> Vec<UnconnectedSession> {
     let Some(text) = run_ps() else {
@@ -191,7 +215,7 @@ fn scan_system(
 
 #[cfg(not(unix))]
 fn scan_system(
-    _known: &HashSet<u32>,
+    _known: &KnownPids,
     _cwds: &Mutex<HashMap<(u32, DateTime<Utc>), String>>,
 ) -> Vec<UnconnectedSession> {
     Vec::new()
@@ -223,7 +247,7 @@ pub(crate) fn start_scan(sup: &Arc<Supervisor>, every: Duration, scanner: Scanne
                 sup.set_unconnected(Vec::new());
                 continue;
             }
-            let known = sup.reporting_terminal_pids();
+            let known = sup.known_terminal_pids();
             let scan = scanner.clone();
             if let Ok(found) = tokio::task::spawn_blocking(move || scan(&known)).await {
                 sup.set_unconnected(found);
@@ -303,13 +327,47 @@ garbage line
         let r = rows();
         let children = descendants(&r, 300);
         assert_eq!(children, HashSet::from([301, 302]));
-        let known = HashSet::from([200]);
+        let known = KnownPids {
+            reporting: HashSet::from([200]),
+            ..KnownPids::default()
+        };
         // 101 is a helper of 100, 200 reports, 302 is under helmd.
         assert_eq!(unconnected(&r, &known, &children), vec![100, 400]);
         assert_eq!(
-            unconnected(&r, &HashSet::new(), &HashSet::new()),
+            unconnected(&r, &KnownPids::default(), &HashSet::new()),
             vec![100, 200, 302, 400]
         );
+    }
+
+    /// F6: after a restart, a session in the log whose process is still
+    /// running is not unconnected; a process that reuses the pid of a session
+    /// started before it is.
+    #[test]
+    fn excludes_logged_sessions_still_running() {
+        let r = rows();
+        let start_of = |pid: u32| r.iter().find(|row| row.pid == pid).unwrap().started_at;
+        let known = KnownPids {
+            reporting: HashSet::new(),
+            logged: HashMap::from([
+                // Its session started 2 s after the process.
+                (100, start_of(100) + chrono::Duration::seconds(2)),
+                // In the same second (`lstart` has whole seconds).
+                (200, start_of(200)),
+                // A session of an earlier process with pid 400.
+                (400, start_of(400) - chrono::Duration::hours(1)),
+            ]),
+        };
+        assert_eq!(unconnected(&r, &known, &HashSet::new()), vec![302, 400]);
+    }
+
+    #[tokio::test]
+    async fn seeded_pids_are_known() {
+        let sup = sup().await;
+        let t = Utc::now();
+        sup.seed_terminal_pids(vec![(7, t - chrono::Duration::hours(1)), (7, t), (8, t)]);
+        let known = sup.known_terminal_pids();
+        assert!(known.reporting.is_empty());
+        assert_eq!(known.logged, HashMap::from([(7, t), (8, t)]));
     }
 
     async fn sup() -> Arc<Supervisor> {
@@ -358,7 +416,7 @@ garbage line
     #[test]
     #[ignore = "reads the real process table"]
     fn system_scan_smoke() {
-        let found = system_scanner()(&HashSet::new());
+        let found = system_scanner()(&KnownPids::default());
         eprintln!("{} unconnected claude process(es)", found.len());
         for s in &found {
             assert!(s.pid > 0 && s.started_at.ends_with('Z'));

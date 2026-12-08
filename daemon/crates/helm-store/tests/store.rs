@@ -225,3 +225,30 @@ async fn unreleased_pauses_ignores_released_and_expired() {
         ]
     );
 }
+
+#[tokio::test]
+async fn terminal_session_pids_are_the_latest_with_a_pid() {
+    let store = Store::open_memory().await.unwrap();
+    let started =
+        |pid: Option<u32>| json!({"sessionId": "s", "cwd": "/w", "origin": "terminal", "pid": pid});
+    for (agent, payload) in [
+        // Resumed in a new process: the latest one counts.
+        ("term_a", started(Some(100))),
+        ("term_a", started(Some(101))),
+        // No pid.
+        ("term_b", started(None)),
+        // Not a terminal session.
+        ("ag_c", started(Some(300))),
+        ("term_d", started(Some(400))),
+    ] {
+        store
+            .append(pause_draft(agent, EventKind::SessionStarted, payload))
+            .await
+            .unwrap();
+    }
+    let got = store.terminal_session_pids().await.unwrap();
+    let pids: Vec<u32> = got.iter().map(|(pid, _)| *pid).collect();
+    assert_eq!(pids, [101, 400]);
+    let now = chrono::Utc::now();
+    assert!(got.iter().all(|(_, ts)| *ts <= now));
+}

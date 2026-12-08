@@ -774,7 +774,9 @@ fn terminal_hook(event: &str, extra: Value) -> Value {
     for (k, v) in extra.as_object().unwrap() {
         payload[k] = v.clone();
     }
-    json!({"event": event, "payload": payload})
+    // From the current hooks template (an M1-era one passes no version).
+    json!({"event": event, "payload": payload,
+           "hooksTemplate": helm_protocol::HOOKS_TEMPLATE_VERSION})
 }
 
 /// Terminal-session control over RPC: queued messages, soft stop, and the
@@ -870,6 +872,11 @@ async fn agent_result_over_rpc() {
         .call("agent.result", json!({"agentId": "sub_nobody"}))
         .await;
     assert_eq!(r["error"]["code"], -32001, "{r}");
+    // A session-only method on a subagent (spec §5.4).
+    let r = c
+        .call("agent.inject", json!({"agentId": "sub_r2", "text": "hi"}))
+        .await;
+    assert_eq!(r["error"]["code"], -32016, "{r}");
 
     let r = c.call("agents.list", json!({})).await;
     let agents = r["result"]["agents"].as_array().unwrap();
