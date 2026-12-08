@@ -31,10 +31,12 @@ object AgentActions {
             if (s.state in HELM_STOPPABLE) out += Action.Stop
             if (s.state == AgentState.Idle) out += Action.Done
             if (ended && s.worktreePath != null) out += Action.RemoveWorktree
-        } else if (s.hasPid) {
-            // An idle session whose subagents still run: Stop stops everything in it (spec G4).
+        } else {
+            // A soft stop through the hooks: no pid needed. Also for an idle session whose subagents still run: Stop
+            // stops everything in it (spec G4).
             if (s.state in TERMINAL_STOPPABLE || children.any { it.state !in TERMINAL_STATES }) out += Action.Stop
-            if (!ended) {
+            // These signal the process.
+            if (s.hasPid && !ended) {
                 out += Action.EndSession
                 out += Action.TakeOver
             }

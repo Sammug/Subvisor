@@ -58,11 +58,11 @@ class AgentActionsTest {
             val expected = s in setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Idle)
             assertEquals("helm stop $s", expected, Action.Stop in AgentActions.available(helm(s)))
         }
-        // Stop: terminal in running|awaitingApproval with hasPid.
+        // Stop: terminal in running|awaitingApproval (a soft stop through hooks: no pid needed).
         for (s in AgentState.entries) {
             val expected = s in setOf(AgentState.Running, AgentState.AwaitingApproval)
             assertEquals("term stop $s", expected, Action.Stop in AgentActions.available(term(s)))
-            assertFalse("term stop $s without pid", Action.Stop in AgentActions.available(term(s, hasPid = false)))
+            assertEquals("term stop $s without pid", expected, Action.Stop in AgentActions.available(term(s, hasPid = false)))
         }
 
         // EndSession, TakeOver: terminal, not ended, with hasPid.
@@ -206,7 +206,7 @@ class AgentActionsTest {
         assertFalse(Action.Stop in AgentActions.available(idle))
         assertFalse(Action.Stop in AgentActions.available(idle, listOf(done)))
         assertTrue(Action.Stop in AgentActions.available(idle, listOf(done, running)))
-        assertFalse(Action.Stop in AgentActions.available(agent(AgentOrigin.Terminal, AgentState.Idle, hasPid = false), listOf(running)))
+        assertTrue(Action.Stop in AgentActions.available(agent(AgentOrigin.Terminal, AgentState.Idle, hasPid = false), listOf(running)))
         assertFalse(Action.Stop in AgentActions.available(agent(AgentOrigin.Terminal, AgentState.Completed, hasPid = true), listOf(done)))
     }
 }
