@@ -32,7 +32,8 @@ object AgentActions {
             if (s.state == AgentState.Idle) out += Action.Done
             if (ended && s.worktreePath != null) out += Action.RemoveWorktree
         } else if (s.hasPid) {
-            if (s.state in TERMINAL_STOPPABLE) out += Action.Stop
+            // An idle session whose subagents still run: Stop stops everything in it (spec G4).
+            if (s.state in TERMINAL_STOPPABLE || children.any { it.state !in TERMINAL_STATES }) out += Action.Stop
             if (!ended) {
                 out += Action.EndSession
                 out += Action.TakeOver

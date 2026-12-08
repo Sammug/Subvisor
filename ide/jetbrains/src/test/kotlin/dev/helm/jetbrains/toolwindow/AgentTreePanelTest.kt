@@ -84,6 +84,16 @@ class AgentTreePanelTest {
     }
 
     @Test
+    fun menu_target_row_is_identified() {
+        view.update(forest(agent("s1")), listOf(UnconnectedSession(cwd = "/work/app", pid = 7, startedAt = "2026-12-08T09:00:00Z")))
+        view.tree.selectionPath = view.pathOf("s1")
+        // The popup asks which row is under the pointer: a greyed one gets no menu (selection stays the agent's).
+        assertTrue(view.rowAt(0) is AgentRow)
+        assertTrue(view.rowAt(1) is UnconnectedRow)
+        assertNull(view.rowAt(5))
+    }
+
+    @Test
     fun agent_row_actions_come_from_the_node() {
         val running = agent("a", "s1")
         view.update(forest(agent("s1", state = AgentState.Idle), running), emptyList())

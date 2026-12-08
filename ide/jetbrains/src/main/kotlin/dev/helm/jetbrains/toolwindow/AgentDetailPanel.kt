@@ -297,7 +297,7 @@ internal class AgentDetailPanel(
             a.branch?.let { HelmBundle.message("detail.branch", it) },
             a.worktreePath?.let { HelmBundle.message("detail.worktree", it) },
         ).joinToString("  ·  ")
-        val available = AgentActions.available(a)
+        val available = AgentActions.available(a, connection.agents.value.values.filter { it.parentAgentId == a.agentId })
         val enabled = connected && a.agentId !in busy
         for ((action, b) in buttons) {
             b.isVisible = action in available

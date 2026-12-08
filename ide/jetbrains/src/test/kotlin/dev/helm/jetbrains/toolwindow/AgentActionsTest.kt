@@ -197,4 +197,16 @@ class AgentActionsTest {
         assertFalse(AgentActions.stopKills(sub(AgentState.Running, origin = AgentOrigin.Helm)))
         assertTrue(AgentActions.stopKills(helm(AgentState.Running)))
     }
+
+    @Test
+    fun idle_terminal_session_with_running_subagents_can_be_stopped() {
+        val running = sub(AgentState.Running)
+        val done = sub(AgentState.Completed)
+        val idle = agent(AgentOrigin.Terminal, AgentState.Idle, hasPid = true)
+        assertFalse(Action.Stop in AgentActions.available(idle))
+        assertFalse(Action.Stop in AgentActions.available(idle, listOf(done)))
+        assertTrue(Action.Stop in AgentActions.available(idle, listOf(done, running)))
+        assertFalse(Action.Stop in AgentActions.available(agent(AgentOrigin.Terminal, AgentState.Idle, hasPid = false), listOf(running)))
+        assertFalse(Action.Stop in AgentActions.available(agent(AgentOrigin.Terminal, AgentState.Completed, hasPid = true), listOf(done)))
+    }
 }

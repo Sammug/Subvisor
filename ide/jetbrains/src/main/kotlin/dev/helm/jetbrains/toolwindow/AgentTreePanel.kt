@@ -155,6 +155,9 @@ internal class AgentTreeView(val tree: JTree) {
 
     fun pathOf(agentId: String): TreePath? = nodeOf(agentId)?.let { TreePath(it.path) }
 
+    /** The row displayed at [row] (a tree row index), if any. */
+    fun rowAt(row: Int): TreeRow? = (tree.getPathForRow(row)?.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? TreeRow
+
     fun selectedRow(): AgentRow? = (tree.selectionPath?.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? AgentRow
 
     fun selectedAgentId(): String? = selectedRow()?.node?.agent?.agentId
@@ -276,7 +279,10 @@ internal class AgentTreePanel(
             private fun popup(e: MouseEvent) {
                 if (!e.isPopupTrigger) return
                 val row = tree.getClosestRowForLocation(e.x, e.y)
-                if (row >= 0 && tree.getRowBounds(row)?.let { e.y in it.y until it.y + it.height } == true) tree.setSelectionRow(row)
+                val over = row >= 0 && tree.getRowBounds(row)?.let { e.y in it.y until it.y + it.height } == true
+                // A greyed row has no actions, and must not leave the previous selection's in the menu.
+                if (over && view.rowAt(row) is UnconnectedRow) return
+                if (over) tree.setSelectionRow(row)
                 ActionManager.getInstance().createActionPopupMenu("HelmAgentTreePopup", actionsGroup).component.show(e.component, e.x, e.y)
             }
         })
