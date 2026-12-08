@@ -5,6 +5,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.extensions.PluginId
 import dev.helm.jetbrains.ui.notifySyncFailed
+import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
@@ -20,7 +21,10 @@ import dev.helm.protocol.HelloResult
 import dev.helm.protocol.SessionStartedPayload
 import dev.helm.protocol.Settings
 import dev.helm.protocol.StatePayload
+import dev.helm.protocol.SubagentStartedPayload
 import dev.helm.protocol.SubscribeParams
+import dev.helm.protocol.UnconnectedSession
+import dev.helm.protocol.UnconnectedSessionsResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -118,6 +122,15 @@ class HelmConnection internal constructor(
 
     /** The daemon's settings (`settings.get` on connect, then [settingsSaved]); null while not connected. */
     val daemonSettings: StateFlow<Settings?> = _settings.asStateFlow()
+
+    private val _unconnected = MutableStateFlow<List<UnconnectedSession>>(emptyList())
+
+    /**
+     * Claude Code sessions running in a terminal that don't report to Helm (`sessions.unconnected`), polled every
+     * 10 s while connected; empty otherwise. The daemon scans only while an approvals-capable client is connected,
+     * so the first result can be empty for up to 10 s.
+     */
+    val unconnected: StateFlow<List<UnconnectedSession>> = _unconnected.asStateFlow()
 
     /** Agents by id, in the order first seen. */
     val agents: StateFlow<Map<String, AgentSummary>> = _agents.asStateFlow()
@@ -330,6 +343,14 @@ class HelmConnection internal constructor(
                 _state.value = ConnState.Connected(info.copy(token = ""), settings.approvalsAvailable == true)
                 reached = true
                 LOG.info("connected to helmd on port ${info.port}")
+                launch {
+                    while (true) {
+                        refresh {
+                            _unconnected.value = client.request<JsonObject, UnconnectedSessionsResult>("sessions.unconnected", EMPTY).sessions
+                        }
+                        delay(UNCONNECTED_POLL)
+                    }
+                }
                 val cause = client.closed.await()
                 LOG.info("connection to helmd on port ${info.port} ended", cause)
                 coroutineContext.job.cancel()
@@ -343,6 +364,7 @@ class HelmConnection internal constructor(
         } finally {
             live = null
             _settings.value = null
+            _unconnected.value = emptyList()
             client.close()
             withContext(NonCancellable) {
                 fold.withLock {
@@ -418,7 +440,26 @@ class HelmConnection internal constructor(
                 )
             }
             EventKind.State -> decode(ev, StatePayload.serializer())?.let { a = a.copy(state = it.state) }
+            EventKind.SubagentStarted -> decode(ev, SubagentStartedPayload.serializer())?.let {
+                val parent = _agents.value[it.parentAgentId]
+                a = a.copy(
+                    kind = AgentKind.Subagent,
+                    parentAgentId = it.parentAgentId,
+                    title = it.description,
+                    subagentType = it.subagentType,
+                    model = it.model,
+                    background = it.background,
+                    startedAt = a.startedAt ?: ev.ts,
+                    cwd = a.cwd.ifEmpty { parent?.cwd.orEmpty() },
+                    repoRoot = a.repoRoot ?: parent?.repoRoot,
+                    origin = parent?.origin ?: a.origin,
+                )
+            }
             else -> {}
+        }
+        // Tool counts, the current tool and pause flags are not in the events: take them from agents.list.
+        if (ev.kind in LIVE_REFRESH_KINDS || ev.kind == EventKind.State && a.kind == AgentKind.Subagent) {
+            s.refreshAgents.trySend(Unit)
         }
         a = a.copy(lastActivity = ev.ts, pendingApprovals = pendingFor(ev.agentId))
         _agents.update { it + (ev.agentId to a) }
@@ -434,6 +475,7 @@ class HelmConnection internal constructor(
         queuedMessages = 0,
         state = AgentState.Created,
         title = "",
+        kind = if (ev.agentId.startsWith(SUBAGENT_PREFIX)) AgentKind.Subagent else null,
     )
 
     private fun addApproval(ev: Event, s: Sync) {
@@ -467,8 +509,21 @@ class HelmConnection internal constructor(
         val list = client.request<JsonObject, AgentsListResult>("agents.list", EMPTY)
         fold.withLock {
             for (listed in list.agents) {
-                if (listed.agentId !in incomplete) continue
                 val a = _agents.value[listed.agentId] ?: continue
+                if (listed.agentId !in incomplete) {
+                    // Known agents keep what the events gave them; only the live counters come from the list.
+                    _agents.update {
+                        it + (a.agentId to a.copy(
+                            toolCalls = listed.toolCalls,
+                            currentTool = listed.currentTool,
+                            pausing = listed.pausing,
+                            pauseDeadline = listed.pauseDeadline,
+                            resultAvailable = listed.resultAvailable,
+                            runningSubagents = listed.runningSubagents,
+                        ))
+                    }
+                    continue
+                }
                 _agents.update {
                     it + (a.agentId to listed.copy(
                         state = a.state,
@@ -499,6 +554,7 @@ class HelmConnection internal constructor(
         _syncError.value = null
         lastFailure = null
         _state.value = ConnState.Stopped
+        _unconnected.value = emptyList()
         fold.withLock {
             _approvals.value = emptyMap()
             _redacted.value = emptySet()
@@ -531,6 +587,11 @@ class HelmConnection internal constructor(
         private val UPGRADE_RETRIES = listOf(1.seconds, 2.seconds, 4.seconds)
         private const val PROTOCOL = 1L
         private const val TERMINAL_PREFIX = "term_"
+        private const val SUBAGENT_PREFIX = "sub_"
+        private val UNCONNECTED_POLL = 10.seconds
+        private val LIVE_REFRESH_KINDS = setOf(
+            EventKind.SubagentStarted, EventKind.SubagentResult, EventKind.PauseRequested, EventKind.PauseReleased,
+        )
         private const val MAX_NOTIFIED = 20
         private const val MAX_SYNC_MESSAGE = 300
         private val EMPTY = JsonObject(emptyMap())

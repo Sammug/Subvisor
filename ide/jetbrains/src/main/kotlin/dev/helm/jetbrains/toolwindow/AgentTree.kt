@@ -1,0 +1,167 @@
+package dev.helm.jetbrains.toolwindow
+
+import dev.helm.jetbrains.HelmBundle
+import dev.helm.jetbrains.daemon.TERMINAL_STATES
+import dev.helm.protocol.AgentKind
+import dev.helm.protocol.AgentState
+import dev.helm.protocol.AgentSummary
+import java.nio.file.InvalidPathException
+import java.nio.file.Path
+import java.time.Duration
+import java.time.Instant
+import java.time.format.DateTimeParseException
+
+// The daemon always sends the subagent fields, but they are nullable in the generated types: a null `kind` is a
+// session. Use these, never the raw fields or `kind != Session`.
+
+val AgentSummary.isSubagent: Boolean get() = kind == AgentKind.Subagent
+val AgentSummary.toolCallsOrZero: Long get() = toolCalls ?: 0
+val AgentSummary.isPausing: Boolean get() = pausing == true
+val AgentSummary.isBackground: Boolean get() = background == true
+val AgentSummary.hasResult: Boolean get() = resultAvailable == true
+val AgentSummary.runningSubagentsOrZero: Long get() = runningSubagents ?: 0
+
+/** An agent with its subagents (themselves nested the same way). */
+data class AgentNode(val agent: AgentSummary, val children: List<AgentNode>)
+
+/**
+ * The agents as a forest. Roots are sessions, and subagents whose parent isn't known; children are ordered by
+ * `startedAt`, roots by [sortAgents]. A root is listed when it or any descendant is [visible]; a child is listed
+ * when it or any of its descendants is.
+ */
+fun buildTree(agents: Collection<AgentSummary>, visible: (AgentSummary) -> Boolean): List<AgentNode> {
+    val byId = agents.associateBy { it.agentId }
+    val childrenOf = agents.filter { it.isSubagent && it.parentAgentId in byId && it.parentAgentId != it.agentId }
+        .groupBy { it.parentAgentId }
+    fun build(a: AgentSummary, seen: Set<String>): AgentNode? {
+        val kids = childrenOf[a.agentId].orEmpty()
+            .filter { it.agentId !in seen }
+            .sortedBy { instantOrEpoch(it.startedAt ?: it.lastActivity) }
+            .mapNotNull { build(it, seen + it.agentId) }
+        return if (visible(a) || kids.isNotEmpty()) AgentNode(a, kids) else null
+    }
+    val roots = agents.filter { !it.isSubagent || it.parentAgentId !in byId || it.parentAgentId == it.agentId }
+    return sortAgents(roots).mapNotNull { build(it, setOf(it.agentId)) }
+}
+
+/** The node's descendants: how many in all, and how many of them haven't finished. */
+fun subagentCounts(node: AgentNode): Pair<Int, Int> {
+    var total = 0
+    var running = 0
+    fun walk(n: AgentNode) {
+        for (c in n.children) {
+            total++
+            if (c.agent.state !in TERMINAL_STATES) running++
+            walk(c)
+        }
+    }
+    walk(node)
+    return total to running
+}
+
+/** `Paused · {m}m left` for a paused agent with a hold deadline (`pauseDeadline`, set when the hold began). */
+fun pauseLeft(a: AgentSummary, now: Instant): String? {
+    if (a.state != AgentState.Paused) return null
+    val deadline = a.pauseDeadline?.let(::instantOrNull) ?: return null
+    val seconds = maxOf(0L, Duration.between(now, deadline).seconds)
+    return HelmBundle.message("subagent.pausedLeft", ((seconds + 59) / 60).toString())
+}
+
+/** `waiting on 1 subagent`, `waiting on {n} subagents`: a session whose turn is over but whose subagents run on. */
+fun waitingText(n: Int): String = HelmBundle.message(if (n == 1) "subagent.waiting.one" else "subagent.waiting.many", n.toString())
+
+/** The agent's title; agents first seen through events have none yet. */
+internal fun displayTitle(a: AgentSummary): String = a.title.ifBlank { a.agentId }
+
+/** `approval (N)` while approvals are pending, else the state. */
+internal fun stateText(a: AgentSummary): String = when {
+    a.pendingApprovals > 0 -> HelmBundle.message("list.state.approval", a.pendingApprovals.toString())
+    a.state == AgentState.AwaitingApproval -> HelmBundle.message("list.state.awaitingApproval")
+    else -> a.state.value
+}
+
+/** Awaiting approval first, then running, then idle, then the rest; most recent activity first within each. */
+internal fun sortAgents(agents: Collection<AgentSummary>): List<AgentSummary> =
+    agents.sortedWith(compareBy<AgentSummary> { rank(it) }.thenByDescending { instantOrEpoch(it.lastActivity) })
+
+private fun rank(a: AgentSummary): Int = when {
+    a.pendingApprovals > 0 || a.state == AgentState.AwaitingApproval -> 0
+    a.state == AgentState.Running -> 1
+    a.state == AgentState.Idle -> 2
+    else -> 3
+}
+
+/** Whether the agent's `repoRoot` or `cwd` is under [basePath]. Everything is, without a base path. */
+internal fun inProject(a: AgentSummary, basePath: String?): Boolean {
+    if (basePath.isNullOrEmpty()) return true
+    val base = path(basePath) ?: return true
+    return listOfNotNull(a.repoRoot, a.cwd).any { p -> p.isNotEmpty() && path(p)?.startsWith(base) == true }
+}
+
+/**
+ * Whether the agent belongs to this project: under any of [bases] (the project path as opened and its canonical
+ * form), or in the project's git repository ([repoRoots], the root as Git4Idea reports it and its canonical form).
+ * The second covers worktree agents of a project in a subdirectory of its repository: they run under
+ * `<repo>/.helm/worktrees/<agentId>/…`, outside the project directory. Without a base path, every agent does.
+ */
+internal fun inThisProject(a: AgentSummary, bases: List<String>, repoRoots: List<String>): Boolean {
+    if (bases.isEmpty() || bases.any { inProject(a, it) }) return true
+    val root = a.repoRoot?.let(::path) ?: return false
+    return repoRoots.any { path(it) == root }
+}
+
+/**
+ * The agents to list, sorted: those not [hidden] ("Clear Finished") that are [inThisProject] (or all, with
+ * [showAll]), plus, whatever the filter, every agent with a pending approval (its card must be reachable) and every
+ * [pinned] one (picked by *Review*, *Send to Helm…* or Take over; picking one un-hides it).
+ */
+internal fun visibleAgents(
+    agents: Collection<AgentSummary>,
+    bases: List<String>,
+    showAll: Boolean,
+    hidden: Set<String>,
+    repoRoots: List<String> = emptyList(),
+    pinned: Set<String> = emptySet(),
+): List<AgentSummary> = sortAgents(
+    agents.filter { a ->
+        a.agentId !in hidden &&
+            (a.agentId in pinned || showAll || a.pendingApprovals > 0 || inThisProject(a, bases, repoRoots))
+    },
+)
+
+/** `now`, `12s`, `3m`, `1h`, `2d`; empty when [ts] doesn't parse. */
+internal fun relativeTime(ts: String, now: Instant): String {
+    val t = instantOrNull(ts) ?: return ""
+    val s = Duration.between(t, now).seconds
+    // Plain strings, not MessageFormat numbers: no locale grouping.
+    return when {
+        s < 5 -> HelmBundle.message("time.now")
+        s < 60 -> HelmBundle.message("time.seconds", s.toString())
+        s < 3600 -> HelmBundle.message("time.minutes", (s / 60).toString())
+        s < 86400 -> HelmBundle.message("time.hours", (s / 3600).toString())
+        else -> HelmBundle.message("time.days", (s / 86400).toString())
+    }
+}
+
+internal fun path(s: String): Path? = try {
+    Path.of(s).normalize()
+} catch (_: InvalidPathException) {
+    null
+}
+
+/** [p] with symlinks resolved (I/O: not on the EDT), or null when it doesn't exist. */
+internal fun realPath(p: String): String? = try {
+    Path.of(p).toRealPath().toString()
+} catch (_: java.io.IOException) {
+    null
+} catch (_: InvalidPathException) {
+    null
+}
+
+private fun instantOrNull(ts: String): Instant? = try {
+    Instant.parse(ts)
+} catch (_: DateTimeParseException) {
+    null
+}
+
+private fun instantOrEpoch(ts: String): Instant = instantOrNull(ts) ?: Instant.EPOCH

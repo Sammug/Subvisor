@@ -1,5 +1,6 @@
 package dev.helm.jetbrains.rpc
 
+import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.Approval
 import dev.helm.protocol.ApprovalDecision
@@ -7,6 +8,8 @@ import dev.helm.protocol.ApprovalRespondParams
 import dev.helm.protocol.DaemonInfo
 import dev.helm.protocol.Event
 import dev.helm.protocol.EventKind
+import dev.helm.protocol.HookReportParams
+import dev.helm.protocol.HookReportResult
 import dev.helm.protocol.StatePayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +21,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
@@ -205,5 +211,65 @@ class HelmConnectionIT {
             throw AssertionError("expected NotConnected")
         } catch (_: NotConnected) {
         }
+    }
+
+    /**
+     * A terminal session's Agent call and its `SubagentStart` (shapes as recorded in the daemon's
+     * `fixtures/subagents/hooks-foreground.jsonl`) show up as a subagent of the session, and the unconnected list
+     * is polled (empty here: no Claude process runs on this machine's fake setup).
+     */
+    @Test
+    fun subagent_started_event_adds_placeholder(): Unit = runBlocking {
+        val info = startDaemon()
+        val conn = connection()
+        connected(conn, info.pid)
+        val client = daemon.client(scope, approvals = true)
+        try {
+            val session = "f7901dce-a524-496b-a302-4071fb8a77b9"
+            fun hook(event: String, extra: JsonObjectBuilder.() -> Unit = {}) = HookReportParams(
+                event = event,
+                payload = buildJsonObject {
+                    put("session_id", session)
+                    put("cwd", tmp.root.path)
+                    put("hook_event_name", event)
+                    extra()
+                },
+            )
+            client.request<HookReportParams, HookReportResult>("hook.report", hook("SessionStart"))
+            client.request<HookReportParams, HookReportResult>(
+                "hook.report",
+                hook("PreToolUse") {
+                    put("tool_name", "Agent")
+                    put("tool_use_id", "toolu_01U1UcUMKYtzJWMAaQGdujGi")
+                    put(
+                        "tool_input",
+                        buildJsonObject {
+                            put("description", "Subagent A")
+                            put("prompt", "Run echo A-1, then reply: done A")
+                            put("subagent_type", "general-purpose")
+                            put("run_in_background", false)
+                        },
+                    )
+                },
+            )
+            client.request<HookReportParams, HookReportResult>(
+                "hook.report",
+                hook("SubagentStart") {
+                    put("agent_id", "a0225e104640e7f68")
+                    put("agent_type", "general-purpose")
+                },
+            )
+        } finally {
+            client.close()
+        }
+        val agents = withTimeout(5.seconds) { conn.agents.first { m -> m.values.any { it.kind == AgentKind.Subagent && it.parentAgentId != null } } }
+        val sub = agents.values.single { it.kind == AgentKind.Subagent }
+        assertEquals("sub_a0225e104640e7f68", sub.agentId)
+        assertEquals(agents.values.single { it.kind == AgentKind.Session }.agentId, sub.parentAgentId)
+        assertEquals("general-purpose", sub.subagentType)
+        assertEquals("Subagent A", sub.title)
+        // agents.list completes it (the daemon always reports the counters).
+        withTimeout(5.seconds) { conn.agents.first { it[sub.agentId]?.toolCalls != null } }
+        assertTrue(conn.unconnected.value.isEmpty())
     }
 }
