@@ -28,6 +28,7 @@
         <postStartupActivity implementation="dev.helm.jetbrains.approvals.HelmApprovalsStartup"/>
         <!-- Agents' worktrees (<repo>/.helm/worktrees) are copies of the repository: not indexed. -->
         <directoryIndexExcludePolicy implementation="dev.helm.jetbrains.worktrees.HelmWorktreesExcludePolicy"/>
+        <fileEditorProvider implementation="dev.helm.jetbrains.board.BoardEditorProvider"/>
         <toolWindow id="Helm" anchor="bottom" icon="AllIcons.Toolwindows.ToolWindowMessages" doNotActivateOnStart="true"
                     factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
     </extensions>
@@ -67,7 +68,7 @@
             <action id="Helm.PauseAll" class="dev.helm.jetbrains.toolwindow.PauseAllAction"/>
             <action id="Helm.ResumeAll" class="dev.helm.jetbrains.toolwindow.ResumeAllAction"/>
             <separator/>
-            <action id="Helm.OpenBoard" class="dev.helm.jetbrains.toolwindow.OpenBoardAction"/>
+            <action id="Helm.OpenBoard" class="dev.helm.jetbrains.toolwindow.OpenBoardAction" icon="AllIcons.Actions.GroupByModule"/>
         </group>
     </actions>
 </idea-plugin>

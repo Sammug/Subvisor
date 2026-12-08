@@ -4,8 +4,6 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.components.serviceIfCreated
@@ -30,11 +28,9 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -84,12 +80,7 @@ class HelmToolWindowHost {
 
 internal class HelmToolWindowPanel(private val project: Project) : Disposable {
     // Background by default; UI work switches to the EDT. Non-modal: the output view writes its document there.
-    private val scope = project.service<HelmProjectScope>().cs.let { parent ->
-        CoroutineScope(
-            parent.coroutineContext + SupervisorJob(parent.coroutineContext.job) + Dispatchers.Default +
-                ModalityState.nonModal().asContextElement(),
-        )
-    }
+    private val scope = uiScope(project)
     internal lateinit var tree: AgentTreePanel
         private set
     private val detail = AgentDetailPanel(project, scope) { id -> tree.select(id) }.also { Disposer.register(this, it) }

@@ -1,13 +1,9 @@
 package dev.helm.jetbrains.toolwindow
 
 import com.intellij.icons.AllIcons
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionGroup
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.IconLoader
@@ -19,7 +15,6 @@ import com.intellij.ui.treeStructure.Tree
 import com.intellij.util.ui.JBUI
 import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.daemon.TERMINAL_STATES
-import dev.helm.jetbrains.dispatch.HelmGitInfo
 import dev.helm.jetbrains.hooks.HooksManager
 import dev.helm.jetbrains.hooks.showTerminalHint
 import dev.helm.jetbrains.rpc.ConnState
@@ -34,7 +29,6 @@ import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentStateResult
 import dev.helm.protocol.AgentSummary
 import dev.helm.protocol.UnconnectedSession
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -46,7 +40,6 @@ import kotlinx.coroutines.withContext
 import java.awt.BorderLayout
 import java.awt.event.MouseEvent
 import java.time.Instant
-import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JTree
@@ -206,11 +199,9 @@ internal class AgentTreePanel(
     /** When [pendingSelect] was asked for (`System.nanoTime`); it is given up after [PENDING_SELECT_TTL]. */
     private var pendingSince = 0L
 
-    /** The project's base path as opened and, once resolved off the EDT, its canonical form (symlinks resolved). */
-    private val bases = MutableStateFlow(listOfNotNull(project.basePath?.let { path(it)?.toString() }))
-
-    /** The project's git repository root (and its canonical form), resolved off the EDT; empty until Git knows it. */
-    private val repoRoots = MutableStateFlow<List<String>>(emptyList())
+    private val filter = ProjectFilter(project, scope)
+    private val bases = filter.bases
+    private val repoRoots = filter.repoRoots
 
     val component: JComponent = JPanel(BorderLayout()).apply {
         val actions = ActionManager.getInstance().getAction(ACTIONS_ID) as ActionGroup
@@ -240,18 +231,6 @@ internal class AgentTreePanel(
             // `helm hooks status` runs `claude`: app-wide and rate-limited, never on the tick (see HooksManager).
             hooks.refreshIfStale(HooksManager.SHOWN_MAX_AGE)
             hooks.cached.collect { tick.value++ }
-        }
-        scope.launch(Dispatchers.IO) {
-            val real = project.basePath?.let(::realPath) ?: return@launch
-            bases.value = (bases.value + real).distinct()
-        }
-        scope.launch(Dispatchers.IO) {
-            // Git4Idea finds the repositories after the project opens: look again until it has, then now and then.
-            while (!project.isDisposed) {
-                val root = HelmGitInfo.repoRoot(project)
-                repoRoots.value = listOfNotNull(root, root?.let(::realPath)).distinct()
-                delay(if (root == null) REPO_RETRY else REPO_REFRESH)
-            }
         }
         scope.launch {
             combine(
@@ -333,24 +312,7 @@ internal class AgentTreePanel(
 
     /** A pause or resume of a session reaches its subagents in the daemon: one call whatever the row. */
     private fun call(method: String, a: AgentSummary, labelKey: String) {
-        project.service<HelmProjectScope>().cs.launch {
-            try {
-                connection.call<AgentIdParams, AgentStateResult>(method, AgentIdParams(a.agentId))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                withContext(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
-                    if (project.isDisposed) return@withContext
-                    NotificationGroupManager.getInstance().getNotificationGroup("Helm")
-                        .createNotification(
-                            displayTitle(a),
-                            HelmBundle.message("detail.failed", HelmBundle.message(labelKey), AgentActions.describe(e)),
-                            NotificationType.WARNING,
-                        )
-                        .notify(project)
-                }
-            }
-        }
+        runAgentAction(project, a, labelKey) { connection.call<AgentIdParams, AgentStateResult>(method, AgentIdParams(a.agentId)) }
     }
 
     private class View(
@@ -470,25 +432,8 @@ internal class AgentTreePanel(
         /** The action group of the toolbar and the context menu (plugin.xml). */
         const val ACTIONS_ID = "Helm.AgentTree"
         val TICK = 15.seconds
-        val REPO_RETRY = 5.seconds
-        val REPO_REFRESH = 60.seconds
         val THROTTLE = 250.milliseconds
         const val TITLE_MAX = 60
         val PENDING_SELECT_TTL = 10.seconds
-
-        fun stateIcon(a: AgentSummary): Icon = when {
-            a.pendingApprovals > 0 || a.state == AgentState.AwaitingApproval -> AllIcons.General.Warning
-            a.isPausing -> AllIcons.Actions.Pause
-            else -> when (a.state) {
-                AgentState.Running -> AllIcons.Actions.Execute
-                AgentState.Idle, AgentState.Paused -> AllIcons.Actions.Pause
-                AgentState.Created -> AllIcons.RunConfigurations.TestNotRan
-                AgentState.Completed -> AllIcons.RunConfigurations.TestPassed
-                AgentState.Failed -> AllIcons.RunConfigurations.TestFailed
-                AgentState.Killed -> AllIcons.RunConfigurations.TestTerminated
-                AgentState.Ended -> AllIcons.RunConfigurations.TestIgnored
-                AgentState.AwaitingApproval -> AllIcons.General.Warning
-            }
-        }
     }
 }
