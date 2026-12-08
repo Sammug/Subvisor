@@ -611,10 +611,10 @@ impl Supervisor {
     }
 
     /// Subagent `sub_id` finishes, under `transitions`: a pause still open
-    /// is closed (see [`Supervisor::close_pause_locked`]), then
-    /// `subagent.result {text, status}` (redacted) if `result` is given, then
-    /// `state` (with `reason`) if `state` is given. Nothing if `state` is
-    /// given but the subagent has already finished.
+    /// is closed (see [`Supervisor::close_pause_locked`]) and its approvals
+    /// are cancelled, then `subagent.result {text, status}` (redacted) if
+    /// `result` is given, then `state` (with `reason`) if `state` is given.
+    /// Nothing if `state` is given but the subagent has already finished.
     async fn finish_subagent_locked(
         &self,
         sub_id: &str,
@@ -631,8 +631,10 @@ impl Supervisor {
             if !live {
                 return;
             }
-            // A subagent that ended makes no more calls; nothing may stay held.
+            // A subagent that ended makes no more calls; nothing may stay
+            // held or wait for an answer.
             self.close_pause_locked(sub_id).await;
+            self.approvals().cancel_agent(sub_id);
         }
         let published = {
             let mut reg = self.registry();

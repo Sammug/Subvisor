@@ -311,6 +311,10 @@ struct AgentEntry {
     /// When the session's latest hook arrived, from its main thread or any
     /// of its subagents (see [`crate::subagents`] on staleness).
     last_hook: Option<DateTime<Utc>>,
+    /// The latest [`RECENT_PRE_TOOLS`] `PreToolUse` hooks of the session,
+    /// oldest first, each with the subagent that made it (`None` for the
+    /// main thread), for matching a `PermissionRequest` to its call.
+    recent_pre_tools: VecDeque<(ToolUse, Option<String>)>,
 }
 
 /// Pause flags of a Helm-run agent's main thread, held at its next
@@ -403,9 +407,6 @@ impl ToolUse {
 /// control Helm has asked for (see [`crate::terminal`]).
 #[derive(Default)]
 struct TerminalSession {
-    /// The latest [`RECENT_PRE_TOOLS`] `PreToolUse` calls, oldest first, each
-    /// with the subagent that made it (`None` for the main thread).
-    recent_pre_tools: VecDeque<(ToolUse, Option<String>)>,
     /// Approvals Helm is waiting on, with the call each is about.
     pending: Vec<(String, ToolUse)>,
     /// Messages to deliver at the next `Stop`, oldest first.
@@ -708,19 +709,7 @@ impl Supervisor {
             if e.state.is_terminal() || e.cancel.is_cancelled() {
                 return None;
             }
-            // Nobody could answer: no decision, which the CLI turns into a denial.
-            let helm_wait = if e.dispatcher_approvals || self.approvals_capable_clients() > 0 {
-                WaitPolicy::UntilAnswered
-            } else {
-                WaitPolicy::NoWait
-            };
-            let target = ApprovalTarget {
-                task_id: e.task_id.clone(),
-                provider: e.provider.clone(),
-                model: e.model.clone(),
-                cancel: e.cancel.clone(),
-                helm_wait,
-            };
+            let target = self.approval_target(e);
             if e.finish_requested {
                 return Some(ApprovalGate::Stopping(target));
             }
@@ -739,6 +728,42 @@ impl Supervisor {
             eprintln!("supervisor: failed to publish awaitingApproval for {agent_id}: {e}");
         }
         Some(ApprovalGate::Ask(target))
+    }
+
+    /// What a Helm-run agent's permission request needs: its stamps, cancel
+    /// token and wait policy.
+    fn approval_target(&self, e: &AgentEntry) -> ApprovalTarget {
+        // Nobody could answer: no decision, which the CLI turns into a denial.
+        let helm_wait = if e.dispatcher_approvals || self.approvals_capable_clients() > 0 {
+            WaitPolicy::UntilAnswered
+        } else {
+            WaitPolicy::NoWait
+        };
+        ApprovalTarget {
+            task_id: e.task_id.clone(),
+            provider: e.provider.clone(),
+            model: e.model.clone(),
+            cancel: e.cancel.clone(),
+            helm_wait,
+        }
+    }
+
+    /// A permission request of a subagent of Helm-run agent `agent_id`: as
+    /// [`Supervisor::begin_approval`], but the agent's state is left alone
+    /// (its main thread is not the one waiting), so there is no
+    /// [`Supervisor::end_approval`] to pair with it.
+    pub(crate) fn subagent_approval_gate(&self, agent_id: &str) -> Option<ApprovalGate> {
+        let agents = self.lock();
+        let e = agents.get(agent_id)?;
+        if e.state.is_terminal() || e.cancel.is_cancelled() {
+            return None;
+        }
+        let target = self.approval_target(e);
+        Some(if e.finish_requested {
+            ApprovalGate::Stopping(target)
+        } else {
+            ApprovalGate::Ask(target)
+        })
     }
 
     /// A `PermissionRequest` hook ended. When it was the last one, leave
@@ -995,6 +1020,7 @@ impl Supervisor {
                         background_tasks: 0,
                         main_pause: MainThreadPause::default(),
                         last_hook: None,
+                        recent_pre_tools: VecDeque::new(),
                     },
                 );
             }
@@ -1837,6 +1863,7 @@ impl Supervisor {
                     background_tasks: 0,
                     main_pause: MainThreadPause::default(),
                     last_hook: None,
+                    recent_pre_tools: VecDeque::new(),
                 },
             );
             SessionStartedPayload {
@@ -1990,54 +2017,46 @@ impl Supervisor {
         self.terminal_running(agent_id).await;
     }
 
-    /// `PreToolUse` (by `subagent`, if any): remember the call, for
-    /// correlating a following `PermissionRequest`. It settles no pending
-    /// approval: parallel tool calls and subagents report `PreToolUse` under
-    /// the same session id. Returns whether a soft stop is requested (the
-    /// call is to be denied).
-    pub(crate) fn terminal_pre_tool(
+    /// `PreToolUse` of session `agent_id` (a terminal session or a Helm-run
+    /// agent), by `subagent` if any: remember the call, for correlating a
+    /// following `PermissionRequest`. It settles no pending approval:
+    /// parallel tool calls and subagents report `PreToolUse` under the same
+    /// session. Returns whether a terminal session's soft stop is requested
+    /// (the call is to be denied).
+    pub(crate) fn record_pre_tool(
         &self,
         agent_id: &str,
         tool: ToolUse,
         subagent: Option<&str>,
     ) -> bool {
-        match self
-            .lock()
-            .get_mut(agent_id)
-            .and_then(|e| e.terminal.as_mut())
-        {
-            Some(t) => {
-                if t.recent_pre_tools.len() == RECENT_PRE_TOOLS {
-                    t.recent_pre_tools.pop_front();
-                }
-                t.recent_pre_tools
-                    .push_back((tool, subagent.map(str::to_string)));
-                t.stop_requested
-            }
-            None => false,
+        let mut agents = self.lock();
+        let Some(e) = agents.get_mut(agent_id) else {
+            return false;
+        };
+        if e.recent_pre_tools.len() == RECENT_PRE_TOOLS {
+            e.recent_pre_tools.pop_front();
         }
+        e.recent_pre_tools
+            .push_back((tool, subagent.map(str::to_string)));
+        e.terminal.as_ref().is_some_and(|t| t.stop_requested)
     }
 
-    /// The `PreToolUse` a terminal session's `PermissionRequest` for `tool`
-    /// (which has no id) is about: the newest remembered call with the same
-    /// name and input (ADR-0003 decision 3). Returns `tool` with that call's
-    /// id, and the subagent that made it (`None`: the main thread, or no
-    /// match).
-    pub(crate) fn terminal_pre_tool_of(
+    /// The `PreToolUse` a session's `PermissionRequest` for `tool` (which
+    /// has no id) is about: the newest remembered call with the same name and
+    /// input (ADR-0003 decision 3). Returns `tool` with that call's id, and
+    /// the subagent that made it (`None`: the main thread, or no match).
+    pub(crate) fn pre_tool_of(
         &self,
         agent_id: &str,
         mut tool: ToolUse,
     ) -> (ToolUse, Option<String>) {
         let agents = self.lock();
-        let found = agents
-            .get(agent_id)
-            .and_then(|e| e.terminal.as_ref())
-            .and_then(|t| {
-                t.recent_pre_tools
-                    .iter()
-                    .rev()
-                    .find(|(pre, _)| pre.name == tool.name && pre.input == tool.input)
-            });
+        let found = agents.get(agent_id).and_then(|e| {
+            e.recent_pre_tools
+                .iter()
+                .rev()
+                .find(|(pre, _)| pre.name == tool.name && pre.input == tool.input)
+        });
         let Some((pre, subagent)) = found else {
             return (tool, None);
         };
@@ -2091,7 +2110,7 @@ impl Supervisor {
 
     /// Register a terminal session's approval `req` (the session's, or a
     /// subagent's: `req.agent_id`) for `tool`, matched by
-    /// [`Supervisor::terminal_pre_tool_of`]. The session correlates it with
+    /// [`Supervisor::pre_tool_of`]. The session correlates it with
     /// its terminal answers either way. Done under the registry lock, so a
     /// terminal answer arriving at any point after this finds the approval.
     pub(crate) fn terminal_register_approval(

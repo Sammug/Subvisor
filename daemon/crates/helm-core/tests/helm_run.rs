@@ -528,3 +528,116 @@ async fn sibling_hooks_keep_quiet_helm_run_subagent_alive() {
     .await;
     fake.open_gate();
 }
+
+/// A permission request from a Helm-run agent, waiting for its answer.
+fn ask(
+    sup: &Arc<Supervisor>,
+    agent: &str,
+    payload: Value,
+) -> tokio::task::JoinHandle<HookReportResult> {
+    let (sup, agent) = (sup.clone(), agent.to_string());
+    tokio::spawn(async move {
+        let p = HookReportParams {
+            event: "PermissionRequest".into(),
+            payload,
+            helm_agent_id: Some(agent),
+            claude_pid: None,
+        };
+        let ctx = RequestCtx {
+            conn_closed: CancellationToken::new(),
+            approvals_capable: true,
+        };
+        handle_hook(&sup, p, ctx).await
+    })
+}
+
+fn permission(claude_id: Option<&str>, command: &str) -> Value {
+    hook(
+        "PermissionRequest",
+        claude_id,
+        json!({"tool_name": "Bash", "tool_input": {"command": command}}),
+    )
+}
+
+fn pre_tool(claude_id: Option<&str>, command: &str) -> Value {
+    hook(
+        "PreToolUse",
+        claude_id,
+        json!({"tool_name": "Bash", "tool_input": {"command": command}, "tool_use_id": command}),
+    )
+}
+
+/// The one pending approval, once it is there.
+async fn one_pending(sup: &Supervisor) -> helm_protocol::rpc::Approval {
+    wait_for("an approval", async || sup.approvals().pending().len() == 1).await;
+    sup.approvals().pending().remove(0)
+}
+
+async fn answered(h: tokio::task::JoinHandle<HookReportResult>) -> Value {
+    let r = tokio::time::timeout(Duration::from_secs(2), h)
+        .await
+        .expect("the request was not answered")
+        .unwrap();
+    r.output.expect("no decision")["hookSpecificOutput"]["decision"]["behavior"].clone()
+}
+
+/// An approval requested inside a Helm-run subagent belongs to that
+/// subagent (spec §5.3), named by the request's `agent_id` or by its
+/// matching `PreToolUse`; the session's state is left alone. Stopping the
+/// subagent denies it. The main thread's request is still the session's.
+#[tokio::test]
+async fn helm_run_subagent_approval_belongs_to_subagent() {
+    let (sup, bus, fake) = setup(SupervisorConfig::default(), None).await;
+    let id = sup
+        .dispatch_from(dispatch_params(false), true)
+        .await
+        .unwrap()
+        .agent_id;
+    first_turn_done(&sup, &bus, &id).await;
+    report(
+        &sup,
+        &id,
+        hook("SubagentStart", Some(CLAUDE_SUB), json!({})),
+    )
+    .await;
+
+    // Named by `agent_id`.
+    report(&sup, &id, pre_tool(Some(CLAUDE_SUB), "ls")).await;
+    let h = ask(&sup, &id, permission(Some(CLAUDE_SUB), "ls"));
+    let ap = one_pending(&sup).await;
+    assert_eq!((ap.agent_id.as_str(), ap.origin), (SUB, AgentOrigin::Helm));
+    assert_eq!(summary(&sup, SUB).pending_approvals, 1);
+    assert_eq!(summary(&sup, &id).pending_approvals, 0);
+    assert_eq!(sup.state(&id), Some(AgentState::Idle));
+    sup.approvals()
+        .respond(
+            &ap.approval_id,
+            helm_protocol::ApprovalDecision::Allow,
+            None,
+        )
+        .unwrap();
+    assert_eq!(answered(h).await, "allow");
+
+    // Matched by its `PreToolUse`; the main thread made an identical call
+    // earlier, the subagent the newest.
+    report(&sup, &id, pre_tool(None, "pwd")).await;
+    report(&sup, &id, pre_tool(Some(CLAUDE_SUB), "pwd")).await;
+    let h = ask(&sup, &id, permission(None, "pwd"));
+    let ap = one_pending(&sup).await;
+    assert_eq!(ap.agent_id, SUB);
+    // Stopping the subagent denies its request at once.
+    sup.stop(SUB).await.unwrap();
+    assert_eq!(answered(h).await, "deny");
+    assert!(sup.approvals().pending().is_empty());
+
+    // The main thread's own request is the session's.
+    report(&sup, &id, pre_tool(None, "date")).await;
+    let h = ask(&sup, &id, permission(None, "date"));
+    let ap = one_pending(&sup).await;
+    assert_eq!(ap.agent_id, id);
+    sup.approvals()
+        .respond(&ap.approval_id, helm_protocol::ApprovalDecision::Deny, None)
+        .unwrap();
+    assert_eq!(answered(h).await, "deny");
+    fake.open_gate();
+}

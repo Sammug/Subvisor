@@ -542,7 +542,8 @@ impl Supervisor {
     }
 
     /// Stop subagent `agent_id`: its next `PreToolUse` is denied (a held one
-    /// at once), and its `SubagentStop` records it `killed`.
+    /// at once), an approval it waits on is cancelled, and its `SubagentStop`
+    /// records it `killed`.
     pub(crate) async fn stop_subagent(
         &self,
         agent_id: &str,
@@ -567,6 +568,9 @@ impl Supervisor {
         if state.is_terminal() {
             return Some(Err(SupervisorError::AgentNotRunning(state)));
         }
+        // Its approvals waiting in Helm are moot: denied (Helm-run) or left to
+        // the terminal prompt.
+        self.approvals().cancel_agent(agent_id);
         self.unpause(agent_id, Release::Stop).await;
         Some(Ok(self
             .subagent_control(agent_id, |c| *c.state)

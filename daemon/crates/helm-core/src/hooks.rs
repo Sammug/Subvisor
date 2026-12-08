@@ -9,7 +9,8 @@
 //! hooks fired inside a subagent drive that subagent, with the Helm agent as
 //! its session, as for a terminal session; the main thread's `PreToolUse` is
 //! held while Pause All holds it, and an Agent/Task call it makes is pending
-//! for the subagent it starts. Every other hook of theirs is ignored.
+//! for the subagent it starts. A permission request made inside a subagent
+//! is that subagent's approval. Every other hook of theirs is ignored.
 //! Terminal sessions
 //! (`helmAgentId` absent) are registered and driven from their hooks, and
 //! their permission requests go to the IDE first while the terminal prompt
@@ -150,6 +151,7 @@ async fn helm_agent_hook(
     let Some(tool) = tool_use(payload) else {
         return answer(None);
     };
+    sup.record_pre_tool(&agent_id, tool.clone(), None);
     match sup
         .pre_tool_control(&agent_id, &agent_id, None, &tool)
         .await
@@ -164,7 +166,10 @@ async fn helm_agent_hook(
     }
 }
 
-/// A Helm-run agent's `PermissionRequest`.
+/// A Helm-run agent's `PermissionRequest`. One made inside a subagent (its
+/// payload's `agent_id`, else the subagent whose matching `PreToolUse` came
+/// last) is that subagent's approval, and leaves the agent's state alone
+/// (spec §5.3); otherwise the agent waits in `awaitingApproval`.
 async fn helm_agent_permission(
     sup: Arc<Supervisor>,
     agent_id: String,
@@ -173,36 +178,50 @@ async fn helm_agent_permission(
     cancel: CancellationToken,
 ) -> Option<Value> {
     let tool = tool_use(&p.payload)?;
-    let gate = sup.begin_approval(&agent_id).await?;
+    let (tool, matched) = sup.pre_tool_of(&agent_id, tool);
+    let live = sup.live_subagents(&agent_id);
+    let subagent = str_field(&p.payload, "agent_id")
+        .and_then(subagent_id)
+        .filter(|s| live.contains(s))
+        .or_else(|| matched.filter(|s| live.contains(s)));
+    let gate = match &subagent {
+        Some(_) => sup.subagent_approval_gate(&agent_id)?,
+        None => sup.begin_approval(&agent_id).await?,
+    };
     let (target, stopping) = match gate {
         ApprovalGate::Ask(t) => (t, false),
         ApprovalGate::Stopping(t) => (t, true),
     };
+    let (owner, model) = match &subagent {
+        Some(sub) => (sub.clone(), sup.subagent_model(sub).or(target.model)),
+        None => (agent_id.clone(), target.model),
+    };
     let req = NewApproval {
-        agent_id: agent_id.clone(),
+        agent_id: owner.clone(),
         tool_name: tool.name,
         tool_input: tool.input,
         file_path: None,
         origin: AgentOrigin::Helm,
         task_id: target.task_id,
         provider: target.provider,
-        model: target.model,
+        model,
     };
     if stopping {
         // Recorded like any request, and denied with the stopping message.
         let registered = sup.approvals().register(req);
-        sup.approvals().cancel_agent(&agent_id);
+        sup.approvals().cancel_agent(&owner);
         let outcome = registered.wait(WaitPolicy::NoWait, cancel).await;
         return permission_output(&outcome);
     }
-    // `running → awaitingApproval`, wait for the answer (until the hook's
-    // connection closes, the agent is stopped, or a client answers; not at
-    // all if nobody can answer: `target.helm_wait`), then back. Registered
-    // before the watcher starts, so an agent stopped from here on resolves it
-    // as `agentStopped`. The same request reported twice (two copies of the
-    // plugin) joins the first: one card, one answer for both hooks.
+    // `running → awaitingApproval` (the main thread's), wait for the answer
+    // (until the hook's connection closes, the agent or subagent is stopped,
+    // or a client answers; not at all if nobody can answer:
+    // `target.helm_wait`), then back. Registered before the watcher starts,
+    // so an agent stopped from here on resolves it as `agentStopped`. The
+    // same request reported twice (two copies of the plugin) joins the
+    // first: one card, one answer for both hooks.
     let registration = sup.approvals().register_or_join(req);
-    let watcher = watch(&sup, &agent_id, ctx.conn_closed, target.cancel, &cancel);
+    let watcher = watch(&sup, &owner, ctx.conn_closed, target.cancel, &cancel);
     let outcome = match registration {
         Registration::New(registered) => {
             Some(registered.wait(target.helm_wait, cancel.clone()).await)
@@ -211,7 +230,9 @@ async fn helm_agent_permission(
     };
     cancel.cancel();
     watcher.abort();
-    sup.end_approval(&agent_id).await;
+    if subagent.is_none() {
+        sup.end_approval(&agent_id).await;
+    }
     permission_output(&outcome?)
 }
 
@@ -302,7 +323,7 @@ async fn terminal_hook(
         }
         "PreToolUse" => {
             let tool = tool_use(payload)?;
-            let stopping = sup.terminal_pre_tool(&agent_id, tool.clone(), None);
+            let stopping = sup.record_pre_tool(&agent_id, tool.clone(), None);
             sup.terminal_activity(&agent_id).await;
             let call = tool_call(&tool);
             sup.terminal_event(&agent_id, EventKind::ToolCallRequested, call.clone())
@@ -387,7 +408,7 @@ async fn subagent_tool_hook(
     let sub_id = sup.subagent_seen(session, payload).await?;
     match event {
         "PreToolUse" => {
-            let stopping = sup.terminal_pre_tool(session, tool.clone(), Some(&sub_id));
+            let stopping = sup.record_pre_tool(session, tool.clone(), Some(&sub_id));
             sup.terminal_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
                 .await;
@@ -449,7 +470,7 @@ async fn terminal_permission(
 ) -> Option<Value> {
     sup.terminal_activity(&agent_id).await;
     let wait = sup.terminal_wait_policy().await;
-    let (tool, subagent) = sup.terminal_pre_tool_of(&agent_id, tool);
+    let (tool, subagent) = sup.pre_tool_of(&agent_id, tool);
     let target = match &subagent {
         Some(_) => sup.terminal_approval_target(&agent_id)?,
         None => {
