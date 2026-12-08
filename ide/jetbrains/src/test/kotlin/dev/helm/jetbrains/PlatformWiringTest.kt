@@ -47,4 +47,19 @@ class PlatformWiringTest : BasePlatformTestCase() {
         // Git4Idea is loaded in tests, so helm-git.xml is too.
         assertTrue(HelmGitInfo.EP.extensionList.any { it is GitBranch })
     }
+
+    fun testAgentTreeActionsAreRegisteredWithTheirCopy() {
+        val am = ActionManager.getInstance()
+        val expected = mapOf(
+            "Helm.Pause" to "Pause", "Helm.Resume" to "Resume", "Helm.StopAgent" to "Stop", "Helm.ViewResult" to "View Result",
+            "Helm.PauseAll" to "Pause All", "Helm.ResumeAll" to "Resume All", "Helm.OpenBoard" to "Open as Board",
+        )
+        val group = am.getAction("Helm.AgentTree") as DefaultActionGroup
+        for ((id, text) in expected) {
+            val action = am.getAction(id)
+            assertNotNull(id, action)
+            assertEquals(id, text, action.templatePresentation.text)
+            assertTrue(id, group.getChildren(am).any { it === action })
+        }
+    }
 }

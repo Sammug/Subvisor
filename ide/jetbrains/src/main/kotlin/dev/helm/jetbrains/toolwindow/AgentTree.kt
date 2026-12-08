@@ -4,7 +4,9 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.daemon.TERMINAL_STATES
 import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentState
+import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.protocol.AgentSummary
+import dev.helm.protocol.UnconnectedSession
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.time.Duration
@@ -69,6 +71,59 @@ fun pauseLeft(a: AgentSummary, now: Instant): String? {
 
 /** `waiting on 1 subagent`, `waiting on {n} subagents`: a session whose turn is over but whose subagents run on. */
 fun waitingText(n: Int): String = HelmBundle.message(if (n == 1) "subagent.waiting.one" else "subagent.waiting.many", n.toString())
+
+/** `Pausing…` once a pause is asked for, `Paused · {m}m left` while held, else [stateText]. */
+fun rowStateText(a: AgentSummary, now: Instant): String = when {
+    a.isPausing -> HelmBundle.message("subagent.pausing")
+    else -> pauseLeft(a, now) ?: stateText(a)
+}
+
+/**
+ * A subagent row after its description: `{model} · {current tool | elapsed} · {n} tools`. While pausing or paused the
+ * state takes the place of the tool.
+ */
+fun subagentDetailText(a: AgentSummary, now: Instant): String {
+    val activity = when {
+        a.isPausing -> rowStateText(a, now)
+        a.state == AgentState.Paused -> pauseLeft(a, now) ?: a.state.value
+        else -> a.currentTool?.takeIf { it.isNotBlank() } ?: a.startedAt?.let { relativeTime(it, now) }?.ifEmpty { null }
+    }
+    val tools = a.toolCallsOrZero
+    return listOfNotNull(
+        a.model?.takeIf { it.isNotBlank() },
+        activity,
+        HelmBundle.message(if (tools == 1L) "subagent.tools.one" else "subagent.tools.many", tools.toString()),
+    ).joinToString(" · ")
+}
+
+/** `N subagents (k running)`, or `waiting on k subagents` for an idle session whose subagents run on; null without any. */
+fun sessionSummaryText(node: AgentNode): String? {
+    val (total, running) = subagentCounts(node)
+    if (total == 0) return null
+    if (node.agent.state == AgentState.Idle && running > 0) return waitingText(running)
+    return HelmBundle.message(if (total == 1) "subagent.count.one" else "subagent.count.many", total.toString(), running.toString())
+}
+
+/** A running `claude` that doesn't report to Helm: `claude in {cwd}`. */
+fun unconnectedText(s: UnconnectedSession): String = HelmBundle.message("unconnected.row", s.cwd)
+
+fun unconnectedHint(): String = HelmBundle.message("unconnected.hint")
+
+/** Whether an unconnected session's cwd is under one of the project's [bases] (everything without a base, or with [showAll]). */
+internal fun unconnectedVisible(s: UnconnectedSession, bases: List<String>, showAll: Boolean): Boolean {
+    if (showAll || bases.isEmpty()) return true
+    val cwd = path(s.cwd) ?: return false
+    return bases.any { b -> path(b)?.let { cwd.startsWith(it) } == true }
+}
+
+/** The tree's empty text: why nothing is listed. [total] counts all agents, before the project filter. */
+internal fun emptyListText(state: ConnState, total: Int): String = HelmBundle.message(
+    when (state) {
+        is ConnState.Connected -> if (total == 0) "list.empty.connected" else "list.empty.filtered"
+        ConnState.Connecting -> "list.empty.connecting"
+        ConnState.Stopped -> "list.empty.stopped"
+    },
+)
 
 /** The agent's title; agents first seen through events have none yet. */
 internal fun displayTitle(a: AgentSummary): String = a.title.ifBlank { a.agentId }

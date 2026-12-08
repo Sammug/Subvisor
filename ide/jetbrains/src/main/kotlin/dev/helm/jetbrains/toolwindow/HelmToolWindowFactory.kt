@@ -38,7 +38,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The "Helm" tool window (id used by `OpenHelmAction`): agent list on the left, the selected agent on the right. */
+/** The "Helm" tool window (id used by `OpenHelmAction`): agent tree on the left, the selected agent on the right. */
 class HelmToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = HelmToolWindowPanel(project)
@@ -90,11 +90,12 @@ internal class HelmToolWindowPanel(private val project: Project) : Disposable {
                 ModalityState.nonModal().asContextElement(),
         )
     }
-    private lateinit var list: AgentListPanel
-    private val detail = AgentDetailPanel(project, scope) { id -> list.select(id) }.also { Disposer.register(this, it) }
+    internal lateinit var tree: AgentTreePanel
+        private set
+    private val detail = AgentDetailPanel(project, scope) { id -> tree.select(id) }.also { Disposer.register(this, it) }
 
     init {
-        list = AgentListPanel(project, scope) { id -> detail.show(id) }
+        tree = AgentTreePanel(project, scope, onSelect = { id -> detail.show(id) })
     }
 
     /** "Approvals unavailable on this machine…" ([approvalsBannerText]), across the whole window. */
@@ -107,7 +108,7 @@ internal class HelmToolWindowPanel(private val project: Project) : Disposable {
         add(approvalsBanner, BorderLayout.NORTH)
         add(
             OnePixelSplitter(false, "Helm.ToolWindow.Splitter", 0.35f).apply {
-                firstComponent = list.component
+                firstComponent = tree.component
                 secondComponent = detail.component
             },
             BorderLayout.CENTER,
@@ -125,13 +126,13 @@ internal class HelmToolWindowPanel(private val project: Project) : Disposable {
         }
     }
 
-    fun clearFinished() = list.clearFinished()
+    fun clearFinished() = tree.clearFinished()
 
     /** The agent shown in the detail panel, if any. */
     val shownAgent: String? get() = detail.selectedAgent.value
 
-    /** Selects [agentId] in the list (now, or once it is listed). */
-    fun select(agentId: String) = list.select(agentId)
+    /** Selects [agentId] in the tree (now, or once it is listed). */
+    fun select(agentId: String) = tree.select(agentId)
 
     override fun dispose() {
         scope.cancel()

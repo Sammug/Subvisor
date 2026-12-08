@@ -458,7 +458,7 @@ class HelmConnection internal constructor(
             else -> {}
         }
         // Tool counts, the current tool and pause flags are not in the events: take them from agents.list.
-        if (ev.kind in LIVE_REFRESH_KINDS || ev.kind == EventKind.State && a.kind == AgentKind.Subagent) {
+        if (refreshesAgentList(ev.kind, a.kind == AgentKind.Subagent)) {
             s.refreshAgents.trySend(Unit)
         }
         a = a.copy(lastActivity = ev.ts, pendingApprovals = pendingFor(ev.agentId))
@@ -589,9 +589,6 @@ class HelmConnection internal constructor(
         private const val TERMINAL_PREFIX = "term_"
         private const val SUBAGENT_PREFIX = "sub_"
         private val UNCONNECTED_POLL = 10.seconds
-        private val LIVE_REFRESH_KINDS = setOf(
-            EventKind.SubagentStarted, EventKind.SubagentResult, EventKind.PauseRequested, EventKind.PauseReleased,
-        )
         private const val MAX_NOTIFIED = 20
         private const val MAX_SYNC_MESSAGE = 300
         private val EMPTY = JsonObject(emptyMap())
@@ -621,3 +618,17 @@ suspend inline fun <reified P, reified R> HelmConnection.call(
     params: P,
     timeout: Duration = RpcClient.DEFAULT_TIMEOUT,
 ): R = call(method, params, serializer<P>(), serializer<R>(), timeout)
+
+private val LIVE_REFRESH_KINDS = setOf(
+    EventKind.SubagentStarted, EventKind.SubagentResult, EventKind.PauseRequested, EventKind.PauseReleased,
+)
+private val SUBAGENT_REFRESH_KINDS = setOf(
+    EventKind.State, EventKind.ToolCallRequested, EventKind.ToolCallCompleted, EventKind.ToolCallDenied,
+)
+
+/**
+ * Whether an event of [kind] makes the (conflated) `agents.list` refresh run: a subagent's tool count, current tool
+ * and pause flags are not in the events. A session's tool calls aren't shown, so they don't trigger one.
+ */
+internal fun refreshesAgentList(kind: EventKind, subagent: Boolean): Boolean =
+    kind in LIVE_REFRESH_KINDS || subagent && kind in SUBAGENT_REFRESH_KINDS

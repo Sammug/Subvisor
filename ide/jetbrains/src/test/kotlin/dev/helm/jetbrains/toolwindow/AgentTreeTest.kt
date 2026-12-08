@@ -1,10 +1,14 @@
 package dev.helm.jetbrains.toolwindow
 
+import dev.helm.jetbrains.rpc.ConnState
 import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
+import dev.helm.protocol.UnconnectedSession
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.time.Instant
@@ -126,5 +130,179 @@ class AgentTreeTest {
         assertEquals("Paused · 0m left", pauseLeft(paused, Instant.parse("2026-12-08T10:50:00Z")))
         assertNull(pauseLeft(agent("sub_b", parent = "s1"), now))
         assertNull(pauseLeft(agent("sub_c", AgentState.Paused, parent = "s1"), now))
+    }
+
+    // --- Row texts ---
+
+    private val now = Instant.parse("2026-12-08T10:00:00Z")
+
+    private fun sub(id: String, state: AgentState = AgentState.Running, tools: Long? = 3, tool: String? = null, model: String? = "Opus", started: String? = "2026-12-08T09:56:00Z", pausing: Boolean? = null, deadline: String? = null) =
+        agent(id, state, parent = "s1", started = started, pausing = pausing, pauseDeadline = deadline).copy(toolCalls = tools, currentTool = tool, model = model)
+
+    @Test
+    fun subagent_row_text() {
+        assertEquals("Opus · 4m · 3 tools", subagentDetailText(sub("a"), now))
+        assertEquals("Opus · Bash · 3 tools", subagentDetailText(sub("a", tool = "Bash"), now))
+        assertEquals("Opus · 4m · 1 tool", subagentDetailText(sub("a", tools = 1), now))
+        // The nullable fields of an older daemon.
+        assertEquals("4m · 0 tools", subagentDetailText(sub("a", tools = null, model = null), now))
+        assertEquals("0 tools", subagentDetailText(sub("a", tools = null, model = null, started = null), now))
+        assertEquals("Opus · Pausing… · 3 tools", subagentDetailText(sub("a", pausing = true, tool = "Bash"), now))
+        assertEquals(
+            "Opus · Paused · 43m left · 3 tools",
+            subagentDetailText(sub("a", AgentState.Paused, deadline = "2026-12-08T10:42:10Z"), now),
+        )
+        assertEquals("Opus · paused · 3 tools", subagentDetailText(sub("a", AgentState.Paused), now))
+    }
+
+    @Test
+    fun session_summary_text() {
+        fun node(state: AgentState, vararg kids: AgentSummary) = AgentNode(agent("s1", state), kids.map { AgentNode(it, emptyList()) })
+        assertNull(sessionSummaryText(node(AgentState.Running)))
+        assertEquals("2 subagents (1 running)", sessionSummaryText(node(AgentState.Running, sub("a"), sub("b", AgentState.Completed))))
+        assertEquals("1 subagent (0 running)", sessionSummaryText(node(AgentState.Completed, sub("a", AgentState.Completed))))
+        assertEquals("waiting on 2 subagents", sessionSummaryText(node(AgentState.Idle, sub("a"), sub("b"), sub("c", AgentState.Completed))))
+        assertEquals("waiting on 1 subagent", sessionSummaryText(node(AgentState.Idle, sub("a"))))
+        assertEquals("waiting on 1 subagent", sessionSummaryText(node(AgentState.Idle, sub("a", AgentState.Paused))))
+        assertEquals("1 subagent (0 running)", sessionSummaryText(node(AgentState.Idle, sub("a", AgentState.Completed))))
+    }
+
+    @Test
+    fun state_text_shows_pausing_and_pause_left() {
+        assertEquals("Pausing…", rowStateText(sub("a", pausing = true), now))
+        assertEquals("Paused · 5m left", rowStateText(sub("a", AgentState.Paused, deadline = "2026-12-08T10:04:30Z"), now))
+        assertEquals("running", rowStateText(sub("a"), now))
+    }
+
+    @Test
+    fun unconnected_row_text_and_filter() {
+        val s = UnconnectedSession(cwd = "/work/app/sub", pid = 42, startedAt = "2026-12-08T09:00:00Z")
+        assertEquals("claude in /work/app/sub", unconnectedText(s))
+        assertEquals("Not connected — restart this session to include it", unconnectedHint())
+        assertTrue(unconnectedVisible(s, listOf("/work/app"), showAll = false))
+        assertFalse(unconnectedVisible(s, listOf("/other"), showAll = false))
+        assertTrue(unconnectedVisible(s, listOf("/other"), showAll = true))
+        assertTrue(unconnectedVisible(s, emptyList(), showAll = false))
+        assertFalse(unconnectedVisible(s.copy(cwd = "/work/application"), listOf("/work/app"), showAll = false))
+    }
+
+    // --- Moved from the flat list (M1): sorting, the project filter, texts ---
+
+    private fun plain(
+        id: String,
+        state: AgentState,
+        lastActivity: String = "2026-12-04T10:00:00Z",
+        cwd: String = "/work/app",
+        repoRoot: String? = null,
+        pending: Long = 0,
+        title: String = id,
+    ) = AgentSummary(
+        agentId = id,
+        cwd = cwd,
+        hasPid = false,
+        lastActivity = lastActivity,
+        origin = AgentOrigin.Helm,
+        pendingApprovals = pending,
+        queuedMessages = 0,
+        repoRoot = repoRoot,
+        state = state,
+        title = title,
+    )
+
+    @Test
+    fun sort_approval_then_running_then_idle_then_recent() {
+        val sorted = sortAgents(
+            listOf(
+                plain("done_new", AgentState.Completed, "2026-12-04T10:09:00Z"),
+                plain("idle", AgentState.Idle, "2026-12-04T10:08:00Z"),
+                plain("run_old", AgentState.Running, "2026-12-04T10:01:00Z"),
+                plain("appr", AgentState.AwaitingApproval, "2026-12-04T09:00:00Z"),
+                plain("run_new", AgentState.Running, "2026-12-04T10:05:00.5Z"),
+                // Fractional seconds don't sort as strings: 10:05:00.5Z is after 10:05:00Z.
+                plain("run_mid", AgentState.Running, "2026-12-04T10:05:00Z"),
+                plain("done_old", AgentState.Completed, "2026-12-04T08:00:00Z"),
+            ),
+        )
+        assertEquals(listOf("appr", "run_new", "run_mid", "run_old", "idle", "done_new", "done_old"), sorted.map { it.agentId })
+    }
+
+    @Test
+    fun project_filter() {
+        assertTrue(inProject(plain("a", AgentState.Idle, cwd = "/work/app/sub"), "/work/app"))
+        assertTrue(inProject(plain("a", AgentState.Idle, cwd = "/elsewhere", repoRoot = "/work/app"), "/work/app"))
+        assertFalse(inProject(plain("a", AgentState.Idle, cwd = "/work/application"), "/work/app"))
+        assertFalse(inProject(plain("a", AgentState.Idle, cwd = ""), "/work/app"))
+
+        val all = listOf(plain("in", AgentState.Idle), plain("out", AgentState.Idle, cwd = "/other"), plain("gone", AgentState.Ended))
+        val base = listOf("/work/app")
+        assertEquals(listOf("in", "gone"), visibleAgents(all, base, showAll = false, hidden = emptySet()).map { it.agentId })
+        assertEquals(setOf("in", "out", "gone"), visibleAgents(all, base, showAll = true, hidden = emptySet()).map { it.agentId }.toSet())
+        assertEquals(listOf("in"), visibleAgents(all, base, showAll = false, hidden = setOf("gone")).map { it.agentId })
+        // The project path as opened and its canonical form (macOS /var -> /private/var) both count.
+        val tmp = plain("tmp", AgentState.Idle, cwd = "/private/var/proj/src")
+        assertEquals(listOf("tmp"), visibleAgents(listOf(tmp), listOf("/var/proj", "/private/var/proj"), false, emptySet()).map { it.agentId })
+        assertEquals(emptyList<String>(), visibleAgents(listOf(tmp), listOf("/var/proj"), false, emptySet()).map { it.agentId })
+        // No base path (default project): everything.
+        assertEquals(listOf("tmp"), visibleAgents(listOf(tmp), emptyList(), false, emptySet()).map { it.agentId })
+    }
+
+    /**
+     * A worktree agent of a project in a subdirectory of its repository runs under `<repo>/.helm/worktrees/…`, outside
+     * the project directory: it belongs to the project when its `repoRoot` is the project's repository root.
+     */
+    @Test
+    fun worktree_agent_of_a_subdirectory_project_is_listed_by_repo_root() {
+        val wt = plain("wt", AgentState.Running, cwd = "/work/.helm/worktrees/wt/app", repoRoot = "/work")
+        val other = plain("other", AgentState.Running, cwd = "/other/.helm/worktrees/x/app", repoRoot = "/other")
+        val base = listOf("/work/app")
+        assertEquals(emptyList<String>(), visibleAgents(listOf(wt, other), base, false, emptySet()).map { it.agentId })
+        assertEquals(listOf("wt"), visibleAgents(listOf(wt, other), base, false, emptySet(), repoRoots = listOf("/work")).map { it.agentId })
+        // Same path, spelled differently (trailing separator, `..`).
+        assertEquals(listOf("wt"), visibleAgents(listOf(wt), base, false, emptySet(), repoRoots = listOf("/work/app/..")).map { it.agentId })
+        assertTrue(inThisProject(wt, base, listOf("/work")))
+        assertFalse(inThisProject(other, base, listOf("/work")))
+    }
+
+    /** An agent asking for approval, or one picked by Review / Send to Helm, is listed whatever the project filter. */
+    @Test
+    fun agents_with_approvals_and_selected_agents_ignore_the_filter() {
+        val asking = plain("asking", AgentState.AwaitingApproval, cwd = "/other", pending = 1)
+        val picked = plain("picked", AgentState.Completed, cwd = "/other")
+        val out = plain("out", AgentState.Running, cwd = "/other")
+        val base = listOf("/work/app")
+        assertEquals(listOf("asking"), visibleAgents(listOf(asking, picked, out), base, false, emptySet()).map { it.agentId })
+        assertEquals(
+            listOf("asking", "picked"),
+            visibleAgents(listOf(asking, picked, out), base, false, emptySet(), pinned = setOf("picked")).map { it.agentId },
+        )
+        // "Clear Finished" hides a picked agent too (select() un-hides it again, by removing it from `hidden`).
+        assertEquals(
+            emptyList<String>(),
+            visibleAgents(listOf(picked), base, false, hidden = setOf("picked"), pinned = setOf("picked")).map { it.agentId },
+        )
+        assertFalse(inThisProject(asking, base, emptyList()))
+    }
+
+    @Test
+    fun empty_texts() {
+        val running = ConnState.Connected(dev.helm.protocol.DaemonInfo(1, 1, "", "0"), true)
+        assertEquals("No agents yet", emptyListText(running, total = 0))
+        assertEquals("No agents in this project", emptyListText(running, total = 3))
+        assertEquals("Connecting to Helm…", emptyListText(ConnState.Connecting, total = 0))
+        assertEquals("Helm is not running", emptyListText(ConnState.Stopped, total = 0))
+    }
+
+    @Test
+    fun row_texts() {
+        assertEquals("approval (2)", stateText(plain("a", AgentState.AwaitingApproval, pending = 2)))
+        assertEquals("running", stateText(plain("a", AgentState.Running)))
+        assertEquals("ag_x", displayTitle(plain("ag_x", AgentState.Running, title = "")))
+        val now = Instant.parse("2026-12-04T10:00:00Z")
+        assertEquals("now", relativeTime("2026-12-04T09:59:58Z", now))
+        assertEquals("12s", relativeTime("2026-12-04T09:59:48Z", now))
+        assertEquals("3m", relativeTime("2026-12-04T09:57:00Z", now))
+        assertEquals("1h", relativeTime("2026-12-04T08:30:00Z", now))
+        assertEquals("2d", relativeTime("2026-12-02T09:00:00Z", now))
+        assertEquals("", relativeTime("garbage", now))
     }
 }

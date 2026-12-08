@@ -305,7 +305,7 @@ internal class AgentDetailPanel(
         }
         buttons.getValue(Action.Stop).apply {
             text = AgentActions.stopLabel(a)
-            toolTipText = HelmBundle.message(if (a.origin == AgentOrigin.Helm) "action.stop.kill.tooltip" else "action.stop.soft.tooltip")
+            toolTipText = HelmBundle.message(if (AgentActions.stopKills(a)) "action.stop.kill.tooltip" else "action.stop.soft.tooltip")
         }
         val canSend = connected && Action.Send in available
         message.isEnabled = canSend
@@ -330,7 +330,7 @@ internal class AgentDetailPanel(
 
     private fun stop() {
         val a = summary ?: return
-        val kill = a.origin == AgentOrigin.Helm
+        val kill = AgentActions.stopKills(a)
         // agent.stop kills a Helm-run agent: confirm. A terminal session's soft stop is harmless.
         if (kill) {
             val ok = MessageDialogBuilder.okCancel(HelmBundle.message("dialog.stop.title"), HelmBundle.message("dialog.stop.message"))

@@ -15,9 +15,14 @@ import kotlinx.serialization.json.contentOrNull
 
 /** Which per-agent actions apply to an agent, and the copy and error handling around them. */
 object AgentActions {
-    enum class Action { Stop, EndSession, TakeOver, Done, RemoveWorktree, Send }
+    enum class Action { Stop, EndSession, TakeOver, Done, RemoveWorktree, Send, Pause, Resume, ViewResult, PauseAll, ResumeAll }
 
-    fun available(s: AgentSummary): Set<Action> {
+    /**
+     * What [s] offers. [children] are a session's subagents (for *Pause All* / *Resume All*); a subagent is controlled
+     * by its own rows whatever its (inherited) origin.
+     */
+    fun available(s: AgentSummary, children: List<AgentSummary> = emptyList()): Set<Action> {
+        if (s.isSubagent) return subagentActions(s)
         val ended = s.state in TERMINAL_STATES
         val helm = s.origin == AgentOrigin.Helm
         val out = mutableSetOf<Action>()
@@ -33,12 +38,40 @@ object AgentActions {
                 out += Action.TakeOver
             }
         }
+        out += pauseAllActions(s, children)
         return out
     }
 
+    private fun subagentActions(s: AgentSummary): Set<Action> {
+        val out = mutableSetOf<Action>()
+        if (s.state in SUBAGENT_RUNNING) {
+            out += if (s.isPausing) Action.Resume else Action.Pause
+            out += Action.Stop
+        } else if (s.state == AgentState.Paused) {
+            out += Action.Resume
+            out += Action.Stop
+        }
+        if (s.hasResult) out += Action.ViewResult
+        return out
+    }
+
+    /** *Resume All* when the session or any subagent is paused or pausing, else *Pause All* while something still runs. */
+    private fun pauseAllActions(s: AgentSummary, children: List<AgentSummary>): Set<Action> {
+        if (s.state in TERMINAL_STATES && children.none { it.state !in TERMINAL_STATES }) return emptySet()
+        val held = (children + s).any { it.state == AgentState.Paused || it.isPausing }
+        return when {
+            held -> setOf(Action.ResumeAll)
+            children.any { it.state !in TERMINAL_STATES } -> setOf(Action.PauseAll)
+            else -> emptySet()
+        }
+    }
+
+    /** `agent.stop` kills a Helm-run session; a subagent (whatever its origin) is only stopped at its next tool call. */
+    fun stopKills(s: AgentSummary): Boolean = s.origin == AgentOrigin.Helm && !s.isSubagent
+
     /** `agent.stop` kills a Helm-run agent but only soft-stops a terminal session. */
     fun stopLabel(s: AgentSummary): String =
-        HelmBundle.message(if (s.origin == AgentOrigin.Helm) "action.stop.kill" else "action.stop.soft")
+        HelmBundle.message(if (stopKills(s)) "action.stop.kill" else "action.stop.soft")
 
     /** `WORKTREE_ERROR` with `data.changedFiles`: the worktree is dirty, offer `force`. Null for any other error. */
     fun changedFiles(e: RpcException): List<String>? {
@@ -68,6 +101,8 @@ object AgentActions {
             NO_PROCESS -> HelmBundle.message("error.noProcess")
             PROCESS_DID_NOT_EXIT -> HelmBundle.message("error.processDidNotExit")
             INBOX_FULL -> HelmBundle.message("error.inboxFull")
+            NOT_SUPPORTED_FOR_KIND -> HelmBundle.message("error.notSupportedForKind")
+            NO_RESULT -> HelmBundle.message("error.noResult")
             else -> e.message ?: e.toString()
         }
         else -> e.message ?: e.toString()
@@ -80,6 +115,7 @@ object AgentActions {
     private val SHELL_SAFE = Regex("[A-Za-z0-9_./=:@%+-]+")
 
     private val HELM_STOPPABLE = setOf(AgentState.Running, AgentState.AwaitingApproval, AgentState.Idle)
+    private val SUBAGENT_RUNNING = setOf(AgentState.Running, AgentState.AwaitingApproval)
     private val TERMINAL_STOPPABLE = setOf(AgentState.Running, AgentState.AwaitingApproval)
 
     // Error codes (daemon/crates/helm-protocol/src/rpc.rs, `codes`).
@@ -92,4 +128,6 @@ object AgentActions {
     const val NOT_A_REPO = -32013
     const val PROCESS_DID_NOT_EXIT = -32014
     const val INBOX_FULL = -32015
+    const val NOT_SUPPORTED_FOR_KIND = -32016
+    const val NO_RESULT = -32017
 }

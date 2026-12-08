@@ -57,5 +57,17 @@
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             <add-to-group group-id="ProblemsView.ToolWindow.TreePopup" anchor="last"/>
         </action>
+        <!-- The agent tree's toolbar and context menu. -->
+        <group id="Helm.AgentTree">
+            <action id="Helm.Pause" class="dev.helm.jetbrains.toolwindow.PauseAgentAction" icon="AllIcons.Actions.Pause"/>
+            <action id="Helm.Resume" class="dev.helm.jetbrains.toolwindow.ResumeAgentAction" icon="AllIcons.Actions.Resume"/>
+            <action id="Helm.StopAgent" class="dev.helm.jetbrains.toolwindow.StopAgentAction" icon="AllIcons.Actions.Suspend"/>
+            <action id="Helm.ViewResult" class="dev.helm.jetbrains.toolwindow.ViewResultAction"/>
+            <separator/>
+            <action id="Helm.PauseAll" class="dev.helm.jetbrains.toolwindow.PauseAllAction"/>
+            <action id="Helm.ResumeAll" class="dev.helm.jetbrains.toolwindow.ResumeAllAction"/>
+            <separator/>
+            <action id="Helm.OpenBoard" class="dev.helm.jetbrains.toolwindow.OpenBoardAction"/>
+        </group>
     </actions>
 </idea-plugin>

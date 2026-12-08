@@ -2,6 +2,7 @@ package dev.helm.jetbrains.toolwindow
 
 import dev.helm.jetbrains.rpc.RpcException
 import dev.helm.jetbrains.toolwindow.AgentActions.Action
+import dev.helm.protocol.AgentKind
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
 import dev.helm.protocol.AgentSummary
@@ -119,5 +120,81 @@ class AgentActionsTest {
         val e = RpcException(-32011, "failed", buildJsonObject { put("sessionId", "s-1"); put("cwd", "/a b/it's") })
         assertEquals("cd '/a b/it'\\''s' && claude --resume s-1", AgentActions.resumeCommand(e))
         assertNull(AgentActions.resumeCommand(RpcException(-32011, "failed", null)))
+    }
+
+    private fun sub(
+        state: AgentState,
+        pausing: Boolean? = null,
+        result: Boolean? = null,
+        origin: AgentOrigin = AgentOrigin.Terminal,
+    ) = agent(origin, state).copy(kind = AgentKind.Subagent, parentAgentId = "ag_p", pausing = pausing, resultAvailable = result)
+
+    private fun session(state: AgentState, pausing: Boolean? = null) = agent(AgentOrigin.Terminal, state).copy(kind = AgentKind.Session, pausing = pausing)
+
+    /** The table of spec 5.7: what a subagent row offers by state. */
+    @Test
+    fun subagent_actions_by_state() {
+        class Row(val s: AgentSummary, val expected: Set<Action>)
+        val rows = listOf(
+            Row(sub(AgentState.Running), setOf(Action.Pause, Action.Stop)),
+            Row(sub(AgentState.Running, pausing = true), setOf(Action.Resume, Action.Stop)),
+            Row(sub(AgentState.Paused), setOf(Action.Resume, Action.Stop)),
+            Row(sub(AgentState.AwaitingApproval), setOf(Action.Pause, Action.Stop)),
+            Row(sub(AgentState.Completed, result = true), setOf(Action.ViewResult)),
+            Row(sub(AgentState.Completed), emptySet()),
+            Row(sub(AgentState.Failed, result = true), setOf(Action.ViewResult)),
+            Row(sub(AgentState.Running, result = true), setOf(Action.Pause, Action.Stop, Action.ViewResult)),
+            Row(sub(AgentState.Paused, result = true), setOf(Action.Resume, Action.Stop, Action.ViewResult)),
+            // A Helm-run session's subagent inherits its origin but is controlled as a subagent.
+            Row(sub(AgentState.Running, origin = AgentOrigin.Helm), setOf(Action.Pause, Action.Stop)),
+        )
+        for (r in rows) {
+            assertEquals("${r.s.state} pausing=${r.s.pausing} result=${r.s.resultAvailable} ${r.s.origin}", r.expected, AgentActions.available(r.s))
+        }
+        val never = setOf(Action.Send, Action.EndSession, Action.TakeOver, Action.Done, Action.RemoveWorktree, Action.PauseAll, Action.ResumeAll)
+        for (s in AgentState.entries) {
+            for (origin in AgentOrigin.entries) {
+                assertTrue("$s $origin", AgentActions.available(sub(s, origin = origin, result = true)).none { it in never })
+            }
+        }
+    }
+
+    @Test
+    fun session_never_gets_view_result() {
+        for (s in AgentState.entries) {
+            val kids = listOf(sub(AgentState.Running, result = true))
+            assertFalse("$s", Action.ViewResult in AgentActions.available(session(s).copy(resultAvailable = true), kids))
+            assertFalse("$s helm", Action.ViewResult in AgentActions.available(helm(s).copy(resultAvailable = true)))
+        }
+    }
+
+    @Test
+    fun session_pause_all_and_resume_all() {
+        val running = sub(AgentState.Running)
+        val paused = sub(AgentState.Paused)
+        val pausing = sub(AgentState.Running, pausing = true)
+        val done = sub(AgentState.Completed)
+        fun acts(s: AgentSummary, vararg kids: AgentSummary) = AgentActions.available(s, kids.toList()).filter { it == Action.PauseAll || it == Action.ResumeAll }.toSet()
+        assertEquals(setOf(Action.PauseAll), acts(session(AgentState.Idle), running))
+        assertEquals(setOf(Action.PauseAll), acts(session(AgentState.Running), running, done))
+        assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Idle), running, paused))
+        assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Idle), pausing))
+        assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Paused)))
+        assertEquals(setOf(Action.ResumeAll), acts(session(AgentState.Running, pausing = true)))
+        // Nothing left to pause.
+        assertEquals(emptySet<Action>(), acts(session(AgentState.Idle), done))
+        assertEquals(emptySet<Action>(), acts(session(AgentState.Idle)))
+        assertEquals(emptySet<Action>(), acts(session(AgentState.Completed), done))
+        // M1's session actions are unchanged by the children.
+        assertTrue(Action.Send in AgentActions.available(session(AgentState.Idle), listOf(running)))
+    }
+
+    @Test
+    fun subagent_errors_and_stop_label() {
+        assertEquals("Not supported for this kind of agent", AgentActions.describe(RpcException(-32016, "x", null)))
+        assertEquals("This subagent has no result yet", AgentActions.describe(RpcException(-32017, "x", null)))
+        assertEquals("Stop at Next Tool Call", AgentActions.stopLabel(sub(AgentState.Running, origin = AgentOrigin.Helm)))
+        assertFalse(AgentActions.stopKills(sub(AgentState.Running, origin = AgentOrigin.Helm)))
+        assertTrue(AgentActions.stopKills(helm(AgentState.Running)))
     }
 }
