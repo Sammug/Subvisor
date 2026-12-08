@@ -14,7 +14,18 @@
       "pendingApprovals": 1,
       "queuedMessages": 0,
       "lastActivity": "2026-11-26T09:14:00Z",
-      "usage": { "inTok": 10, "outTok": 20, "cacheTok": 0, "usd": 0.5 }
+      "usage": {
+        "inTok": 10,
+        "outTok": 20,
+        "cacheTok": 0,
+        "usd": 0.5
+      },
+      "kind": "session",
+      "toolCalls": 0,
+      "background": false,
+      "pausing": false,
+      "resultAvailable": false,
+      "runningSubagents": 0
     },
     {
       "agentId": "ag_8a1",
@@ -25,7 +36,13 @@
       "hasPid": false,
       "pendingApprovals": 0,
       "queuedMessages": 2,
-      "lastActivity": "2026-11-26T09:15:00Z"
+      "lastActivity": "2026-11-26T09:15:00Z",
+      "kind": "session",
+      "toolCalls": 0,
+      "background": false,
+      "pausing": false,
+      "resultAvailable": false,
+      "runningSubagents": 0
     }
   ],
   "lastSeq": 42

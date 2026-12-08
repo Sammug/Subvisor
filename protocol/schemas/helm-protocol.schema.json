@@ -99,7 +99,8 @@
           "type": "string"
         },
         "background": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "branch": {
           "type": [
@@ -120,7 +121,8 @@
           "type": "boolean"
         },
         "kind": {
-          "$ref": "#/$defs/AgentKind"
+          "$ref": "#/$defs/AgentKind",
+          "default": "session"
         },
         "lastActivity": {
           "description": "RFC 3339 UTC timestamp.",
@@ -149,7 +151,8 @@
           ]
         },
         "pausing": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "pendingApprovals": {
           "type": "integer",
@@ -168,11 +171,13 @@
           ]
         },
         "resultAvailable": {
-          "type": "boolean"
+          "type": "boolean",
+          "default": false
         },
         "runningSubagents": {
           "type": "integer",
           "format": "uint32",
+          "default": 0,
           "minimum": 0
         },
         "sessionId": {
@@ -203,6 +208,7 @@
         "toolCalls": {
           "type": "integer",
           "format": "uint32",
+          "default": 0,
           "minimum": 0
         },
         "usage": {

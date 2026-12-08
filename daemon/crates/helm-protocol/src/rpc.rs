@@ -231,11 +231,6 @@ pub struct SubscribeParams {
     pub after_seq: u64,
 }
 
-/// Fields at their default are omitted from the wire; clients treat absence as the default.
-fn is_default<T: Default + PartialEq>(v: &T) -> bool {
-    *v == T::default()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSummary {
@@ -259,7 +254,7 @@ pub struct AgentSummary {
     pub last_activity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub kind: AgentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<String>,
@@ -267,23 +262,23 @@ pub struct AgentSummary {
     pub subagent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub tool_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_tool: Option<String>,
     /// RFC 3339 UTC timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub background: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub pausing: bool,
     /// RFC 3339 UTC timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_deadline: Option<String>,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub result_available: bool,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(default)]
     pub running_subagents: u32,
 }
 
