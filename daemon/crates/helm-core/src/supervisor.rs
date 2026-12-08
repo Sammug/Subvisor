@@ -387,6 +387,9 @@ struct TerminalSession {
     /// The latest [`RECENT_PRE_TOOLS`] `PreToolUse` calls, oldest first, each
     /// with the subagent that made it (`None` for the main thread).
     recent_pre_tools: VecDeque<(ToolUse, Option<String>)>,
+    /// When the session's latest hook arrived, from its main thread or any
+    /// of its subagents (see [`crate::subagents`] on staleness).
+    last_hook: Option<DateTime<Utc>>,
     /// Approvals Helm is waiting on, with the call each is about.
     pending: Vec<(String, ToolUse)>,
     /// Messages to deliver at the next `Stop`, oldest first.
@@ -1781,9 +1784,24 @@ impl Supervisor {
             .map(|e| (e.model.clone(), e.cwd.clone()))
     }
 
-    /// When an agent of this registry last published an event.
-    pub(crate) fn last_activity(&self, agent_id: &str) -> Option<DateTime<Utc>> {
-        self.lock().get(agent_id).map(|e| e.last_activity)
+    /// A hook of terminal session `agent_id` (from any of its threads) arrived.
+    pub(crate) fn terminal_hook_seen(&self, agent_id: &str) {
+        if let Some(t) = self
+            .lock()
+            .get_mut(agent_id)
+            .and_then(|e| e.terminal.as_mut())
+        {
+            t.last_hook = Some(Utc::now());
+        }
+    }
+
+    /// When session `agent_id` was last heard of: its latest event, or its
+    /// latest hook (a subagent's included), whichever is later.
+    pub(crate) fn session_last_seen(&self, agent_id: &str) -> Option<DateTime<Utc>> {
+        self.lock().get(agent_id).map(|e| {
+            let hook = e.terminal.as_ref().and_then(|t| t.last_hook);
+            hook.map_or(e.last_activity, |h| h.max(e.last_activity))
+        })
     }
 
     /// The `claude` pid last reported by a terminal session's hooks.

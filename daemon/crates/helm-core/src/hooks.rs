@@ -213,6 +213,8 @@ async fn terminal_hook(
             && str_field(payload, "source").is_none_or(|s| s == "startup" || s == "resume"),
     };
     let agent_id = sup.terminal_session(session_id, info).await?;
+    // Any hook, a subagent's too, keeps the session's subagents from going stale.
+    sup.terminal_hook_seen(&agent_id);
     // A hook fired inside a subagent carries its `agent_id` (ADR-0003 #9);
     // one that is not a valid id is treated as the main thread's.
     if let Some(claude_id) = str_field(payload, "agent_id").filter(|id| subagent_id(id).is_some()) {

@@ -1098,3 +1098,105 @@ async fn subagent_continued_after_stop_gets_a_new_result() {
     assert_eq!(summary(&sup, "sub_r1").state, AgentState::Completed);
     assert_eq!(sup.result("sub_r1").await.unwrap().text, "second");
 }
+
+/// A supervisor whose stale sweep ends subagents silent for 300 ms.
+async fn stale_setup() -> (Arc<Supervisor>, Arc<EventBus>) {
+    let store = Store::open_memory().await.unwrap();
+    let bus = Arc::new(EventBus::new(store, 4096));
+    let config = SupervisorConfig {
+        claude_projects_dir: NO_META.into(),
+        stale_after: Duration::from_millis(300),
+        sweep_every: Duration::from_millis(50),
+        ..SupervisorConfig::default()
+    };
+    (Supervisor::new(bus.clone(), vec![], config), bus)
+}
+
+/// A running session with subagents `sub_<id>` for each of `ids`.
+async fn stale_session(sup: &Supervisor, ids: &[&str]) {
+    report(
+        sup,
+        sub_hook("UserPromptSubmit", None, json!({"prompt": "go"})),
+    )
+    .await;
+    for id in ids {
+        report(sup, sub_hook("SubagentStart", Some(id), json!({}))).await;
+    }
+}
+
+/// Hooks of one subagent are activity of its session: a quiet sibling (e.g.
+/// a parent waiting on its nested subagent) is not stale meanwhile.
+#[tokio::test]
+async fn sibling_hooks_keep_quiet_sibling_alive() {
+    let (sup, _bus) = stale_setup().await;
+    stale_session(&sup, &["quiet", "busy"]).await;
+    for i in 0..14 {
+        let call = format!("u{i}");
+        report(&sup, sub_hook("PreToolUse", Some("busy"), bash(&call))).await;
+        let mut post = bash(&call);
+        post["tool_response"] = json!({"stdout": ""});
+        report(&sup, sub_hook("PostToolUse", Some("busy"), post)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(summary(&sup, "sub_quiet").state, AgentState::Running);
+    // Once the whole session is silent, it is stale.
+    eventually("quiet ended", || {
+        summary(&sup, "sub_quiet").state == AgentState::Ended
+    })
+    .await;
+}
+
+/// A subagent the developer is pausing is not stale: it is waiting to be held.
+#[tokio::test]
+async fn pausing_subagent_is_not_swept() {
+    let (sup, _bus) = stale_setup().await;
+    stale_session(&sup, &["p1", "other"]).await;
+    sup.pause("sub_p1").await.unwrap();
+    eventually("other ended", || {
+        summary(&sup, "sub_other").state == AgentState::Ended
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p1 = summary(&sup, "sub_p1");
+    assert_eq!(p1.state, AgentState::Running, "{p1:?}");
+    assert!(p1.pausing, "{p1:?}");
+    // Its next call still holds.
+    let r = report_full(&sup, sub_hook("PreToolUse", Some("p1"), bash("u1"))).await;
+    assert!(r.hold.is_some(), "{r:?}");
+}
+
+/// A subagent with an approval waiting in Helm is not stale.
+#[tokio::test]
+async fn subagent_with_pending_approval_is_not_swept() {
+    let (sup, _bus) = stale_setup().await;
+    sup.set_settings(Settings {
+        terminal_approval_timeout_secs: 30,
+        approvals_available: false,
+    })
+    .await
+    .unwrap();
+    let _ide = sup.approvals_client_connected();
+    stale_session(&sup, &["a1", "other"]).await;
+    let write = json!({"tool_name": "Write", "tool_use_id": "w-1",
+                       "tool_input": {"file_path": "/home/dev/app/a.txt", "content": "hi"}});
+    report(&sup, sub_hook("PreToolUse", Some("a1"), write.clone())).await;
+    let mut request = write;
+    request.as_object_mut().unwrap().remove("tool_use_id");
+    let h = {
+        let sup = sup.clone();
+        let p = sub_hook("PermissionRequest", Some("a1"), request);
+        tokio::spawn(async move { report_full(&sup, p).await })
+    };
+    eventually("approval pending", || !sup.approvals().pending().is_empty()).await;
+    eventually("other ended", || {
+        summary(&sup, "sub_other").state == AgentState::Ended
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(summary(&sup, "sub_a1").state, AgentState::Running);
+    let pending = sup.approvals().pending();
+    sup.approvals()
+        .respond(&pending[0].approval_id, ApprovalDecision::Allow, None)
+        .unwrap();
+    h.await.unwrap();
+}

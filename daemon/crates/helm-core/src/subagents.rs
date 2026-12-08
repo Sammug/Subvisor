@@ -18,8 +18,10 @@
 //!   other than `completed`, with no `SubagentStop`: `failed`;
 //! - its session ends: `ended`, reason `"session ended"`;
 //! - [`SupervisorConfig::stale_after`] passes with no hook from it and no
-//!   event of its session (checked every [`SupervisorConfig::sweep_every`]),
-//!   unless it is held: `ended`, reason `"no activity"`.
+//!   hook or event of its session, a sibling's hooks included (checked every
+//!   [`SupervisorConfig::sweep_every`]), unless the developer has it in hand
+//!   (pausing, held, or with an approval waiting in Helm): `ended`, reason
+//!   `"no activity"`.
 //!
 //! Claude may continue a subagent after its `SubagentStop`. It keeps its
 //! state, its calls are still logged on it, and each later `SubagentStop`
@@ -753,10 +755,11 @@ impl Supervisor {
         }
     }
 
-    /// End every subagent with no hook of its own and no event of its
-    /// session for [`SupervisorConfig::stale_after`]: `ended`, reason
-    /// `"no activity"`. A held subagent is waiting for the developer, not
-    /// stale.
+    /// End every subagent with no hook of its own and no hook (from any of
+    /// its threads) or event of its session for
+    /// [`SupervisorConfig::stale_after`]: `ended`, reason `"no activity"`. A
+    /// subagent pausing, held or with an approval pending in Helm is waiting
+    /// for the developer, not stale.
     ///
     /// [`SupervisorConfig::stale_after`]: crate::supervisor::SupervisorConfig::stale_after
     async fn end_stale_subagents(&self) {
@@ -768,15 +771,16 @@ impl Supervisor {
             .registry()
             .subagents
             .iter()
-            .filter(|(_, s)| !s.state.is_terminal())
+            .filter(|(_, s)| !s.state.is_terminal() && !s.pausing)
             .map(|(id, s)| (id.clone(), s.session_agent_id.clone(), s.last_activity))
             .collect();
         let now = Utc::now();
         for (sub_id, session, last) in live {
             let latest = self
-                .last_activity(&session)
+                .session_last_seen(&session)
                 .map_or(last, |session_last| session_last.max(last));
-            if now - latest < stale_after || self.holds.is_held(&sub_id) {
+            let in_hand = self.holds.is_held(&sub_id) || self.approvals().pending_for(&sub_id) > 0;
+            if now - latest < stale_after || in_hand {
                 continue;
             }
             self.finish_subagent_locked(
