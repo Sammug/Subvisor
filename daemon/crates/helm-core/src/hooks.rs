@@ -480,8 +480,9 @@ async fn subagent_tool_hook(
 /// Ask the IDE (see [`Supervisor::terminal_wait_policy`]) while the terminal
 /// prompt is also open. Only an IDE answer, or a subagent's Stop (a deny),
 /// produces output; on timeout, an answer in the terminal or a dropped
-/// connection the hook returns nothing and Claude Code's own prompt decides. A request about a subagent's call
-/// is that subagent's approval: the session's state does not change.
+/// connection the hook returns nothing and Claude Code's own prompt decides.
+/// A request about a subagent's call is that subagent's approval: the
+/// session's state does not change.
 async fn terminal_permission(
     sup: Arc<Supervisor>,
     agent_id: String,
