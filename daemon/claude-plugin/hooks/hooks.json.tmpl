@@ -3,70 +3,70 @@
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook SessionStart", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook SessionStart --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "UserPromptSubmit": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook UserPromptSubmit", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook UserPromptSubmit --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "PreToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook PreToolUse", "timeout": 3600 }
+          { "type": "command", "command": "{{HELM_BIN}} hook PreToolUse --template {{TEMPLATE}}", "timeout": 3600 }
         ]
       }
     ],
     "PostToolUse": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook PostToolUse", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook PostToolUse --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "PermissionRequest": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook PermissionRequest", "timeout": 3600 }
+          { "type": "command", "command": "{{HELM_BIN}} hook PermissionRequest --template {{TEMPLATE}}", "timeout": 3600 }
         ]
       }
     ],
     "PermissionDenied": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook PermissionDenied", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook PermissionDenied --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook Stop", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook Stop --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "SubagentStart": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStart", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStart --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "SubagentStop": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStop", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook SubagentStop --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ],
     "SessionEnd": [
       {
         "hooks": [
-          { "type": "command", "command": "{{HELM_BIN}} hook SessionEnd", "timeout": 10 }
+          { "type": "command", "command": "{{HELM_BIN}} hook SessionEnd --template {{TEMPLATE}}", "timeout": 10 }
         ]
       }
     ]

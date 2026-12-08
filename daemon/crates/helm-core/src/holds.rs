@@ -12,7 +12,8 @@
 //!   60 s before Claude Code's hook timeout) releases every hold of the agent:
 //!   `state running`, then `pause.released {reason}`. Stop answers with a deny.
 //! - A `hook.wait` whose connection closes drops its hold quietly, and the
-//!   agent stays `pausing`: the call goes ahead (fail-open), the next one holds.
+//!   agent stays `pausing`: the call goes ahead (fail-open), the next one
+//!   holds, until the deadline the pause was given at most.
 //! - An agent that ends has its holds released at once (`{}`), and an open
 //!   pause is closed in the log with `pause.released {reason: "ended"}`.
 //! - **Across a restart**, a pause still open in the log is restored
@@ -542,8 +543,8 @@ impl Supervisor {
     }
 
     /// Stop subagent `agent_id`: its next `PreToolUse` is denied (a held one
-    /// at once), an approval it waits on is cancelled, and its `SubagentStop`
-    /// records it `killed`.
+    /// at once), an approval it waits on is denied with the stop instruction,
+    /// and its `SubagentStop` records it `killed`.
     pub(crate) async fn stop_subagent(
         &self,
         agent_id: &str,
@@ -568,9 +569,11 @@ impl Supervisor {
         if state.is_terminal() {
             return Some(Err(SupervisorError::AgentNotRunning(state)));
         }
-        // Its approvals waiting in Helm are moot: denied (Helm-run) or left to
-        // the terminal prompt.
-        self.approvals().cancel_agent(agent_id);
+        // Its approvals waiting in Helm are denied with the stop instruction,
+        // a terminal session's too: a terminal prompt left open would keep
+        // the subagent waiting there, out of the IDE's sight.
+        self.approvals()
+            .deny_agent(agent_id, crate::terminal::SUBAGENT_STOP_REASON);
         self.unpause(agent_id, Release::Stop).await;
         Some(Ok(self
             .subagent_control(agent_id, |c| *c.state)
@@ -650,7 +653,8 @@ impl Supervisor {
                 *c.pause_deadline = None;
                 Decision::Expired
             } else if *c.pausing {
-                // A restored pause keeps its deadline; a new one gets the ceiling.
+                // A restored pause, or one whose hold was dropped, keeps its
+                // deadline; a new one gets the ceiling.
                 let deadline = c.pause_deadline.unwrap_or(now + self.config.hold_ceiling);
                 *c.pausing = false;
                 *c.pause_deadline = Some(deadline);
@@ -757,7 +761,9 @@ impl Supervisor {
     }
 
     /// A hold's `hook.wait` is gone. If it was the agent's last hold, the
-    /// agent runs again (`state running`), still `pausing`.
+    /// agent runs again (`state running`), still `pausing` with the deadline
+    /// it was given: the next hold waits until then at most, not a new
+    /// ceiling.
     async fn hold_dropped(&self, hold_id: &str) {
         let _t = self.transitions.lock().await;
         let Some((agent_id, true)) = self.holds.drop_hold(hold_id) else {
@@ -765,8 +771,8 @@ impl Supervisor {
         };
         let resumed = self
             .control(&agent_id, |c| {
-                *c.pause_deadline = None;
                 if c.state.is_terminal() {
+                    *c.pause_deadline = None;
                     return false;
                 }
                 *c.pausing = true;

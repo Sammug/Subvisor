@@ -22,7 +22,7 @@ const STOP_PREAMBLE: &str = "Message from the developer via Helm:\n";
 /// The `PreToolUse` deny reason while a soft stop is requested.
 const SOFT_STOP_REASON: &str = "The developer stopped this task from Helm. Do not call any more tools; end your turn now with a one-line summary.";
 /// The `PreToolUse` deny reason of a subagent the developer stopped.
-const SUBAGENT_STOP_REASON: &str = "Helm: the developer stopped this subagent. Do not run any more tools. Reply now with what you have so far.";
+pub(crate) const SUBAGENT_STOP_REASON: &str = "Helm: the developer stopped this subagent. Do not run any more tools. Reply now with what you have so far.";
 /// The resumed agent's first message when Take over has nothing else to say.
 const TAKE_OVER_PROMPT: &str = "Continue where you left off.";
 /// How often End session checks whether the process has exited.

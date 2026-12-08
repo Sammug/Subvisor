@@ -216,8 +216,9 @@ fn materialize_plugin_substitutes_path() {
         assert_eq!(
             h["command"],
             format!(
-                "'{}' hook {ev}",
-                abs.display().to_string().replace('\'', "'\\''")
+                "'{}' hook {ev} --template {}",
+                abs.display().to_string().replace('\'', "'\\''"),
+                helm_protocol::HOOKS_TEMPLATE_VERSION
             ),
             "{ev}"
         );

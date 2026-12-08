@@ -262,7 +262,14 @@ export interface HookReportParams {
     claudePid?:   number | null;
     event:        string;
     helmAgentId?: null | string;
-    payload:      unknown;
+    /**
+     * The version of the hooks template that ran the hook (`helm hook
+     * <Event> --template <n>`; see `HOOKS_TEMPLATE_VERSION`). Absent for a
+     * session that loaded an M1-era template: the daemon then handles its
+     * hooks as M1 did (no subagents, no holds).
+     */
+    hooksTemplate?: number | null;
+    payload:        unknown;
     [property: string]: unknown;
 }
 

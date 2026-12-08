@@ -28,6 +28,13 @@ pub use rpc::{
 /// Major protocol version carried in every event's `v` field.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Version of the Claude Code hooks template (`hooks.json`) Helm installs.
+/// Each hook command passes it as `helm hook <Event> --template <n>`, and
+/// `helm hook` forwards it in `HookReportParams.hooksTemplate`. Version 2
+/// (M2a) added `SubagentStart`/`SubagentStop` and the long `PreToolUse`
+/// timeout; M1's template passed none.
+pub const HOOKS_TEMPLATE_VERSION: u32 = 2;
+
 /// Normalized agent event (`helm.event.v1`). Every agent action is one of these,
 /// appended to the event log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

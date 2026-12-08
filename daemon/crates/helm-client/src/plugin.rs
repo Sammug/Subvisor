@@ -1,7 +1,10 @@
-//! The Claude Code plugin Helm installs: hooks that run `helm hook <Event>`.
+//! The Claude Code plugin Helm installs: hooks that run `helm hook <Event>
+//! --template <n>` (see [`HOOKS_TEMPLATE_VERSION`]).
 
 use std::io::{self, Write};
 use std::path::Path;
+
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 
 const HOOKS_TMPL: &str = include_str!("../../../claude-plugin/hooks/hooks.json.tmpl");
 const PLUGIN_TMPL: &str = include_str!("../../../claude-plugin/.claude-plugin/plugin.json");
@@ -14,7 +17,8 @@ pub const PLUGIN_NAME: &str = "helm";
 pub const MARKETPLACE_NAME: &str = "helm-local";
 
 /// Write the plugin and its marketplace manifest into `dir`, with the absolute,
-/// canonicalized `helm_bin` substituted into every hook command. Directories are
+/// canonicalized `helm_bin` and the template version substituted into every
+/// hook command. Directories are
 /// `0700` and files `0600` on Unix. Safe to call repeatedly.
 pub fn materialize_plugin(dir: &Path, helm_bin: &Path) -> io::Result<()> {
     let bin = helm_bin.canonicalize()?;
@@ -28,7 +32,9 @@ pub fn materialize_plugin(dir: &Path, helm_bin: &Path) -> io::Result<()> {
     let escaped = &escaped[1..escaped.len() - 1];
     let version = env!("CARGO_PKG_VERSION");
 
-    let hooks = HOOKS_TMPL.replace("{{HELM_BIN}}", escaped);
+    let hooks = HOOKS_TMPL
+        .replace("{{HELM_BIN}}", escaped)
+        .replace("{{TEMPLATE}}", &HOOKS_TEMPLATE_VERSION.to_string());
     let plugin = PLUGIN_TMPL.replace("{{VERSION}}", version);
     let marketplace = MARKETPLACE_TMPL.replace("{{VERSION}}", version);
 

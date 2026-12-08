@@ -530,6 +530,25 @@ impl ApprovalBroker {
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 
+    /// Resolve every pending approval of `agent_id`, whatever its origin, as
+    /// `agentStopped`, denied with `message`. For a terminal session's that
+    /// is a deny decision too: Claude Code closes its own prompt.
+    pub fn deny_agent(&self, agent_id: &str, message: &str) {
+        let pending: Vec<String> = lock(&self.entries)
+            .iter()
+            .filter(|(_, e)| e.outcome.is_none() && e.approval.agent_id == agent_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending {
+            let outcome = ApprovalOutcome {
+                decision: ApprovalDecision::Deny,
+                by: ApprovalResolver::AgentStopped,
+                message: Some(message.to_string()),
+            };
+            let _ = settle(&self.entries, &id, outcome);
+        }
+    }
+
     /// Resolve every pending approval of `agent_id` as `agentStopped`: denied
     /// with [`AGENT_STOPPING_MESSAGE`] for Helm-run agents; without a decision
     /// for terminal sessions, whose own prompt stays in charge.

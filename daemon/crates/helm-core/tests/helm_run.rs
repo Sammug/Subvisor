@@ -13,6 +13,7 @@ use helm_core::RequestCtx;
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
 use helm_core::supervisor::{Supervisor, SupervisorConfig};
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::payloads::StatePayload;
 use helm_protocol::rpc::{AgentSummary, DispatchParams, HookReportParams, HookReportResult};
 use helm_protocol::{AgentKind, AgentOrigin, AgentState, Event, EventKind};
@@ -169,6 +170,7 @@ async fn report(sup: &Supervisor, agent: &str, payload: Value) -> HookReportResu
         payload,
         helm_agent_id: Some(agent.to_string()),
         claude_pid: None,
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     };
     let ctx = RequestCtx {
         conn_closed: CancellationToken::new(),
@@ -542,6 +544,7 @@ fn ask(
             payload,
             helm_agent_id: Some(agent),
             claude_pid: None,
+            hooks_template: Some(HOOKS_TEMPLATE_VERSION),
         };
         let ctx = RequestCtx {
             conn_closed: CancellationToken::new(),

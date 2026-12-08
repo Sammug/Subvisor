@@ -66,7 +66,7 @@ Claude Code subagents are agents of their own in the tool window: a tree of sess
 
 1. Install the new zip and restart the IDE.
 2. Restart the Helm daemon (**Stop Helm**, then **Start Helm**), so the new `helmd` runs and rewrites `~/.helm/claude-plugin`.
-3. Restart running Claude Code terminal sessions. Only new sessions load the new hook events (`SubagentStart`/`SubagentStop`) and the longer `PreToolUse` timeout. Sessions started earlier don't report subagents.
+3. Restart running Claude Code terminal sessions. Only new sessions load the new hooks (`SubagentStart`/`SubagentStop` and the longer `PreToolUse` timeout). Sessions started before the upgrade keep working as in M1 until they are restarted: they show no subagents, and Pause has no effect on them.
 
 ### Manual smoke test (needs a real IDE and Claude Code)
 

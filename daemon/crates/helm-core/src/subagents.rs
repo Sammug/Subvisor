@@ -291,8 +291,18 @@ pub(crate) fn is_handback(prompt: &str) -> bool {
     prompt.starts_with(HANDBACK_MARKER)
 }
 
-/// The text between the first `<tag>` and the last `</tag>` of `text`.
+/// The text between the first `<tag>` and the first `</tag>` after it.
 fn tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = start + text.get(start..)?.find(&close)?;
+    text.get(start..end).map(str::trim)
+}
+
+/// The text between the first `<tag>` and the last `</tag>` of `text`: for
+/// free text (a result), which may itself hold the closing tag.
+fn outer_tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = text.find(&open)? + open.len();
@@ -310,8 +320,8 @@ pub(crate) fn handback(prompt: &str) -> Option<Handback> {
     Some(Handback {
         agent_id,
         status: tag_text(prompt, "status").unwrap_or_default().to_string(),
-        text: tag_text(prompt, "result")
-            .or_else(|| tag_text(prompt, "summary"))
+        text: outer_tag_text(prompt, "result")
+            .or_else(|| outer_tag_text(prompt, "summary"))
             .unwrap_or_default()
             .to_string(),
     })
@@ -1006,5 +1016,23 @@ impl Supervisor {
             status: r.status,
             transcript_path: started.and_then(|s| s.transcript_path),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handback;
+
+    /// `<task-id>` and `<status>` end at their first closing tag: a result
+    /// that quotes `</status>` (or `</task-id>`) does not stretch them.
+    #[test]
+    fn handback_tags_end_at_their_first_close() {
+        let prompt = "<task-notification>\n<task-id>abc123</task-id>\n<status>completed</status>\n\
+            <summary>Agent \"x\" completed</summary>\n<result>The XML had </status> and \
+            </task-id> in it.</result>\n</task-notification>";
+        let h = handback(prompt).expect("a handback");
+        assert_eq!(h.agent_id, "sub_abc123");
+        assert_eq!(h.status, "completed");
+        assert_eq!(h.text, "The XML had </status> and </task-id> in it.");
     }
 }

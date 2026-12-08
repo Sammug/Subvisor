@@ -711,7 +711,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helm"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "helm-adapters"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "helm-client"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "futures-util",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "helm-core"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -785,15 +785,15 @@ dependencies = [
 
 [[package]]
 name = "helm-mcp"
-version = "0.0.1"
+version = "0.2.0"
 
 [[package]]
 name = "helm-policy"
-version = "0.0.1"
+version = "0.2.0"
 
 [[package]]
 name = "helm-protocol"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "helm-server"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "helm-store"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "helm-protocol",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "helm-worktree"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "thiserror",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "helmd"
-version = "0.0.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",

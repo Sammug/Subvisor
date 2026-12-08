@@ -733,6 +733,16 @@
           ],
           "default": null
         },
+        "hooksTemplate": {
+          "description": "The version of the hooks template that ran the hook (`helm hook\n<Event> --template <n>`; see `HOOKS_TEMPLATE_VERSION`). Absent for a\nsession that loaded an M1-era template: the daemon then handles its\nhooks as M1 did (no subagents, no holds).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
         "payload": true
       },
       "required": [

@@ -10,6 +10,7 @@ use helm_core::approvals::{ApprovalError, ApprovalOutcome, NewApproval, WaitPoli
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
 use helm_core::supervisor::{Supervisor, SupervisorConfig};
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::payloads::{ApprovalResolvedPayload, StatePayload};
 use helm_protocol::rpc::{DispatchParams, HookReportParams, HookReportResult, codes};
 use helm_protocol::{
@@ -105,6 +106,7 @@ fn permission_request_for(agent_id: Option<&str>, tool_input: Value) -> HookRepo
         }),
         helm_agent_id: agent_id.map(str::to_string),
         claude_pid: None,
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     }
 }
 
@@ -486,6 +488,7 @@ async fn non_permission_hook_events_are_noop() {
             payload: json!({"hook_event_name": event}),
             helm_agent_id: Some(id.clone()),
             claude_pid: None,
+            hooks_template: Some(HOOKS_TEMPLATE_VERSION),
         };
         assert_eq!(handle_hook(&sup, p, ctx()).await.output, None);
     }

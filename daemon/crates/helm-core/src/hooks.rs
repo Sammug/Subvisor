@@ -26,6 +26,12 @@
 //! subagent's approval, and leaves the session's state alone. A prompt that
 //! hands a background subagent's result back is labelled with it.
 //!
+//! A session whose hooks carry no template version (`hooksTemplate`: it
+//! loaded an M1-era template, without `SubagentStart`/`SubagentStop` and
+//! with a 10 s `PreToolUse` timeout) is handled exactly as in M1 (spec §6):
+//! no subagent is registered or routed by `agent_id`, its tool calls stay on
+//! the session's log, and nothing is held or linked to an Agent/Task call.
+//!
 //! Each hook's work runs in a detached task: the server may abort a request
 //! whose connection closed, and that must not cut a state change or an
 //! approval's events short.
@@ -80,6 +86,12 @@ pub async fn handle_hook(
     })
 }
 
+/// Whether the hook came from a template that reports subagents and allows
+/// holds (M2a's); an M1-era one passes no version.
+fn tracks_subagents(p: &HookReportParams) -> bool {
+    p.hooks_template.is_some_and(|v| v >= 2)
+}
+
 /// Answer at once with `output`.
 fn answer(output: Option<Value>) -> HookReportResult {
     HookReportResult { output, hold: None }
@@ -126,7 +138,7 @@ async fn helm_agent_hook(
     if p.event == PERMISSION_REQUEST {
         return answer(helm_agent_permission(sup, agent_id, p, ctx, cancel).await);
     }
-    if !live {
+    if !live || !tracks_subagents(&p) {
         return answer(None);
     }
     let payload = &p.payload;
@@ -293,9 +305,13 @@ async fn terminal_hook(
     let agent_id = sup.terminal_session(session_id, info).await?;
     // Any hook, a subagent's too, keeps the session's subagents from going stale.
     sup.hook_seen(&agent_id);
+    // An M1-era template: everything is the session's, as in M1.
+    let tracked = tracks_subagents(&p);
     // A hook fired inside a subagent carries its `agent_id` (ADR-0003 #9);
     // one that is not a valid id is treated as the main thread's.
-    if let Some(claude_id) = str_field(payload, "agent_id").filter(|id| subagent_id(id).is_some()) {
+    if let Some(claude_id) =
+        str_field(payload, "agent_id").filter(|id| tracked && subagent_id(id).is_some())
+    {
         match p.event.as_str() {
             "SubagentStart" => {
                 sup.subagent_start(&agent_id, payload).await;
@@ -314,7 +330,7 @@ async fn terminal_hook(
     match p.event.as_str() {
         "UserPromptSubmit" => {
             let prompt = str_field(payload, "prompt").unwrap_or_default();
-            let handback = crate::subagents::handback(prompt);
+            let handback = crate::subagents::handback(prompt).filter(|_| tracked);
             let label = handback.as_ref().map(|h| h.agent_id.clone());
             sup.terminal_prompt(&agent_id, prompt, label).await;
             if let Some(h) = handback {
@@ -330,6 +346,8 @@ async fn terminal_hook(
                 .await;
             let control = if stopping {
                 PreTool::Stop
+            } else if !tracked {
+                return None;
             } else {
                 sup.pre_tool_control(&agent_id, &agent_id, None, &tool)
                     .await
@@ -347,7 +365,7 @@ async fn terminal_hook(
         "PostToolUse" => {
             let tool = tool_use(payload)?;
             sup.terminal_tool_settled(&agent_id, &tool);
-            if let Some(response) = payload.get("tool_response") {
+            if let Some(response) = payload.get("tool_response").filter(|_| tracked) {
                 sup.agent_call_returned(&agent_id, &tool, response);
                 sup.agent_call_finished(&agent_id, &tool, response).await;
             }
@@ -364,7 +382,9 @@ async fn terminal_hook(
         "PermissionDenied" => {
             let tool = tool_use(payload)?;
             sup.terminal_tool_settled(&agent_id, &tool);
-            sup.agent_call_returned(&agent_id, &tool, &Value::Null);
+            if tracked {
+                sup.agent_call_returned(&agent_id, &tool, &Value::Null);
+            }
             sup.terminal_activity(&agent_id).await;
             sup.terminal_event(&agent_id, EventKind::ToolCallDenied, tool_call(&tool))
                 .await;
@@ -393,7 +413,8 @@ async fn terminal_hook(
 /// A tool hook fired inside subagent `claude_id` of session `session` (a
 /// terminal session or a Helm-run agent): logged on the subagent (registered
 /// first if Helm never saw it start). A terminal session sees it as
-/// activity, correlates its permission requests and soft stop with it as
+/// activity (an idle one stays idle: see [`Supervisor::subagent_activity`]),
+/// correlates its permission requests and soft stop with it as
 /// before, and an Agent/Task call made by the subagent is pending like the
 /// session's own. A stopped subagent's `PreToolUse` is denied with its own
 /// instruction, a paused one's held.
@@ -409,7 +430,7 @@ async fn subagent_tool_hook(
     match event {
         "PreToolUse" => {
             let stopping = sup.record_pre_tool(session, tool.clone(), Some(&sub_id));
-            sup.terminal_activity(session).await;
+            sup.subagent_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallRequested, &tool, None)
                 .await;
             let output = match sup
@@ -435,7 +456,7 @@ async fn subagent_tool_hook(
                 sup.agent_call_returned(session, &tool, response);
                 sup.agent_call_finished(session, &tool, response).await;
             }
-            sup.terminal_activity(session).await;
+            sup.subagent_activity(session).await;
             sup.subagent_tool(
                 session,
                 &sub_id,
@@ -448,7 +469,7 @@ async fn subagent_tool_hook(
         _ => {
             sup.terminal_tool_settled(session, &tool);
             sup.agent_call_returned(session, &tool, &Value::Null);
-            sup.terminal_activity(session).await;
+            sup.subagent_activity(session).await;
             sup.subagent_tool(session, &sub_id, EventKind::ToolCallDenied, &tool, None)
                 .await;
         }
@@ -457,9 +478,9 @@ async fn subagent_tool_hook(
 }
 
 /// Ask the IDE (see [`Supervisor::terminal_wait_policy`]) while the terminal
-/// prompt is also open. Only an IDE answer produces output; on timeout, an
-/// answer in the terminal or a dropped connection the hook returns nothing
-/// and Claude Code's own prompt decides. A request about a subagent's call
+/// prompt is also open. Only an IDE answer, or a subagent's Stop (a deny),
+/// produces output; on timeout, an answer in the terminal or a dropped
+/// connection the hook returns nothing and Claude Code's own prompt decides. A request about a subagent's call
 /// is that subagent's approval: the session's state does not change.
 async fn terminal_permission(
     sup: Arc<Supervisor>,
@@ -468,9 +489,13 @@ async fn terminal_permission(
     ctx: RequestCtx,
     cancel: CancellationToken,
 ) -> Option<Value> {
-    sup.terminal_activity(&agent_id).await;
-    let wait = sup.terminal_wait_policy().await;
     let (tool, subagent) = sup.pre_tool_of(&agent_id, tool);
+    if subagent.is_some() {
+        sup.subagent_activity(&agent_id).await;
+    } else {
+        sup.terminal_activity(&agent_id).await;
+    }
+    let wait = sup.terminal_wait_policy().await;
     let target = match &subagent {
         Some(_) => sup.terminal_approval_target(&agent_id)?,
         None => {
@@ -514,7 +539,12 @@ async fn terminal_permission(
     if main_thread {
         sup.end_approval(&agent_id).await;
     }
-    if outcome.by == ApprovalResolver::Client {
+    // A stopped subagent's request is denied with the stop instruction
+    // (`deny_agent`); a stopped session's has no decision.
+    if matches!(
+        outcome.by,
+        ApprovalResolver::Client | ApprovalResolver::AgentStopped
+    ) {
         permission_output(&outcome)
     } else {
         None

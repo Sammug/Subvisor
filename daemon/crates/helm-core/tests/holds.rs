@@ -8,6 +8,7 @@ use helm_core::RequestCtx;
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
 use helm_core::supervisor::{Supervisor, SupervisorConfig};
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::rpc::{AgentSummary, HookReportParams, HookReportResult, codes};
 use helm_protocol::{AgentState, Event, EventKind};
 use helm_store::Store;
@@ -66,11 +67,23 @@ async fn report(
     claude_id: Option<&str>,
     extra: Value,
 ) -> HookReportResult {
+    report_from(sup, event, claude_id, extra, Some(HOOKS_TEMPLATE_VERSION)).await
+}
+
+/// [`report`] from a hooks template of version `template` (`None`: M1's).
+async fn report_from(
+    sup: &Supervisor,
+    event: &str,
+    claude_id: Option<&str>,
+    extra: Value,
+    template: Option<u32>,
+) -> HookReportResult {
     let p = HookReportParams {
         event: event.to_string(),
         payload: payload(event, claude_id, extra),
         helm_agent_id: None,
         claude_pid: Some(4242),
+        hooks_template: template,
     };
     tokio::time::timeout(Duration::from_secs(2), handle_hook(sup, p, ctx()))
         .await
@@ -558,8 +571,7 @@ async fn idle_session_stop_stops_its_subagents() {
     )
     .await;
     assert_eq!(summary(&sup, "sub_a").state, AgentState::Killed);
-    // The subagent's calls were session activity; its turn is over again.
-    report(&sup, "Stop", None, json!({"stop_hook_active": false})).await;
+    // The subagent's calls left the idle session idle (spec §5.3).
     assert_eq!(summary(&sup, AGENT).state, AgentState::Idle);
     assert_eq!(
         sup.stop(AGENT).await.unwrap_err().rpc_code(),
@@ -573,6 +585,7 @@ async fn closed_wait_keeps_pausing() {
     session_with(&sup, &["x"]).await;
     sup.pause("sub_x").await.unwrap();
     let hold = hold_of(&pre_tool(&sup, Some("x"), "tu_1").await);
+    let deadline = summary(&sup, "sub_x").pause_deadline.unwrap();
     let closed = CancellationToken::new();
     let w = wait(&sup, &hold, closed.clone());
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -581,13 +594,19 @@ async fn closed_wait_keeps_pausing() {
     let s = summary(&sup, "sub_x");
     assert!(s.pausing);
     assert_eq!(s.state, AgentState::Running);
+    // The pause keeps the deadline it was given.
+    assert_eq!(s.pause_deadline.as_deref(), Some(deadline.as_str()));
     let st = story(&bus, "sub_x").await;
     assert!(
         !st.iter().any(|e| e.starts_with("pause.released")),
         "{st:?}"
     );
-    // Fail-open, still pausing: the next call holds again.
+    // Fail-open, still pausing: the next call holds again, until then.
     let again = hold_of(&pre_tool(&sup, Some("x"), "tu_2").await);
+    assert_eq!(
+        summary(&sup, "sub_x").pause_deadline.as_deref(),
+        Some(deadline.as_str())
+    );
     let w = wait(&sup, &again, CancellationToken::new());
     sup.resume("sub_x").await.unwrap();
     assert_eq!(released(w).await, empty());
@@ -598,4 +617,128 @@ async fn unknown_hold_returns_at_once() {
     let (sup, _bus) = setup(LONG).await;
     let w = wait(&sup, "nope", CancellationToken::new());
     assert_eq!(released(w).await, empty());
+}
+
+/// A pause whose hold was dropped (its `hook.wait` gone) keeps its deadline:
+/// a call after it goes ahead and ends the pause (`ceiling`), rather than
+/// holding for a new ceiling.
+#[tokio::test]
+async fn dropped_hold_keeps_the_pause_deadline() {
+    let (sup, bus) = setup(Duration::from_millis(300)).await;
+    session_with(&sup, &["x"]).await;
+    sup.pause("sub_x").await.unwrap();
+    let hold = hold_of(&pre_tool(&sup, Some("x"), "tu_1").await);
+    let closed = CancellationToken::new();
+    let w = wait(&sup, &hold, closed.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    closed.cancel();
+    assert_eq!(released(w).await, empty());
+    assert!(summary(&sup, "sub_x").pausing);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(pre_tool(&sup, Some("x"), "tu_2").await, empty());
+    let s = summary(&sup, "sub_x");
+    assert!(!s.pausing);
+    assert_eq!(s.pause_deadline, None);
+    assert_eq!(s.state, AgentState::Running);
+    assert_eq!(
+        story(&bus, "sub_x").await.last().map(String::as_str),
+        Some("pause.released ceiling")
+    );
+}
+
+/// Stop on a terminal subagent waiting at a permission prompt denies the
+/// request with the stop instruction, so Claude Code closes its own prompt
+/// and the subagent winds down (an IDE card alone would vanish while the
+/// terminal prompt stayed open).
+#[tokio::test]
+async fn stop_denies_a_terminal_subagents_pending_approval() {
+    let (sup, bus) = setup(LONG).await;
+    sup.set_settings(helm_protocol::rpc::Settings {
+        terminal_approval_timeout_secs: 30,
+        approvals_available: false,
+    })
+    .await
+    .unwrap();
+    let _ide = sup.approvals_client_connected();
+    session_with(&sup, &["x"]).await;
+    assert_eq!(pre_tool(&sup, Some("x"), "tu_1").await, empty());
+    let request = {
+        let sup = sup.clone();
+        let p = HookReportParams {
+            event: "PermissionRequest".into(),
+            payload: payload(
+                "PermissionRequest",
+                Some("x"),
+                json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            ),
+            helm_agent_id: None,
+            claude_pid: Some(4242),
+            hooks_template: Some(HOOKS_TEMPLATE_VERSION),
+        };
+        tokio::spawn(async move { handle_hook(&sup, p, ctx()).await })
+    };
+    for _ in 0..200 {
+        if !sup.approvals().pending().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(sup.approvals().pending()[0].agent_id, "sub_x");
+
+    sup.stop("sub_x").await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .expect("the request must be answered")
+        .unwrap()
+        .output;
+    assert_eq!(
+        out,
+        Some(json!({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": STOP_REASON},
+        }}))
+    );
+    assert!(sup.approvals().pending().is_empty());
+    let resolved: Vec<Value> = events(&bus, "sub_x")
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ApprovalResolved)
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["decision"], "deny");
+    assert_eq!(resolved[0]["by"], "agentStopped");
+}
+
+/// Ruling R17: a session that loaded M1's template (no template version) is
+/// handled as in M1: no subagents, its subagents' tool calls on the
+/// session, and Pause All holds nothing (its `PreToolUse` would be killed
+/// after 10 s).
+#[tokio::test]
+async fn legacy_session_gets_no_subagents_and_no_holds() {
+    let (sup, bus) = setup(LONG).await;
+    let legacy = |event: &'static str, claude_id: Option<&'static str>, extra: Value| {
+        let sup = sup.clone();
+        async move { report_from(&sup, event, claude_id, extra, None).await }
+    };
+    let bash = |call: &str| json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": call});
+    legacy("UserPromptSubmit", None, json!({"prompt": "go"})).await;
+    assert_eq!(legacy("PreToolUse", Some("x"), bash("tu_1")).await, empty());
+    assert_eq!(sup.pause(AGENT).await.unwrap(), AgentState::Running);
+    assert_eq!(legacy("PreToolUse", Some("x"), bash("tu_2")).await, empty());
+    assert_eq!(legacy("PreToolUse", None, bash("tu_3")).await, empty());
+    assert_eq!(summary(&sup, AGENT).state, AgentState::Running);
+    assert!(
+        sup.list().iter().all(|a| !a.agent_id.starts_with("sub_")),
+        "{:?}",
+        sup.list()
+    );
+    let calls: Vec<Value> = events(&bus, AGENT)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EventKind::ToolCallRequested)
+        .map(|e| e.payload["callId"].clone())
+        .collect();
+    assert_eq!(calls, [json!("tu_1"), json!("tu_2"), json!("tu_3")]);
+    assert!(events(&bus, "sub_x").await.is_empty());
 }

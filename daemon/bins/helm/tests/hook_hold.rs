@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use helm_client::{Client, discovery};
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::rpc::{AgentsListResult, HookReportParams, HookReportResult, methods};
 use serde_json::{Value, json};
 
@@ -103,14 +104,21 @@ async fn report(c: &Client, event: &str, payload: Value) -> HookReportResult {
         payload,
         helm_agent_id: None,
         claude_pid: None,
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     };
     c.request(methods::HOOK_REPORT, p).await.unwrap()
 }
 
-/// `helm hook <event>` with `stdin` written and closed; not waited for.
+/// `helm hook <event> --template <n>` (as the current template runs it) with
+/// `stdin` written and closed; not waited for.
 fn start_hook(home: &Path, event: &str, stdin: &[u8]) -> Proc {
     let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
-        .args(["hook", event])
+        .args([
+            "hook",
+            event,
+            "--template",
+            &HOOKS_TEMPLATE_VERSION.to_string(),
+        ])
         .env("HELM_HOME", home)
         .env_remove("HELM_AGENT_ID")
         .stdin(Stdio::piped())
@@ -239,7 +247,12 @@ fn time_hook_runs(home: &Path, event: &str, agent: &str, n: usize) -> Vec<Durati
         .map(|_| {
             let started = Instant::now();
             let mut child = Command::new(env!("CARGO_BIN_EXE_helm"))
-                .args(["hook", event])
+                .args([
+                    "hook",
+                    event,
+                    "--template",
+                    &HOOKS_TEMPLATE_VERSION.to_string(),
+                ])
                 .env("HELM_HOME", home)
                 .env("HELM_AGENT_ID", agent)
                 .stdin(Stdio::piped())

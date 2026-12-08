@@ -10,6 +10,11 @@
 //! subagent (its payload has `agent_id`). Every other event exits at once
 //! without connecting to the daemon, and none asks `ps` for the pid.
 //!
+//! The hook command passes its template's version (`--template <n>`), which
+//! is forwarded as `hooksTemplate`: without it (an M1-era template) the
+//! daemon handles the session as M1 did. Anything unreadable there counts as
+//! no version.
+//!
 //! A held `PreToolUse` (a paused agent) is two calls on one connection:
 //! `hook.report` answers at once with a hold id, then `hook.wait` waits, with
 //! no timeout of its own, until the daemon releases the hold. If the daemon
@@ -39,7 +44,21 @@ const HELM_AGENT_EVENTS: [&str; 5] = [
     POST_TOOL_USE,
 ];
 
-pub async fn run(home: &Path, event: &str) -> ExitCode {
+/// The version in `--template <n>` among the arguments after the event, if
+/// any. Never fails: anything else is no version.
+pub fn template_arg(mut args: impl Iterator<Item = String>) -> Option<u32> {
+    while let Some(arg) = args.next() {
+        if arg == "--template" {
+            return args.next()?.parse().ok();
+        }
+        if let Some(v) = arg.strip_prefix("--template=") {
+            return v.parse().ok();
+        }
+    }
+    None
+}
+
+pub async fn run(home: &Path, event: &str, template: Option<u32>) -> ExitCode {
     let debug = std::env::var_os("HELM_HOOK_DEBUG").is_some_and(|v| v == "1");
     if !debug {
         // A panic must stay silent: this process never gets in Claude Code's way.
@@ -47,7 +66,7 @@ pub async fn run(home: &Path, event: &str) -> ExitCode {
     }
     let (home, ev) = (home.to_owned(), event.to_owned());
     // A panic inside `forward` surfaces as a JoinError and fails open.
-    let outcome = tokio::spawn(async move { forward(&home, &ev).await })
+    let outcome = tokio::spawn(async move { forward(&home, &ev, template).await })
         .await
         .map_err(|e| format!("internal error: {e}"))
         .and_then(|r| r);
@@ -68,7 +87,7 @@ pub async fn run(home: &Path, event: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
+async fn forward(home: &Path, event: &str, template: Option<u32>) -> Result<Option<Value>, String> {
     let helm_agent_id = std::env::var("HELM_AGENT_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -109,6 +128,7 @@ async fn forward(home: &Path, event: &str) -> Result<Option<Value>, String> {
         payload,
         claude_pid,
         helm_agent_id,
+        hooks_template: template,
     };
     let call = client.request::<_, HookReportResult>(methods::HOOK_REPORT, params);
     let result = if event == PERMISSION_REQUEST {
@@ -147,4 +167,25 @@ fn claude_parent_pid() -> Option<u32> {
 #[cfg(not(unix))]
 fn claude_parent_pid() -> Option<u32> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::template_arg;
+
+    fn parse(args: &[&str]) -> Option<u32> {
+        template_arg(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn template_arg_reads_the_version_or_none() {
+        assert_eq!(parse(&["--template", "2"]), Some(2));
+        assert_eq!(parse(&["--template=3"]), Some(3));
+        // An M1-era hook command passes nothing after the event.
+        assert_eq!(parse(&[]), None);
+        // Unreadable is no version, never an error.
+        assert_eq!(parse(&["--template"]), None);
+        assert_eq!(parse(&["--template", "x"]), None);
+        assert_eq!(parse(&["--other", "1"]), None);
+    }
 }

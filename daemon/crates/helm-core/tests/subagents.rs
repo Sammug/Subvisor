@@ -10,6 +10,7 @@ use helm_core::RequestCtx;
 use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
 use helm_core::supervisor::{Supervisor, SupervisorConfig, reconcile};
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::payloads::SubagentStartedPayload;
 use helm_protocol::rpc::{AgentSummary, HookReportParams, HookReportResult, Settings, codes};
 use helm_protocol::{AgentKind, AgentState, ApprovalDecision, Event, EventKind};
@@ -53,6 +54,7 @@ async fn report(sup: &Supervisor, payload: Value) -> Option<Value> {
         payload,
         helm_agent_id: None,
         claude_pid: Some(4242),
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     };
     tokio::time::timeout(Duration::from_secs(2), handle_hook(sup, p, ctx()))
         .await
@@ -622,12 +624,19 @@ const NO_META: &str = "/nonexistent/claude/projects";
 
 /// Report one hook payload; the whole answer (a hold included).
 async fn report_full(sup: &Supervisor, payload: Value) -> HookReportResult {
+    report_from(sup, payload, Some(HOOKS_TEMPLATE_VERSION)).await
+}
+
+/// [`report_full`] from a hooks template of version `template` (`None`:
+/// M1's, which passes none).
+async fn report_from(sup: &Supervisor, payload: Value, template: Option<u32>) -> HookReportResult {
     let event = payload["hook_event_name"].as_str().unwrap().to_string();
     let p = HookReportParams {
         event,
         payload,
         helm_agent_id: None,
         claude_pid: Some(4242),
+        hooks_template: template,
     };
     tokio::time::timeout(Duration::from_secs(2), handle_hook(sup, p, ctx()))
         .await
@@ -1199,4 +1208,91 @@ async fn subagent_with_pending_approval_is_not_swept() {
         .respond(&pending[0].approval_id, ApprovalDecision::Allow, None)
         .unwrap();
     h.await.unwrap();
+}
+
+/// Ruling R17 (spec §6): a session that loaded M1's template (no template
+/// version, no `SubagentStart`/`SubagentStop`) is handled as in M1, although
+/// Claude Code tags its subagents' hooks with `agent_id`: no subagents, its
+/// subagents' tool calls on the session, and a foreground subagent whose
+/// `SubagentStop` never comes is not marked failed.
+#[tokio::test]
+async fn legacy_session_is_handled_as_in_m1() {
+    let (sup, bus) = setup(Path::new(NO_META)).await;
+    let text = std::fs::read_to_string(fixture("hooks-foreground.jsonl")).unwrap();
+    let mut pre_tools = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut payload: Value = serde_json::from_str(line).unwrap();
+        payload.as_object_mut().unwrap().remove("_t");
+        let event = payload["hook_event_name"].as_str().unwrap();
+        if event.starts_with("Subagent") {
+            continue;
+        }
+        if event == "PreToolUse" {
+            pre_tools += 1;
+        }
+        assert_eq!(report_from(&sup, payload, None).await, no_answer());
+    }
+    let list = sup.list();
+    assert!(subagents(&list).is_empty(), "{list:?}");
+    assert_eq!(list.len(), 1, "{list:?}");
+    let session = &list[0];
+    assert_eq!(session.running_subagents, 0);
+    assert_ne!(session.state, AgentState::Failed);
+    let session_evs = events(&bus, &session.agent_id).await;
+    let requested = of_kind(&session_evs, EventKind::ToolCallRequested);
+    assert_eq!(requested.len(), pre_tools, "{requested:?}");
+    assert!(
+        requested.iter().any(|p| p["args"]["command"] == "echo A-1"),
+        "{requested:?}"
+    );
+    assert!(
+        of_kind(&session_evs, EventKind::SubagentStarted).is_empty()
+            && of_kind(&session_evs, EventKind::SubagentResult).is_empty()
+    );
+    assert!(events(&bus, "sub_a0225e104640e7f68").await.is_empty());
+}
+
+/// Spec §5.3: once the main thread's turn is over, a session whose
+/// background subagent still works stays idle (`waiting on 1 subagent`)
+/// until the handback turn, however many tool calls the subagent makes.
+#[tokio::test]
+async fn idle_session_stays_idle_while_its_background_subagent_works() {
+    let (sup, _bus) = setup(Path::new(NO_META)).await;
+    let session = "term_88e367b3-7e38-4bbb-bff7-9e833220d280";
+    let text = std::fs::read_to_string(fixture("hooks-background.jsonl")).unwrap();
+    let mut idle_since_stop = false;
+    let mut checked = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut payload: Value = serde_json::from_str(line).unwrap();
+        payload.as_object_mut().unwrap().remove("_t");
+        let event = payload["hook_event_name"].as_str().unwrap().to_string();
+        let prompt = payload["prompt"].as_str().unwrap_or_default().to_string();
+        let from_subagent = payload.get("agent_id").is_some();
+        if event == "UserPromptSubmit" && prompt.starts_with("<task-notification>") {
+            break;
+        }
+        report(&sup, payload).await;
+        if event == "Stop" {
+            idle_since_stop = true;
+        }
+        if idle_since_stop {
+            let s = summary(&sup, session);
+            assert_eq!(s.state, AgentState::Idle, "after {event}");
+            if from_subagent && event.ends_with("ToolUse") {
+                assert_eq!(s.running_subagents, 1, "after {event}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 6, "the subagent's three calls, each Pre and Post");
+}
+
+/// A session first heard of through a subagent's hook (e.g. helmd started
+/// mid-turn) is working.
+#[tokio::test]
+async fn session_first_seen_in_a_subagent_hook_is_running() {
+    let (sup, _bus) = setup(Path::new(NO_META)).await;
+    report(&sup, sub_hook("PreToolUse", Some("x1"), bash("x-1"))).await;
+    assert_eq!(sup.state(AGENT), Some(AgentState::Running));
+    assert_eq!(summary(&sup, "sub_x1").state, AgentState::Running);
 }

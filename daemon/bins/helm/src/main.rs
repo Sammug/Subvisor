@@ -95,7 +95,8 @@ async fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("hook") {
         let event = args.next().unwrap_or_default();
-        return hook::run(&home, &event).await;
+        let template = hook::template_arg(args);
+        return hook::run(&home, &event, template).await;
     }
     let cli = Cli::parse();
     let result = match cli.command {

@@ -2040,6 +2040,16 @@ impl Supervisor {
         self.terminal_running(agent_id).await;
     }
 
+    /// A tool event of one of terminal session `agent_id`'s subagents. A
+    /// session first registered by it (`created`) is working; an `idle` one
+    /// stays idle, waiting on its background subagents (spec §5.3).
+    pub(crate) async fn subagent_activity(&self, agent_id: &str) {
+        let _t = self.transitions.lock().await;
+        if self.state(agent_id) == Some(AgentState::Created) {
+            self.terminal_running(agent_id).await;
+        }
+    }
+
     /// `PreToolUse` of session `agent_id` (a terminal session or a Helm-run
     /// agent), by `subagent` if any: remember the call, for correlating a
     /// following `PermissionRequest`. It settles no pending approval:
@@ -2965,6 +2975,7 @@ mod tests {
             payload: serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
             helm_agent_id: Some(agent_id.to_string()),
             claude_pid: None,
+            hooks_template: Some(helm_protocol::HOOKS_TEMPLATE_VERSION),
         }
     }
 

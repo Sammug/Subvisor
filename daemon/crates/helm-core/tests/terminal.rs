@@ -10,6 +10,7 @@ use helm_core::bus::EventBus;
 use helm_core::hooks::handle_hook;
 use helm_core::supervisor::{Supervisor, SupervisorConfig, SupervisorError, reconcile};
 use helm_core::terminal;
+use helm_protocol::HOOKS_TEMPLATE_VERSION;
 use helm_protocol::payloads::{ApprovalResolvedPayload, StatePayload};
 use helm_protocol::rpc::{
     DispatchParams, HookReportParams, HookReportResult, InjectDelivery, Settings, codes,
@@ -70,6 +71,7 @@ fn params(event: &str, extra: Value) -> HookReportParams {
         payload: payload(event, extra),
         helm_agent_id: None,
         claude_pid: Some(4242),
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     }
 }
 
@@ -210,6 +212,7 @@ async fn terminal_session_registers_on_first_hook() {
         payload: json!({"hook_event_name": "Stop"}),
         helm_agent_id: None,
         claude_pid: None,
+        hooks_template: Some(HOOKS_TEMPLATE_VERSION),
     };
     assert_eq!(handle_hook(&sup, p, ctx()).await.output, None);
     assert_eq!(sup.list().len(), 1);
