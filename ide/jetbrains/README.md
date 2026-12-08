@@ -52,6 +52,39 @@ Helm can also follow and govern Claude Code sessions you start in a terminal. Us
 - The connection status (`helm hooks status`, which runs `claude plugin list`) is refreshed when the Helm tool window is shown, when the Helm menu opens (at most every 5 minutes) and after connecting or disconnecting; never on a timer.
 - Without installing anything permanently, one session can load the plugin directly: `claude --plugin-dir ~/.helm/claude-plugin` (the directory exists after a first `helm hooks install`).
 
+## Subagents
+
+Claude Code subagents are agents of their own in the tool window: a tree of sessions, each with its subagents underneath (state, type, tool-call count, what it is doing now). A session with background subagents reads `waiting on {n} subagents`. Needs the terminal-session hooks (above); Helm-run agents already have them.
+
+- **Pause / Resume** (toolbar and context menu) hold one subagent at its next tool call. On a session they pause it and all its subagents. **Pause All / Resume All** (same toolbar and menu) act on every agent in the tree. A pause lasts at most about an hour, then the daemon resumes the agent itself.
+- **Stop** on a subagent is soft (next tool call); the subagent replies with what it has. **Stop** on a session stops the session and all its subagents.
+- **Detail pane:** live output for the selected agent. For a finished subagent, **View Result** shows its final reply as Markdown, with **Copy** and **Open in Editor**.
+- **Open as Board** (toolbar) opens an editor tab with one card per agent, grouped by session. The tab shares **Clear Finished** with the tool window; selecting a card shows its detail pane, including approval cards.
+- **Not connected:** Claude Code sessions running without the hooks appear as greyed rows. Restart them to connect.
+
+### Upgrading from M1
+
+1. Install the new zip and restart the IDE.
+2. Restart the Helm daemon (**Stop Helm**, then **Start Helm**), so the new `helmd` runs and rewrites `~/.helm/claude-plugin`.
+3. Restart running Claude Code terminal sessions. Only new sessions load the new hook events (`SubagentStart`/`SubagentStop`) and the longer `PreToolUse` timeout. Sessions started earlier don't report subagents.
+
+### Manual smoke test (needs a real IDE and Claude Code)
+
+In a terminal session, ask Claude Code to start three subagents (for example, each running `sleep 20`), then:
+
+1. Pause one subagent and resume it; the others and the session carry on.
+2. Stop another; it ends with what it had so far.
+3. Open a finished subagent's result and read it; try Copy and Open in Editor.
+4. Check that a Claude session started before the hooks were installed shows as "Not connected".
+
+Checks that unit tests can't cover:
+
+5. **Open as Board** twice reuses one tab, and the tab shows no "unknown file type" banner.
+6. Board cards lay out in rows and wrap when the tab is narrowed.
+7. Approval cards work in the board's detail pane (Approve and Deny answer, and the card clears).
+8. Result text is readable in a dark theme (and a light one).
+9. Toolbar buttons show icons or labels, not blank squares.
+
 ## Known limitations
 
 - Start/Stop Helm is **not supported on Windows** (see above).

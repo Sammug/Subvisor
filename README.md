@@ -73,6 +73,7 @@ Claude Code subagents show up in Helm as agents of their own, under the session 
 - **Stop:** a soft stop at the subagent's next tool call; it replies with what it has so far. Stop on a session stops everything in it.
 - **Result:** when a subagent finishes, its final reply is available to read and copy.
 - **Not connected:** Claude Code sessions running in a terminal without the hooks are listed separately (`sessions.unconnected`); restart them to include them.
+- **Android Studio / IntelliJ:** the plugin shows the tree, Pause/Resume/Stop, a result view and an *Open as Board* tab. After upgrading from M1, restart the daemon and your running Claude sessions; see the plugin [README](ide/jetbrains/README.md#upgrading-from-m1) for the upgrade steps and the manual smoke test.
 
 Details for client authors (holds, ceiling, stale rule): [docs/protocol-notes.md](docs/protocol-notes.md#subagents).
 
