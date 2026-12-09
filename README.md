@@ -4,7 +4,7 @@
 
 When Claude Code fans out work to subagents, the terminal shows a wall of interleaved output and gives you one choice: let everything run, or kill the whole session. Subvisor runs a small daemon on your machine that follows your Claude Code sessions and every subagent they start, and shows them in Android Studio, IntelliJ IDEA and the other JetBrains IDEs. There you can watch each one, hold it, stop it, answer its permission requests and read what it found.
 
-> **Status: early, renaming in progress.** The project was called *Helm*. Until the rename lands in the code, the commands are `helmd` and `helm` instead of `subvisor`, the data folder is `~/.helm`, environment variables start with `HELM_`, and the IDE shows "Helm". Everything else below applies as written.
+> **Status: early.** Tested on macOS with Android Studio and Claude Code 2.1.337. There are no prebuilt downloads yet; you build it from source (a few minutes). Coming from *Helm*, this project's old name? See [Upgrading from Helm](#upgrading-from-helm).
 
 ---
 
@@ -241,6 +241,23 @@ The IDE-side settings are stored in `subvisor.xml` in the IDE's config folder. T
 1. Install the new plugin zip and restart the IDE.
 2. Restart the daemon: **Stop Subvisor**, then **Start Subvisor**. The new daemon rewrites the hooks plugin.
 3. Restart your Claude Code terminal sessions so they load the new hooks. Sessions you don't restart keep working with the features of their old hooks. For example, a session from before subagent support shows no subagents, and Pause does nothing on it.
+
+### Upgrading from Helm
+
+Subvisor was called *Helm* up to version 0.2. Nothing carries over automatically: the new version has its own binary, data folder and IDE plugin id. To switch:
+
+1. **Stop the old daemon.** In the IDE, choose **Stop Helm**, or end the `helmd` process.
+2. **Swap the IDE plugin.**
+   1. In **Settings → Plugins**, uninstall **Helm**.
+   2. Install the Subvisor zip and restart the IDE.
+   3. Set your preferences again in **Settings → Tools → Subvisor**, including the approval wait time. The old settings aren't read.
+3. **Swap the binaries.**
+   1. Install `subvisor` as in [step 1 of Install](#1-build-and-install-the-daemon).
+   2. Delete the old `helmd` and `helm` binaries **that you installed for this project**. If you also use Kubernetes, your `helm` on `PATH` may be the Kubernetes one; leave that alone.
+4. **Reconnect terminal sessions.** Run **Connect Terminal Sessions…** or `subvisor hooks install`. This also removes the old `helm@helm-local` hooks plugin from Claude Code. Then restart your Claude Code sessions.
+5. **Optional: clean up.**
+   - `~/.helm` holds only the old history. Delete it with `rm -rf ~/.helm` when you no longer need it.
+   - Old worktrees in `<repo>/.helm/worktrees` stay until you remove them with `git worktree remove`. Their branches are named `helm/<id>`.
 
 ## Uninstall
 

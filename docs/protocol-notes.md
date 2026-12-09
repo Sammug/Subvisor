@@ -1,6 +1,6 @@
 # Protocol notes for client authors
 
-Short, practical notes on `subvisord`'s JSON-RPC protocol for anyone writing a client (first: the M1b Android Studio plugin). The types are in `daemon/crates/subvisor-protocol/src/` and generated into `protocol/generated/` (Kotlin, TypeScript). The method list is [below](#methods).
+Short, practical notes on the Subvisor daemon's (`subvisor serve`) JSON-RPC protocol for anyone writing a client (first: the M1b Android Studio plugin). The types are in `daemon/crates/subvisor-protocol/src/` and generated into `protocol/generated/` (Kotlin, TypeScript). The method list is [below](#methods).
 
 ## Methods
 
@@ -101,13 +101,13 @@ Pausing a session pauses the session and all its subagents; resuming it resumes 
 3. `agent.resume`, `agent.stop`, the ceiling or the end of the agent answers it. `{}` lets the call go ahead. After stop, `output` is a `permissionDecision: "deny"` with the stop reason, so Claude Code ends that agent's work.
 
 ```jsonc
-// subvisor hook -> subvisord
+// subvisor hook -> daemon
 {"jsonrpc":"2.0","id":7,"method":"hook.report","params":{"event":"PreToolUse","hooksTemplate":2,"payload":{"session_id":"<uuid>","agent_id":"a392f14a922872f72","agent_type":"general-purpose","tool_name":"Bash","tool_input":{"command":"echo A-2"},"tool_use_id":"toolu_01..."}}}
-// subvisord -> subvisor hook (the agent was pausing)
+// daemon -> subvisor hook (the agent was pausing)
 {"jsonrpc":"2.0","id":7,"result":{"hold":"3f0c2b1e-..."}}
-// subvisor hook -> subvisord, same connection
+// subvisor hook -> daemon, same connection
 {"jsonrpc":"2.0","id":8,"method":"hook.wait","params":{"holdId":"3f0c2b1e-..."}}
-// ... later, a client calls agent.resume; subvisord answers the wait
+// ... later, a client calls agent.resume; the daemon answers the wait
 {"jsonrpc":"2.0","id":8,"result":{}}
 // after agent.stop, instead:
 {"jsonrpc":"2.0","id":8,"result":{"output":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Subvisor: the developer stopped this subagent. Do not run any more tools. Reply now with what you have so far."}}}}
@@ -119,7 +119,7 @@ Pausing a session pauses the session and all its subagents; resuming it resumes 
 - **Stop.** `agent.stop` on a subagent is a soft stop: its held or next tool call is denied with the stop reason above, and the session continues. A permission request it waits on is denied with the same reason (`approval.resolved {by: "agentStopped", decision: "deny"}`), a terminal session's subagent's too: Claude Code closes its own prompt and the subagent winds down. Stop on a terminal session stops the main thread and every running subagent the same way (each at its next tool call); a Subvisor-run session is killed, which ends its subagents. A Stop on a pausing or paused agent releases it with `pause.released {reason: "stopped"}`.
 - **Stale subagents.** A subagent with no hook from it for 30 minutes, in a session with no hook or stream event for 30 minutes, is set to `ended` with reason `no activity` (checked every 60 s). Subagents that are pausing, held or waiting for an approval are never swept. A subagent sitting at a terminal-only permission prompt in a fully silent session can still be ended this way (it looks the same as a dead one).
 - **Subvisor-run turns with background subagents.** A turn is over when every message Subvisor wrote has been replayed and its `result` has arrived, and no `local_agent` task is running (ADR-0003 findings 9b/9c). Only `local_agent` tasks count; background shells (`local_bash`) do not hold off `done`, `idle` or the exit of `subvisor run`. A `result` that arrives with nothing pending closes a handback turn and is not an error.
-- **Latency.** The `PreToolUse` round trip for a Subvisor-run agent (`subvisor hook` to `subvisord` and back, no hold) measured p50 3.5 ms and p95 4.3 to 4.7 ms (debug build, Apple M4 Pro), against 2.9 ms p95 for a hook that never contacts the daemon.
+- **Latency.** The `PreToolUse` round trip for a Subvisor-run agent (`subvisor hook` to the daemon and back, no hold) measured p50 3.5 ms and p95 4.3 to 4.7 ms (debug build, Apple M4 Pro), against 2.9 ms p95 for a hook that never contacts the daemon.
 
 ## Approvals
 

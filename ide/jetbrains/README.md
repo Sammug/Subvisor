@@ -1,6 +1,6 @@
 # ide/jetbrains — Subvisor plugin for Android Studio / IntelliJ
 
-Kotlin plugin (id `dev.subvisor.jetbrains`) that is a thin client of the local Subvisor daemon (`subvisord`) over its JSON-RPC/WebSocket protocol. Supports builds 251–253.* (IntelliJ 2025.1 through Android Studio 2025.3); compiled against IntelliJ IDEA Community 2025.1.
+Kotlin plugin (id `dev.subvisor.jetbrains`) that is a thin client of the local Subvisor daemon (`subvisor serve`) over its JSON-RPC/WebSocket protocol. Supports builds 251–253.* (IntelliJ 2025.1 through Android Studio 2025.3); compiled against IntelliJ IDEA Community 2025.1.
 
 ## Build
 
@@ -22,10 +22,10 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 
 ## Starting and stopping the daemon
 
-- Start/Stop Subvisor (status bar, Tools | Subvisor) launch `subvisord` through `/bin/sh`, so they are **not supported on Windows**.
-- A `subvisord` started from the IDE is not tied to the IDE process, but it shares the IDE's process group; its output goes to `$SUBVISOR_HOME/subvisord.log` (default `~/.subvisor/subvisord.log`).
-- Stop signals only a process whose executable is named `subvisord`, so a stale `daemon.json` with a reused pid is ignored; the status bar then reads **Subvisor: Stopped** and Start works.
-- The status bar reads **Subvisor: Starting…** while the plugin starts `subvisord` (until it is connected) and **Subvisor: Connecting…** while it connects to a daemon it didn't start, or reconnects. If a running daemon can't be synced with (an older or incompatible `subvisord`), the status-bar tooltip says why, and one notification per distinct error offers **Stop Subvisor**.
+- Start/Stop Subvisor (status bar, Tools | Subvisor) launch `subvisor serve` through `/bin/sh`, so they are **not supported on Windows**.
+- A daemon started from the IDE is not tied to the IDE process, but it shares the IDE's process group; its output goes to `$SUBVISOR_HOME/daemon.log` (default `~/.subvisor/daemon.log`).
+- Stop signals only a process whose executable is named `subvisor`, so a stale `daemon.json` with a reused pid is ignored; the status bar then reads **Subvisor: Stopped** and Start works.
+- The status bar reads **Subvisor: Starting…** while the plugin starts the daemon (until it is connected) and **Subvisor: Connecting…** while it connects to a daemon it didn't start, or reconnects. If a running daemon can't be synced with (an older or incompatible daemon), the status-bar tooltip says why, and one notification per distinct error offers **Stop Subvisor**.
 - Stopping Subvisor asks for confirmation when Subvisor-run agents are active (it ends them). Terminal sessions don't count: they keep running.
 
 ## The agent list and projects
@@ -37,7 +37,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ## Worktrees
 
 - *Send to Subvisor…* with **Isolate in a git worktree** makes the daemon create `<repo>/.subvisor/worktrees/<agentId>` on a branch `subvisor/<agentId>` (`.subvisor/` is added to the repository's `.git/info/exclude`, not to `.gitignore`).
-- The plugin excludes `<repo>/.subvisor/worktrees` from indexing (a `directoryIndexExcludePolicy`), so worktrees don't double the indexes and search results. Only that directory: `.subvisor/` is also another tool's name (werf keeps its chart in `.subvisor/`), so the rest of it stays indexed. The repository is the nearest directory with `.git` at or above the project directory.
+- The plugin excludes `<repo>/.subvisor/worktrees` from indexing (a `directoryIndexExcludePolicy`), so worktrees don't double the indexes and search results. Only that directory: the rest of `.subvisor/` stays indexed. The repository is the nearest directory with `.git` at or above the project directory.
 - **Projects in a subdirectory of the repository** (for example the repository root is `~/src/mono` and the Android Studio project is `~/src/mono/app`): the dispatch `cwd` is the project directory, and the daemon runs a worktree agent at the same place inside its worktree (`<repo>/.subvisor/worktrees/<agentId>/app`). The context's `File:` path is relative to the dispatch `cwd`, so it names the worktree's copy of the file. Such agents are listed through the repository-root match above, since their `cwd` is outside the project directory.
 - Remove a finished agent's worktree with **Remove Worktree…** (its branch is kept).
 
@@ -45,7 +45,7 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 
 Subvisor can also follow and govern Claude Code sessions you start in a terminal. Use **Connect Terminal Sessions…** (status bar popup or Tools | Subvisor; also a link in the empty tool window). It explains what it does, then runs `subvisor hooks install`, which registers a small Claude Code plugin (`claude plugin marketplace add` + `claude plugin install`). **Disconnect Terminal Sessions** runs `subvisor hooks uninstall`.
 
-- `subvisor` is looked up next to the configured `subvisord` (Settings | Tools | Subvisor), then on `PATH`.
+- `subvisor` is the configured path (Settings | Tools | Subvisor, the same binary that runs the daemon), else looked up on `PATH`.
 - If the install fails, the dialog shows the manual commands, with a Copy button.
 - If the `subvisor` binary moved since the install, the entry reads **Repair Terminal-Session Hooks**. If your organization's Claude Code policy blocks plugin hooks, it is disabled and the tooltip names the setting (`subvisor hooks status --json`, `blockedByPolicy`).
 - Restart running Claude Code sessions after connecting; only new sessions load the plugin.
@@ -62,11 +62,11 @@ Claude Code subagents are agents of their own in the tool window: a tree of sess
 - **Open as Board** (toolbar) opens an editor tab with one card per agent, grouped by session. The tab shares **Clear Finished** with the tool window; selecting a card shows its detail pane, including approval cards.
 - **Not connected:** Claude Code sessions running without the hooks appear as greyed rows. Restart them to connect.
 
-### Upgrading from M1
+### Upgrading from Helm (0.2 and earlier)
 
-1. Install the new zip and restart the IDE.
-2. Restart the Subvisor daemon (**Stop Subvisor**, then **Start Subvisor**), so the new `subvisord` runs and rewrites `~/.subvisor/claude-plugin`.
-3. Restart running Claude Code terminal sessions. Only new sessions load the new hooks (`SubagentStart`/`SubagentStop` and the longer `PreToolUse` timeout). Sessions started before the upgrade keep working as in M1 until they are restarted: they show no subagents, and Pause has no effect on them.
+The project was called Helm up to 0.2. See [Upgrading from Helm](../../README.md#upgrading-from-helm) in the main README: uninstall the old *Helm* plugin, install the `subvisor` binary, connect terminal sessions again, restart Claude Code sessions.
+
+Sessions on hooks older than subagent support (M1) keep working until they are restarted, but show no subagents, and Pause has no effect on them.
 
 ### Manual smoke test (needs a real IDE and Claude Code)
 
@@ -88,7 +88,7 @@ Checks that unit tests can't cover:
 ## Known limitations
 
 - Start/Stop Subvisor is **not supported on Windows** (see above).
-- Approvals go to the IDE first. If nobody answers within the timeout (Settings | Tools | Subvisor, default 30 s, 0 = off), the normal terminal prompt appears and the card reads "No longer pending — answer in the terminal" for a few seconds; answering in the terminal closes the IDE card. If `subvisord` is not running, hooks fail open and the terminal prompt appears at once. Each card says which applies: a Subvisor-run agent waits for your answer; a terminal session falls back to its prompt.
+- Approvals go to the IDE first. If nobody answers within the timeout (Settings | Tools | Subvisor, default 30 s, 0 = off), the normal terminal prompt appears and the card reads "No longer pending — answer in the terminal" for a few seconds; answering in the terminal closes the IDE card. If the daemon is not running, hooks fail open and the terminal prompt appears at once. Each card says which applies: a Subvisor-run agent waits for your answer; a terminal session falls back to its prompt.
 - Approval balloons are sticky (they stay until the approval is settled or you close them). **Approve** is offered in the balloon only once the card could approve too (not while it shows the masked input).
 - When the daemon reports that approvals are unavailable (no hooks plugin for Subvisor-run agents), the tool window shows a banner: actions that need approval are refused. The daemon doesn't report why.
 - Approving an edit saves the file's unsaved changes first, and *Send to Subvisor…* saves the target file before collecting its context: the agent works on the file on disk.
