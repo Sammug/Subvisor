@@ -79,7 +79,39 @@ pub fn install(home: &Path, claude_bin: Option<&Path>) -> ExitCode {
         _ => {}
     }
     println!("{INSTALLED_MSG}");
+    remove_legacy(&bin);
     ExitCode::SUCCESS
+}
+
+/// The plugin registered before the rename (Subvisor was called Helm up to 0.2). Its hooks
+/// run the old `helm` binary, so a machine that had it would fire both sets of hooks.
+const LEGACY_PLUGIN: &str = "helm@helm-local";
+const LEGACY_MARKETPLACE: &str = "helm-local";
+
+/// Best effort: removes [`LEGACY_PLUGIN`] and its marketplace when `claude plugin list` shows
+/// it. A failure only warns: the new hooks are installed either way.
+fn remove_legacy(bin: &Path) {
+    let Ok(list) = claude(bin, &["plugin", "list"]) else {
+        return;
+    };
+    if !String::from_utf8_lossy(&list.stdout).contains(LEGACY_PLUGIN) {
+        return;
+    }
+    let removed = claude(bin, &["plugin", "uninstall", LEGACY_PLUGIN]).and_then(|_| {
+        claude(
+            bin,
+            &["plugin", "marketplace", "remove", LEGACY_MARKETPLACE],
+        )
+    });
+    match removed {
+        Ok(_) => println!("Removed the old Helm hooks plugin ({LEGACY_PLUGIN})."),
+        Err(e) => eprintln!(
+            "warning: could not remove the old Helm hooks plugin: {}\n\
+             Remove it yourself:\nclaude plugin uninstall {LEGACY_PLUGIN}\n\
+             claude plugin marketplace remove {LEGACY_MARKETPLACE}",
+            e.trim()
+        ),
+    }
 }
 
 pub fn uninstall(claude_bin: Option<&Path>) -> ExitCode {

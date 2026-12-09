@@ -1796,7 +1796,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "subvisor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-adapters"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "futures-util",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1878,15 +1878,15 @@ dependencies = [
 
 [[package]]
 name = "subvisor-mcp"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "subvisor-policy"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "subvisor-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "subvisor-worktree"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "thiserror",

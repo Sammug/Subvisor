@@ -64,6 +64,7 @@ fn install_runs_marketplace_add_then_install() {
         vec![
             format!("plugin marketplace add {}", dir.display()),
             "plugin install subvisor@subvisor-local".to_string(),
+            "plugin list".to_string(),
         ]
     );
     assert!(dir.join("hooks/hooks.json").exists());
@@ -87,7 +88,48 @@ fn install_tolerates_already_added_marketplace() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(e.calls().len(), 2);
+    assert_eq!(e.calls().len(), 3);
+}
+
+#[test]
+fn install_removes_the_legacy_helm_plugin() {
+    let e = Env::new();
+    let out = e.subvisor(
+        &["hooks", "install"],
+        &[(
+            "FAKE_CLAUDE_LIST",
+            "Installed plugins:\n  helm@helm-local\n    Status: enabled",
+        )],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        e.calls()[2..],
+        [
+            "plugin list",
+            "plugin uninstall helm@helm-local",
+            "plugin marketplace remove helm-local"
+        ]
+    );
+    assert!(stdout(&out).contains("Removed the old Helm hooks plugin (helm@helm-local)."));
+}
+
+#[test]
+fn legacy_removal_failure_only_warns() {
+    let e = Env::new();
+    let out = e.subvisor(
+        &["hooks", "install"],
+        &[
+            ("FAKE_CLAUDE_LIST", "helm@helm-local"),
+            ("FAKE_CLAUDE_FAIL_ON", "uninstall helm@helm-local"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("claude plugin uninstall helm@helm-local"),
+        "{err}"
+    );
+    assert!(stdout(&out).contains("Subvisor hooks installed"));
 }
 
 #[test]
