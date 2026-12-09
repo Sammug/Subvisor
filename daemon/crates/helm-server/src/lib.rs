@@ -4,7 +4,7 @@
 //! WebSocket upgrade, so unauthenticated or cross-origin requests never reach the
 //! JSON-RPC layer. See ADR-001 (`docs/adr/0001-protocol-and-transport.md`).
 //!
-//! There is deliberately no `serve` wrapper: `helmd` calls
+//! There is deliberately no `serve` wrapper: `helm serve` calls
 //! `axum::serve(listener, router(state))` itself (with its own graceful shutdown).
 
 pub mod auth;

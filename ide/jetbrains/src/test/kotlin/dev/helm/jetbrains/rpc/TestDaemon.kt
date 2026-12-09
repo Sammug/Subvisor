@@ -16,12 +16,11 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * The real `helmd --enable-fake` (built with `cargo build -p helmd -p helm`) on a temporary `HELM_HOME`, plus
- * the `helm` CLI for hooks. Call [close] from `@After`.
+ * The real `helm serve --enable-fake` (built with `cargo build -p helm`) on a temporary `HELM_HOME`, plus
+ * the same `helm` binary for hooks. Call [close] from `@After`.
  */
 class TestDaemon(private val tmp: TemporaryFolder) {
     private val repoRoot = File(System.getProperty("helm.protocolDir")).parentFile
-    private val helmd = File(repoRoot, "daemon/target/debug/helmd")
     val helm = File(repoRoot, "daemon/target/debug/helm")
 
     /** Passed as `--claude-bin` so the daemon never probes a real `claude` install. */
@@ -33,27 +32,25 @@ class TestDaemon(private val tmp: TemporaryFolder) {
     private val children = mutableListOf<Process>()
 
     init {
-        for (bin in listOf(helmd, helm)) {
-            assertTrue("$bin is missing; build it first: cd daemon && cargo build -p helmd -p helm", bin.canExecute())
-        }
+        assertTrue("$helm is missing; build it first: cd daemon && cargo build -p helm", helm.canExecute())
         home = tmp.newFolder("helm-home")
         discovery = DaemonDiscovery(env = { if (it == "HELM_HOME") home.path else null }, userHome = { tmp.root.path })
     }
 
     fun start(): DaemonInfo {
-        val p = ProcessBuilder(helmd.path, "--enable-fake", "--claude-bin", fakeClaude.path)
+        val p = ProcessBuilder(helm.path, "serve", "--enable-fake", "--claude-bin", fakeClaude.path)
             .apply { environment()["HELM_HOME"] = home.path }
             .redirectErrorStream(true)
-            .redirectOutput(ProcessBuilder.Redirect.appendTo(File(tmp.root, "helmd.log")))
+            .redirectOutput(ProcessBuilder.Redirect.appendTo(File(tmp.root, "daemon.log")))
             .start()
         daemon = p
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (System.nanoTime() < deadline) {
             discovery.read()?.takeIf { it.pid == p.pid() }?.let { return it }
-            assertTrue("helmd exited: ${File(tmp.root, "helmd.log").readText()}", p.isAlive)
+            assertTrue("the daemon exited: ${File(tmp.root, "daemon.log").readText()}", p.isAlive)
             Thread.sleep(50)
         }
-        throw AssertionError("helmd did not write ${discovery.helmHome()}/daemon.json")
+        throw AssertionError("the daemon did not write ${discovery.helmHome()}/daemon.json")
     }
 
     fun kill() {

@@ -62,7 +62,7 @@ class ApprovalCardTest {
 
     /**
      * Another window answers first. The connection folds `approval.resolved`, the card goes, and a click on it
-     * afterwards sends nothing (Review Focus #3). Runs the real `helmd --enable-fake` and `helm hook`.
+     * afterwards sends nothing (Review Focus #3). Runs the real `helm serve --enable-fake` and `helm hook`.
      */
     @Test
     fun resolved_elsewhere_removes_card(): Unit = runBlocking {

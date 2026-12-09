@@ -2,7 +2,7 @@ package dev.helm.jetbrains.rpc
 
 import kotlinx.serialization.json.Json
 
-/** The one JSON configuration for everything the plugin sends to or reads from `helmd`. */
+/** The one JSON configuration for everything the plugin sends to or reads from the daemon. */
 object HelmJson {
     val json: Json = Json {
         // Newer daemons may add fields; events stored by older daemons may lack newer ones.

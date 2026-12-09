@@ -49,8 +49,8 @@ class HelmConfigurable : BoundSearchableConfigurable(
         val connected = connection.state.value is ConnState.Connected
         lateinit var dialog: DialogPanel
         dialog = panel {
-            row(HelmBundle.message("settings.helmdPath")) {
-                textField().columns(COLUMNS_LARGE).bindText(s::helmdPath)
+            row(HelmBundle.message("settings.helmPath")) {
+                textField().columns(COLUMNS_LARGE).bindText(s::helmPath)
             }
             row { checkBox(HelmBundle.message("settings.autoStart")).bindSelected(s::autoStart) }
             row(HelmBundle.message("settings.defaultModel")) {

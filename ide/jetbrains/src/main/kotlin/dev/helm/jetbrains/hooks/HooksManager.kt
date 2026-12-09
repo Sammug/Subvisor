@@ -51,14 +51,14 @@ fun manualCommands(output: String): String =
 @Service(Service.Level.APP)
 class HooksManager internal constructor(
     private val scope: CoroutineScope,
-    private val helmdSetting: () -> String,
+    private val helmSetting: () -> String,
     private val findOnPath: (String) -> File?,
     private val timeout: Duration,
 ) {
     /** Used by the platform. */
     constructor(scope: CoroutineScope) : this(
         scope = scope,
-        helmdSetting = { HelmSettings.getInstance().helmdPath },
+        helmSetting = { HelmSettings.getInstance().helmPath },
         findOnPath = { PathEnvironmentVariableUtil.findExecutableInPathOnAnyOS(it) },
         timeout = INSTALL_TIMEOUT,
     )
@@ -156,12 +156,11 @@ class HooksManager internal constructor(
         }
     }
 
-    /** `helm` next to the configured `helmd`, else on `PATH`, else next to a `helmd` found on `PATH`. */
+    /** The configured `helm`, else `helm` on `PATH`. */
     private fun resolve(): File? {
-        fun sibling(helmd: File) = File(helmd.absoluteFile.parentFile, "helm").takeIf { it.isFile && it.canExecute() }
-        val configured = helmdSetting().trim()
-        if (configured.isNotEmpty()) sibling(File(configured))?.let { return it }
-        return findOnPath("helm") ?: findOnPath("helmd")?.let(::sibling)
+        val configured = helmSetting().trim()
+        if (configured.isNotEmpty()) File(configured).takeIf { it.isFile && it.canExecute() }?.let { return it }
+        return findOnPath("helm")
     }
 
     companion object {

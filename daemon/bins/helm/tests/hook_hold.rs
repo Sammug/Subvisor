@@ -4,7 +4,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use helm_client::{Client, discovery};
@@ -37,25 +36,7 @@ impl Drop for Proc {
     }
 }
 
-/// `helmd` next to this test's `helm`, built once if it is not there yet.
-fn helmd_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_BIN_EXE_helm")).parent().unwrap();
-        let bin = dir.join(format!("helmd{}", std::env::consts::EXE_SUFFIX));
-        let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "-p", "helmd", "--quiet"]);
-        if dir.file_name().is_some_and(|n| n == "release") {
-            build.arg("--release");
-        }
-        let st = build.status().expect("failed to run cargo build -p helmd");
-        assert!(st.success(), "cargo build -p helmd failed");
-        assert!(bin.exists(), "helmd not found at {}", bin.display());
-        bin
-    })
-}
-
-/// The shared fake `claude`, so helmd never probes a real install.
+/// The shared fake `claude`, so the daemon never probes a real install.
 fn fake_claude() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/helm-adapters/tests/fixtures/claude_code/fake-claude.sh")
@@ -63,8 +44,9 @@ fn fake_claude() -> PathBuf {
         .unwrap()
 }
 
-fn spawn_helmd(home: &Path) -> Proc {
-    let child = Command::new(helmd_bin())
+fn spawn_daemon(home: &Path) -> Proc {
+    let child = Command::new(env!("CARGO_BIN_EXE_helm"))
+        .arg("serve")
         .arg("--enable-fake")
         .arg("--claude-bin")
         .arg(fake_claude())
@@ -170,7 +152,7 @@ async fn held_hook(home: &Path, c: &Client) -> Proc {
 #[tokio::test(flavor = "multi_thread")]
 async fn held_hook_prints_the_stop() {
     let home = tempfile::tempdir().unwrap();
-    let _daemon = spawn_helmd(home.path());
+    let _daemon = spawn_daemon(home.path());
     let c = Client::connect_discovered(home.path()).await.unwrap();
     let hook = held_hook(home.path(), &c).await;
     let _: Value = c
@@ -192,7 +174,7 @@ async fn held_hook_prints_the_stop() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hold_fails_open_when_daemon_dies() {
     let home = tempfile::tempdir().unwrap();
-    let mut daemon = spawn_helmd(home.path());
+    let mut daemon = spawn_daemon(home.path());
     let c = Client::connect_discovered(home.path()).await.unwrap();
     let mut hook = held_hook(home.path(), &c).await;
 
@@ -287,7 +269,7 @@ fn time_hook_runs(home: &Path, event: &str, agent: &str, n: usize) -> Vec<Durati
 async fn helm_run_pre_tool_use_latency() {
     const RUNS: usize = 50;
     let home = tempfile::tempdir().unwrap();
-    let _daemon = spawn_helmd(home.path());
+    let _daemon = spawn_daemon(home.path());
     let c = Client::connect_discovered(home.path()).await.unwrap();
     // A live Helm-run agent (the endless fake adapter) to report for.
     let dispatched: Value = c

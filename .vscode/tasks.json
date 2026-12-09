@@ -4,7 +4,7 @@
     {
       "label": "daemon: run",
       "type": "shell",
-      "command": "cargo run -p helmd",
+      "command": "cargo run -p helm -- serve",
       "options": { "cwd": "${workspaceFolder}/daemon", "env": { "RUST_LOG": "info,helm=debug" } },
       "problemMatcher": ["$rustc"],
       "isBackground": false

@@ -1,8 +1,7 @@
-//! End-to-end tests: spawn the real `helmd` binary with an isolated `HELM_HOME`.
+//! End-to-end tests: spawn the real daemon (`helm serve`) with an isolated `HELM_HOME`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use helm_client::{Client, discovery};
@@ -28,7 +27,7 @@ fn fake_claude() -> PathBuf {
 
 fn spawn(home: &Path) -> Daemon {
     Daemon(
-        Command::new(env!("CARGO_BIN_EXE_helmd"))
+        daemon_cmd()
             .arg("--claude-bin")
             .arg(fake_claude())
             .env("HELM_HOME", home)
@@ -67,7 +66,7 @@ async fn second_daemon_refuses() {
     let home = tempfile::tempdir().unwrap();
     let first = spawn(home.path());
     wait_for_info(home.path(), Some(first.0.id()));
-    let second = Command::new(env!("CARGO_BIN_EXE_helmd"))
+    let second = daemon_cmd()
         .arg("--claude-bin")
         .arg(fake_claude())
         .env("HELM_HOME", home.path())
@@ -117,7 +116,7 @@ async fn sigterm_removes_discovery() {
         if let Some(s) = d.0.try_wait().unwrap() {
             break s;
         }
-        assert!(Instant::now() < deadline, "helmd did not exit");
+        assert!(Instant::now() < deadline, "the daemon did not exit");
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(0));
@@ -142,22 +141,9 @@ async fn concurrent_starts_leave_exactly_one_daemon() {
     Client::connect_discovered(home.path()).await.unwrap();
 }
 
-/// Path to the `helm` binary, building it once if it is not next to `helmd`.
+/// The `helm` binary under test.
 fn helm_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_BIN_EXE_helmd")).parent().unwrap();
-        let bin = dir.join(format!("helm{}", std::env::consts::EXE_SUFFIX));
-        let mut build = Command::new(env!("CARGO"));
-        build.args(["build", "-p", "helm", "--quiet"]);
-        if dir.file_name().is_some_and(|n| n == "release") {
-            build.arg("--release");
-        }
-        let st = build.status().expect("failed to run cargo build -p helm");
-        assert!(st.success(), "cargo build -p helm failed");
-        assert!(bin.exists(), "helm binary not found at {}", bin.display());
-        bin
-    })
+    Path::new(env!("CARGO_BIN_EXE_helm"))
 }
 
 fn helm(home: &Path, args: &[&str]) -> std::process::Output {
@@ -170,7 +156,7 @@ fn helm(home: &Path, args: &[&str]) -> std::process::Output {
 
 fn spawn_fake(home: &Path) -> Daemon {
     Daemon(
-        Command::new(env!("CARGO_BIN_EXE_helmd"))
+        daemon_cmd()
             .arg("--enable-fake")
             .arg("--claude-bin")
             .arg(fake_claude())
@@ -220,7 +206,7 @@ fn cli_reports_not_running() {
     assert_eq!(out.status.code(), Some(2));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("helmd is not running — start it with: helmd"),
+        err.contains("the Helm daemon is not running — start it with: helm serve"),
         "stderr: {err}"
     );
 }
@@ -240,7 +226,7 @@ async fn m0_exit_dispatch_watch_kill_persisted() {
 
     let home = tempfile::tempdir().unwrap();
     let mut d = Daemon(
-        Command::new(env!("CARGO_BIN_EXE_helmd"))
+        daemon_cmd()
             .arg("--claude-bin")
             .arg(&fake)
             .env("HELM_HOME", home.path())
@@ -317,7 +303,7 @@ async fn m0_exit_dispatch_watch_kill_persisted() {
     assert!(st.success());
     let deadline = Instant::now() + Duration::from_secs(15);
     while d.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "helmd did not exit");
+        assert!(Instant::now() < deadline, "the daemon did not exit");
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -342,11 +328,11 @@ async fn m0_exit_dispatch_watch_kill_persisted() {
     assert_eq!(terminal, 1, "events: {events:?}");
 }
 
-/// Starts helmd with a fake `claude` that never produces output and never exits.
+/// Starts the daemon with a fake `claude` that never produces output and never exits.
 #[cfg(unix)]
 fn spawn_hanging(home: &Path) -> Daemon {
     Daemon(
-        Command::new(env!("CARGO_BIN_EXE_helmd"))
+        daemon_cmd()
             .arg("--claude-bin")
             .arg(fake_claude())
             .env("HELM_HOME", home)
@@ -358,7 +344,7 @@ fn spawn_hanging(home: &Path) -> Daemon {
     )
 }
 
-/// Closing the terminal sends SIGHUP: helmd must shut down exactly as for SIGTERM
+/// Closing the terminal sends SIGHUP: the daemon must shut down exactly as for SIGTERM
 /// (kill agents, persist `killed`, remove the discovery file, exit 0).
 #[cfg(unix)]
 #[tokio::test]
@@ -421,7 +407,10 @@ async fn sighup_shuts_down_gracefully_and_kills_agents() {
         if let Some(s) = d.0.try_wait().unwrap() {
             break s;
         }
-        assert!(Instant::now() < deadline, "helmd did not exit on SIGHUP");
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not exit on SIGHUP"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(0));
@@ -437,7 +426,7 @@ async fn sighup_shuts_down_gracefully_and_kills_agents() {
 }
 
 /// After an unclean exit the store holds an agent with no terminal state. On startup
-/// helmd must fail it with reason "daemon restarted" so `tail` terminates.
+/// the daemon must fail it with reason "daemon restarted" so `tail` terminates.
 #[cfg(unix)]
 #[tokio::test]
 async fn restart_reconciles_unfinished_agents() {
@@ -595,4 +584,11 @@ async fn hook_forwards_permission_request() {
                                                   "decision": {"behavior": "allow"}}})
     );
     assert!(!out.stdout.contains(&b'\n') || out.stdout.ends_with(b"\n"));
+}
+
+/// `helm serve`, the daemon under test.
+fn daemon_cmd() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_helm"));
+    c.arg("serve");
+    c
 }

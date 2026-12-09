@@ -1,4 +1,4 @@
-//! Deterministic adapter used in tests (and by `helmd --enable-fake`).
+//! Deterministic adapter used in tests (and by `helm serve --enable-fake`).
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::{Adapter, AdapterError, AdapterInput, RunContext};
 /// ends the run with `Ok(())`, also during the first turn.
 ///
 /// A message arriving during the first turn is answered after it; with
-/// `ticks: None` (helmd `--enable-fake`) it ends the otherwise endless first turn.
+/// `ticks: None` (`helm serve --enable-fake`) it ends the otherwise endless first turn.
 pub struct FakeAdapter {
     pub interval: Duration,
     /// Ticks in the first turn; the first turn runs until a message, `Finish`
@@ -204,7 +204,7 @@ mod tests {
         );
     }
 
-    /// `ticks: None` (helmd `--enable-fake`): a message ends the endless first
+    /// `ticks: None` (`helm serve --enable-fake`): a message ends the endless first
     /// turn and is answered; `Finish` ends the run.
     #[tokio::test]
     async fn endless_fake_answers_message_and_finishes() {

@@ -42,7 +42,7 @@ object ContextCollector {
     const val MAX_DIAGNOSTICS = 50
 
     /**
-     * Longer selections are cut (and `endLine` follows the cut): `helmd` drops any message over 1 MiB, and with it the
+     * Longer selections are cut (and `endLine` follows the cut): the daemon drops any message over 1 MiB, and with it the
      * connection. 100,000 characters stay well under that even when JSON-escaped.
      */
     const val MAX_SELECTION_CHARS = 100_000

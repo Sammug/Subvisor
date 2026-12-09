@@ -99,7 +99,7 @@ class DispatchDialog(
     /** Why the input can't be sent yet, or null. */
     internal fun instructionError(): String? = when {
         instructionArea.text.isBlank() -> HelmBundle.message("dispatch.instruction.required")
-        // Like the selection: a request over 1 MiB would be dropped by helmd, with the connection.
+        // Like the selection: a request over 1 MiB would be dropped by the daemon, with the connection.
         instructionArea.text.length > MAX_INSTRUCTION_CHARS ->
             HelmBundle.message("dispatch.instruction.tooLong", MAX_INSTRUCTION_CHARS.toString())
         else -> null

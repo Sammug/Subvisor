@@ -9,7 +9,7 @@
 //!   `tool_use_id` is the `toolUseId` in the subagent's `.meta.json`, or, with
 //!   no readable `.meta.json`, the oldest pending call.
 //!
-//! A hook from a subagent Helm never saw start (helmd started mid-run, or
+//! A hook from a subagent Helm never saw start (the daemon started mid-run, or
 //! `SubagentStart` was missed) registers it on the spot, linked only through
 //! `.meta.json` or a background launch: by then, order says nothing.
 //!

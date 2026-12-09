@@ -2078,7 +2078,7 @@ impl Supervisor {
     }
 
     /// A tool event: the session is working, whatever was missed before (e.g.
-    /// helmd started mid-turn).
+    /// the daemon started mid-turn).
     pub(crate) async fn terminal_activity(&self, agent_id: &str) {
         let _t = self.transitions.lock().await;
         self.terminal_running(agent_id).await;

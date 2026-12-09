@@ -1,8 +1,9 @@
-//! `helm` — command-line client for `helmd`.
+//! `helm` — the Helm daemon (`helm serve`) and its command-line client.
 
 mod format;
 mod hook;
 mod hooks_cmd;
+mod serve;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ use helm_client::{Client, ClientError, discovery};
 use helm_protocol::rpc::{DispatchParams, SubscribeParams};
 use helm_protocol::{AgentState, Event, EventKind};
 
-const NOT_RUNNING: &str = "helmd is not running — start it with: helmd";
+const NOT_RUNNING: &str = "the Helm daemon is not running — start it with: helm serve";
 
 #[derive(Parser)]
 #[command(name = "helm", version, about = "Control plane for AI agents")]
@@ -23,6 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the daemon in the foreground.
+    Serve(serve::ServeArgs),
     /// Start the daemon in the background.
     Start,
     /// Stop the running daemon.
@@ -100,6 +103,15 @@ async fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Serve(args) => {
+            return match serve::run(args).await {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("Error: {e:?}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         Command::Start => return unimplemented_cmd("start"),
         Command::Stop => return unimplemented_cmd("stop"),
         Command::Hooks { action } => {
@@ -219,7 +231,7 @@ async fn run(
             ev = client.next_event() => {
                 let Some(ev) = ev else {
                     end_line(wrote_text);
-                    eprintln!("error: connection to helmd closed");
+                    eprintln!("error: connection to the Helm daemon closed");
                     return Ok(1);
                 };
                 if ev.kind == EventKind::MessageDelta {
@@ -265,7 +277,7 @@ async fn tail(
             _ = tokio::signal::ctrl_c() => return Ok(0),
             ev = client.next_event() => {
                 let Some(ev) = ev else {
-                    eprintln!("error: connection to helmd closed");
+                    eprintln!("error: connection to the Helm daemon closed");
                     return Ok(1);
                 };
                 if json {

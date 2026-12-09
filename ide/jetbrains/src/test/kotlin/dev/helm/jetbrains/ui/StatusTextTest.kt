@@ -31,7 +31,7 @@ class StatusTextTest {
     fun sync_error_tooltip() {
         assertEquals("Helm daemon", statusTooltip(null))
         assertEquals(
-            "Helm is running but the plugin can't sync: Method not found (helmd 0.0.1)",
+            "Helm is running but the plugin can't sync: Method not found (daemon 0.0.1)",
             statusTooltip(SyncError("Method not found", "0.0.1")),
         )
     }

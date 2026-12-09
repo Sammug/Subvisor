@@ -16,8 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 @State(name = "HelmSettings", storages = [Storage("helm.xml", roamingType = RoamingType.DISABLED)])
 class HelmSettings : PersistentStateComponent<HelmSettings.State> {
     class State {
-        /** Path of `helmd`; empty = look it up on `PATH`. */
-        var helmdPath: String = ""
+        /** Path of `helm` (the daemon is `helm serve`); empty = look it up on `PATH`. */
+        var helmPath: String = ""
 
         /** Start the daemon when a project opens (off by default: PLAN.md §3.4). */
         var autoStart: Boolean = false
@@ -42,9 +42,9 @@ class HelmSettings : PersistentStateComponent<HelmSettings.State> {
         _showAllProjects.value = this.state.showAllProjects
     }
 
-    var helmdPath: String
-        get() = state.helmdPath
-        set(v) { state.helmdPath = v }
+    var helmPath: String
+        get() = state.helmPath
+        set(v) { state.helmPath = v }
     var autoStart: Boolean
         get() = state.autoStart
         set(v) { state.autoStart = v }

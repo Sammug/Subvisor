@@ -83,7 +83,7 @@ fn hook_fails_open_dead_port() {
 
 #[test]
 fn hook_fails_open_bad_token() {
-    // A listener that answers every connection with 401, like helmd does for a bad token.
+    // A listener that answers every connection with 401, like the daemon does for a bad token.
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {

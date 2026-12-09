@@ -3,7 +3,7 @@
     <name>Helm</name>
     <vendor>Helm</vendor>
     <description><![CDATA[
-    Run and supervise Claude Code agents from the IDE through the local Helm daemon (<code>helmd</code>):
+    Run and supervise Claude Code agents from the IDE through the local Helm daemon (<code>helm serve</code>):
     dispatch tasks, follow their output, answer tool approvals and talk to running agents.
     ]]></description>
 

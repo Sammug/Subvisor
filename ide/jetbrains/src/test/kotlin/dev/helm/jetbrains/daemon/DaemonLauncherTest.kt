@@ -45,7 +45,7 @@ class DaemonLauncherTest {
     }
 
     private val sleepBin: File by lazy {
-        File(tmp.newFolder("bin"), "helmd").also { File("/bin/sleep").copyTo(it); it.setExecutable(true)
+        File(tmp.newFolder("bin"), "helm").also { File("/bin/sleep").copyTo(it); it.setExecutable(true)
             // macOS kills a copied platform binary whose signature no longer matches: re-sign ad hoc.
             if (File("/usr/bin/codesign").exists()) {
                 ProcessBuilder("/usr/bin/codesign", "-s", "-", "-f", it.path).redirectErrorStream(true).start().waitFor()
@@ -53,13 +53,13 @@ class DaemonLauncherTest {
         }
     }
 
-    private fun script(body: String): File = tmp.newFile("helmd-fake").apply {
+    private fun script(body: String): File = tmp.newFile("helm-fake").apply {
         writeText("#!/bin/sh\n$body\n")
         setExecutable(true)
     }
 
     private fun launcher(
-        helmd: File,
+        helm: File,
         timeout: Duration,
         agents: List<AgentSummary> = emptyList(),
         confirm: suspend (Int) -> Boolean = { true },
@@ -67,7 +67,7 @@ class DaemonLauncherTest {
     ) = DaemonLauncher(
         scope = scope,
         discovery = DaemonDiscovery(env = { if (it == "HELM_HOME") home.path else null }, userHome = { tmp.root.path }),
-        helmdSetting = { helmd.path },
+        helmSetting = { helm.path },
         findOnPath = { null },
         agents = { agents },
         confirmStop = confirm,
@@ -112,9 +112,9 @@ class DaemonLauncherTest {
         val result = l.start()
         val msg = result.exceptionOrNull()?.message
         assertTrue(msg, result.isFailure)
-        assertTrue(msg, msg!!.contains("helmd.log"))
+        assertTrue(msg, msg!!.contains("daemon.log"))
         // Output of the child is appended to the log.
-        assertEquals("oops\n", File(home, "helmd.log").readText())
+        assertEquals("oops\n", File(home, "daemon.log").readText())
         Unit
     }
 
@@ -122,11 +122,11 @@ class DaemonLauncherTest {
     fun start_fails_fast_when_process_exits() = runBlocking {
         val result = launcher(script("echo boom >&2; exit 3"), timeout = 10.seconds).start()
         val msg = result.exceptionOrNull()?.message
-        assertTrue(msg, msg!!.contains("code 3") && msg.contains("helmd.log"))
+        assertTrue(msg, msg!!.contains("code 3") && msg.contains("daemon.log"))
     }
 
     @Test
-    fun start_without_helmd_fails() = runBlocking {
+    fun start_without_helm_fails() = runBlocking {
         val result = launcher(File(tmp.root, "missing"), timeout = 1.seconds).start()
         assertTrue(result.isFailure)
     }
@@ -159,14 +159,14 @@ class DaemonLauncherTest {
     @Test
     fun stop_confirmation_counts_helm_run_agents_only() = runBlocking {
         val asked = mutableListOf<Int>()
-        val helmd = writesDiscoveryAfter(0)
-        val terminalOnly = launcher(helmd, timeout = 10.seconds,
+        val daemon = writesDiscoveryAfter(0)
+        val terminalOnly = launcher(daemon, timeout = 10.seconds,
             agents = listOf(agent(AgentState.Running, AgentOrigin.Terminal)), confirm = { asked += it; false })
         assertTrue(terminalOnly.start().isSuccess)
         terminalOnly.stop(confirmIfAgents = true)
         assertEquals("no confirmation for terminal sessions", emptyList<Int>(), asked)
 
-        val both = launcher(helmd, timeout = 10.seconds,
+        val both = launcher(daemon, timeout = 10.seconds,
             agents = listOf(agent(AgentState.Running, AgentOrigin.Terminal), agent(AgentState.Idle)), confirm = { asked += it; false })
         assertTrue(both.start().isSuccess)
         both.stop(confirmIfAgents = true)
@@ -174,10 +174,10 @@ class DaemonLauncherTest {
     }
 
     @Test
-    fun real_helmd_starts_and_stops() = runBlocking {
-        val helmd = File(System.getProperty("helm.protocolDir"), "../daemon/target/debug/helmd").canonicalFile
-        org.junit.Assume.assumeTrue("build helmd first: cargo build -p helmd", helmd.canExecute())
-        val l = launcher(helmd, timeout = 10.seconds)
+    fun real_daemon_starts_and_stops() = runBlocking {
+        val helm = File(System.getProperty("helm.protocolDir"), "../daemon/target/debug/helm").canonicalFile
+        org.junit.Assume.assumeTrue("build helm first: cargo build -p helm", helm.canExecute())
+        val l = launcher(helm, timeout = 10.seconds)
         val started = l.start()
         assertTrue(started.exceptionOrNull()?.message, started.isSuccess)
         val pid = Regex("\"pid\":(\\d+)").find(File(home, "daemon.json").readText())!!.groupValues[1].toLong()
@@ -198,12 +198,12 @@ class DaemonLauncherTest {
         val result = launcher(writesDiscoveryAfter(0), timeout = 10.seconds).start()
         assertTrue(result.exceptionOrNull()?.message, result.isSuccess)
         val pid = Regex("\"pid\":(\\d+)").find(File(home, "daemon.json").readText())!!.groupValues[1].toLong()
-        assertTrue("a new helmd was spawned", pid != other.pid())
+        assertTrue("a new daemon was spawned", pid != other.pid())
         assertTrue(other.isAlive)
     }
 
     @Test
-    fun stop_does_not_signal_a_non_helmd_process() = runBlocking {
+    fun stop_does_not_signal_a_non_daemon_process() = runBlocking {
         val other = unrelatedProcess()
         writeDiscovery(other.pid())
         launcher(sleepBin, timeout = 1.seconds).stop(confirmIfAgents = false)

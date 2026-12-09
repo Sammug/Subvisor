@@ -23,15 +23,14 @@ class HooksManagerTest {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    /** A fake `helm` next to a (non-existent) `helmd` setting; [body] is the shell script. */
+    /** A fake `helm`; [body] is the shell script. */
     private fun fakeHelm(body: String): File {
         val dir = tmp.newFolder()
-        File(dir, "helm").apply { writeText("#!/bin/sh\n$body\n"); setExecutable(true) }
-        return File(dir, "helmd")
+        return File(dir, "helm").apply { writeText("#!/bin/sh\n$body\n"); setExecutable(true) }
     }
 
-    private fun manager(helmd: String, onPath: File? = null, timeout: Duration = 20.seconds) =
-        HooksManager(scope, helmdSetting = { helmd }, findOnPath = { onPath }, timeout = timeout)
+    private fun manager(helm: String, onPath: File? = null, timeout: Duration = 20.seconds) =
+        HooksManager(scope, helmSetting = { helm }, findOnPath = { onPath }, timeout = timeout)
 
     /** A fake `helm` that logs each call's subcommand to [log] and reports installed hooks. */
     private fun countingHelm(log: File): File = fakeHelm(
@@ -66,15 +65,15 @@ class HooksManagerTest {
 
     @Test
     fun parses_status_json() = runBlocking {
-        val helmd = fakeHelm("""[ "${'$'}1 ${'$'}2 ${'$'}3" = "hooks status --json" ] && echo '{"blockedByPolicy":"disableAllHooks","helmPathOk":false,"installed":true}' || exit 2""")
-        val s = manager(helmd.path).status()
+        val helm = fakeHelm("""[ "${'$'}1 ${'$'}2 ${'$'}3" = "hooks status --json" ] && echo '{"blockedByPolicy":"disableAllHooks","helmPathOk":false,"installed":true}' || exit 2""")
+        val s = manager(helm.path).status()
         assertEquals(HooksStatus(installed = true, helmPathOk = false, blockedByPolicy = "disableAllHooks"), s)
     }
 
     @Test
     fun parses_status_json_with_null_policy() = runBlocking {
-        val helmd = fakeHelm("""echo '{"blockedByPolicy":null,"helmPathOk":true,"installed":false}'""")
-        val m = manager(helmd.path)
+        val helm = fakeHelm("""echo '{"blockedByPolicy":null,"helmPathOk":true,"installed":false}'""")
+        val m = manager(helm.path)
         assertEquals(HooksStatus(installed = false, helmPathOk = true, blockedByPolicy = null), m.status())
         assertEquals(m.status(), m.cached.value)
     }
@@ -87,26 +86,26 @@ class HooksManagerTest {
     }
 
     @Test
-    fun helm_resolved_from_path_when_no_sibling() = runBlocking {
-        val bin = File(fakeHelm("""echo '{"helmPathOk":true,"installed":true}'""").parentFile, "helm")
+    fun helm_resolved_from_path_when_not_configured() = runBlocking {
+        val bin = fakeHelm("""echo '{"helmPathOk":true,"installed":true}'""")
         assertEquals(true, manager("", onPath = bin).status()?.installed)
     }
 
     @Test
     fun install_success_returns_stdout() = runBlocking {
-        val helmd = fakeHelm("echo 'Helm hooks installed.'")
-        assertEquals("Helm hooks installed.", manager(helmd.path).install().getOrThrow())
+        val helm = fakeHelm("echo 'Helm hooks installed.'")
+        assertEquals("Helm hooks installed.", manager(helm.path).install().getOrThrow())
     }
 
     @Test
     fun install_failure_returns_manual_commands() = runBlocking {
-        val helmd = fakeHelm(
+        val helm = fakeHelm(
             "echo 'error: claude not found' >&2\n" +
                 "echo 'Run these commands yourself to finish the install:' >&2\n" +
                 "echo 'claude plugin marketplace add /h/claude-plugin' >&2\n" +
                 "echo 'claude plugin install helm@helm-local' >&2\nexit 1",
         )
-        val r = manager(helmd.path).install()
+        val r = manager(helm.path).install()
         assertTrue(r.isFailure)
         val msg = r.exceptionOrNull()!!.message!!
         assertTrue(msg, "claude plugin marketplace add /h/claude-plugin" in msg)
@@ -125,14 +124,14 @@ class HooksManagerTest {
 
     @Test
     fun uninstall_runs_the_subcommand() = runBlocking {
-        val helmd = fakeHelm("""[ "${'$'}2" = uninstall ] && echo gone || exit 1""")
-        assertEquals("gone", manager(helmd.path).uninstall().getOrThrow())
+        val helm = fakeHelm("""[ "${'$'}2" = uninstall ] && echo gone || exit 1""")
+        assertEquals("gone", manager(helm.path).uninstall().getOrThrow())
     }
 
     @Test
     fun timeout_is_a_failure() = runBlocking {
-        val helmd = fakeHelm("sleep 30")
-        val r = manager(helmd.path, timeout = 1.seconds).install()
+        val helm = fakeHelm("sleep 30")
+        val r = manager(helm.path, timeout = 1.seconds).install()
         assertTrue(r.isFailure)
     }
 

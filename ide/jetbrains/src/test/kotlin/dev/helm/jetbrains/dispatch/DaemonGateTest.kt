@@ -48,8 +48,8 @@ class DaemonGateTest {
 
     @Test
     fun start_failure_is_reported() = runBlocking {
-        val outcome = gate(answer = true, start = { Result.failure(IllegalStateException("Could not find helmd")) }).ensureConnected()
-        assertEquals(DaemonGate.Outcome.StartFailed("Could not find helmd"), outcome)
+        val outcome = gate(answer = true, start = { Result.failure(IllegalStateException("Could not find helm")) }).ensureConnected()
+        assertEquals(DaemonGate.Outcome.StartFailed("Could not find helm"), outcome)
     }
 
     @Test

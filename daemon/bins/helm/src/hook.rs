@@ -1,4 +1,4 @@
-//! `helm hook <Event>`: forward a Claude Code hook event to `helmd`.
+//! `helm hook <Event>`: forward a Claude Code hook event to the daemon.
 //!
 //! This runs inside Claude Code's hook machinery, so it must never get in the way:
 //! every failure exits 0 with empty stdout. Set `HELM_HOOK_DEBUG=1` to see why on stderr.
@@ -112,7 +112,7 @@ async fn forward(home: &Path, event: &str, template: Option<u32>) -> Result<Opti
 
     let info = discovery::read(home)
         .map_err(|e| format!("discovery file: {e}"))?
-        .ok_or("helmd is not running")?;
+        .ok_or("the Helm daemon is not running")?;
     let client = Client::connect_timeout(info.port, &info.token, CONNECT_TIMEOUT)
         .await
         .map_err(|e| e.to_string())?;

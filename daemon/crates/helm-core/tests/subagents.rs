@@ -1287,7 +1287,7 @@ async fn idle_session_stays_idle_while_its_background_subagent_works() {
     assert_eq!(checked, 6, "the subagent's three calls, each Pre and Post");
 }
 
-/// A session first heard of through a subagent's hook (e.g. helmd started
+/// A session first heard of through a subagent's hook (e.g. the daemon started
 /// mid-turn) is working.
 #[tokio::test]
 async fn session_first_seen_in_a_subagent_hook_is_running() {

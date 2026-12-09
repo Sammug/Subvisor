@@ -11,7 +11,7 @@ import dev.helm.jetbrains.HelmBundle
 import dev.helm.jetbrains.rpc.DaemonDiscovery
 import dev.helm.jetbrains.rpc.Discovery
 import dev.helm.jetbrains.rpc.HelmConnection
-import dev.helm.jetbrains.rpc.isHelmdProcess
+import dev.helm.jetbrains.rpc.isDaemonProcess
 import dev.helm.jetbrains.settings.HelmSettings
 import dev.helm.protocol.AgentOrigin
 import dev.helm.protocol.AgentState
@@ -38,14 +38,14 @@ import kotlinx.coroutines.withContext
 internal val TERMINAL_STATES = setOf(AgentState.Completed, AgentState.Failed, AgentState.Killed, AgentState.Ended)
 
 /**
- * Starts and stops the local daemon. `helmd` is started detached (it outlives the IDE), with stdout and stderr
- * appended to `$HELM_HOME/helmd.log`. All blocking work runs off the EDT.
+ * Starts and stops the local daemon. `helm serve` is started detached (it outlives the IDE), with stdout and stderr
+ * appended to `$HELM_HOME/daemon.log`. All blocking work runs off the EDT.
  */
 @Service(Service.Level.APP)
 class DaemonLauncher internal constructor(
     private val scope: CoroutineScope,
     private val discovery: DaemonDiscovery,
-    private val helmdSetting: () -> String,
+    private val helmSetting: () -> String,
     private val findOnPath: (String) -> File?,
     private val agents: () -> Collection<AgentSummary>,
     private val confirmStop: suspend (activeAgents: Int) -> Boolean,
@@ -57,7 +57,7 @@ class DaemonLauncher internal constructor(
     constructor(scope: CoroutineScope) : this(
         scope = scope,
         discovery = Discovery,
-        helmdSetting = { HelmSettings.getInstance().helmdPath },
+        helmSetting = { HelmSettings.getInstance().helmPath },
         findOnPath = { PathEnvironmentVariableUtil.findExecutableInPathOnAnyOS(it) },
         agents = { service<HelmConnection>().agents.value.values },
         confirmStop = ::confirmOnEdt,
@@ -75,10 +75,10 @@ class DaemonLauncher internal constructor(
     fun logFile(): File = discovery.helmHome().resolve(LOG_NAME).toFile()
 
     /** The advertised daemon when its process is alive. */
-    private fun running(): DaemonInfo? = discovery.read()?.takeIf { isHelmdProcess(it.pid) }
+    private fun running(): DaemonInfo? = discovery.read()?.takeIf { isDaemonProcess(it.pid) }
 
     /**
-     * Starts `helmd` unless one is running, and waits up to 10 s for its discovery file.
+     * Starts `helm serve` unless a daemon is running, and waits up to 10 s for its discovery file.
      * The failure message names the log file.
      */
     suspend fun start(): Result<Unit> = startLock.withLock {
@@ -89,7 +89,7 @@ class DaemonLauncher internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                LOG.warn("cannot start helmd", e)
+                LOG.warn("cannot start the daemon", e)
                 Result.failure(e)
             } finally {
                 _starting.value = false
@@ -99,15 +99,15 @@ class DaemonLauncher internal constructor(
 
     private suspend fun doStart(): Result<Unit> {
         if (running() != null) return Result.success(Unit)
-        val helmd = resolve() ?: return Result.failure(IllegalStateException(HelmBundle.message("daemon.error.notFound")))
+        val helm = resolve() ?: return Result.failure(IllegalStateException(HelmBundle.message("daemon.error.notFound")))
         val log = logFile()
         Files.createDirectories(log.parentFile.toPath())
-        // `exec` keeps the pid of the shell for helmd itself; the redirect appends to the log.
-        val cmd = GeneralCommandLine("/bin/sh", "-c", "exec \"\$0\" >>\"\$1\" 2>&1", helmd.path, log.path)
+        // `exec` keeps the pid of the shell for the daemon itself; the redirect appends to the log.
+        val cmd = GeneralCommandLine("/bin/sh", "-c", "exec \"\$0\" serve >>\"\$1\" 2>&1", helm.path, log.path)
             .withEnvironment("HELM_HOME", discovery.helmHome().toString())
         val process = cmd.createProcess()
         process.outputStream.close() // nothing to feed it; the process itself is left running, detached.
-        LOG.info("started ${helmd.path} (pid ${process.pid()})")
+        LOG.info("started ${helm.path} serve (pid ${process.pid()})")
 
         val deadline = System.nanoTime() + timeout.inWholeNanoseconds
         while (true) {
@@ -136,10 +136,10 @@ class DaemonLauncher internal constructor(
         val active = agents().count { it.origin == AgentOrigin.Helm && it.state !in TERMINAL_STATES }
         if (confirmIfAgents && active > 0 && !confirmStop(active)) return
         withContext(Dispatchers.IO) {
-            // Never signal a pid that is not helmd: a stale file's pid may belong to an unrelated process now.
+            // Never signal a pid that is not the daemon: a stale file's pid may belong to an unrelated process now.
             val handle = discovery.read()?.let { ProcessHandle.of(it.pid).orElse(null) }
-                ?.takeIf { isHelmdProcess(it) } ?: return@withContext
-            LOG.info("stopping helmd (pid ${handle.pid()})")
+                ?.takeIf { isDaemonProcess(it) } ?: return@withContext
+            LOG.info("stopping the daemon (pid ${handle.pid()})")
             handle.destroy()
             // Wait for exit so the status bar does not flicker back to Running.
             val deadline = System.nanoTime() + STOP_WAIT.inWholeNanoseconds
@@ -152,14 +152,14 @@ class DaemonLauncher internal constructor(
     }
 
     private fun resolve(): File? {
-        val configured = helmdSetting().trim()
+        val configured = helmSetting().trim()
         if (configured.isNotEmpty()) return File(configured).takeIf { it.isFile && it.canExecute() }
-        return findOnPath("helmd")
+        return findOnPath("helm")
     }
 
     companion object {
         private val LOG = logger<DaemonLauncher>()
-        internal const val LOG_NAME = "helmd.log"
+        internal const val LOG_NAME = "daemon.log"
         internal val START_TIMEOUT = 10.seconds
         private val STOP_WAIT = 5.seconds
         private val POLL = 100.milliseconds

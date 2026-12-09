@@ -9,7 +9,7 @@ class HelmSettingsTest {
     @Test
     fun defaults() {
         val s = HelmSettings().state
-        assertEquals("", s.helmdPath)
+        assertEquals("", s.helmPath)
         assertFalse(s.autoStart)
         assertEquals("", s.defaultModel)
         assertFalse(s.showAllProjects)
@@ -18,7 +18,7 @@ class HelmSettingsTest {
     @Test
     fun settings_roundtrip() {
         val a = HelmSettings()
-        a.helmdPath = "/opt/helmd"
+        a.helmPath = "/opt/helm"
         a.autoStart = true
         a.defaultModel = "opus"
         a.showAllProjects = true
@@ -26,7 +26,7 @@ class HelmSettingsTest {
 
         val b = HelmSettings()
         b.loadState(XmlSerializer.deserialize(xml, HelmSettings.State::class.java))
-        assertEquals("/opt/helmd", b.helmdPath)
+        assertEquals("/opt/helm", b.helmPath)
         assertEquals(true, b.autoStart)
         assertEquals("opus", b.defaultModel)
         assertEquals(true, b.showAllProjects)

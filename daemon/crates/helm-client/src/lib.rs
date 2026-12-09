@@ -28,7 +28,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("helmd is not running")]
+    #[error("the Helm daemon is not running")]
     NotRunning,
     #[error("rpc error {}: {}", .0.code, .0.message)]
     Rpc(RpcError),

@@ -41,17 +41,17 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.toJavaDuration
 
-/** A JSON-RPC error returned by `helmd` (`code` is one of the protocol's error codes). */
+/** A JSON-RPC error returned by the daemon (`code` is one of the protocol's error codes). */
 class RpcException(val code: Int, message: String, val data: JsonElement?) : Exception(message)
 
-/** No connection to `helmd`: it isn't running, the connection was lost, or it was closed. */
+/** No connection to the daemon: it isn't running, the connection was lost, or it was closed. */
 open class NotConnected(message: String = "Helm is not running", cause: Throwable? = null) : IOException(message, cause)
 
 /** No response within the request's timeout. The connection stays open. */
-class RpcTimeout(method: String, timeout: Duration) : IOException("$method: no response from helmd within $timeout")
+class RpcTimeout(method: String, timeout: Duration) : IOException("$method: no response from the daemon within $timeout")
 
 /**
- * One WebSocket connection to `helmd` (`ws://127.0.0.1:<port>/rpc`), speaking JSON-RPC 2.0.
+ * One WebSocket connection to the daemon (`ws://127.0.0.1:<port>/rpc`), speaking JSON-RPC 2.0.
  *
  * The connection opens in the background; requests wait for it. Requests can run concurrently (numeric ids).
  * `event` notifications are decoded one by one into [events]: an event that doesn't decode (an unknown `kind`
@@ -94,7 +94,7 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
         socket.whenComplete { _, e ->
             if (e != null) {
                 val cause = if (e is CompletionException) e.cause ?: e else e
-                shutdown(NotConnected("cannot connect to helmd on port $port", cause))
+                shutdown(NotConnected("cannot connect to the daemon on port $port", cause))
             }
         }
         cs.launch {
@@ -108,8 +108,8 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
             } catch (e: Throwable) {
                 // Unexpected (handle() skips what doesn't decode): without the reader nothing would ever be read
                 // again and requests would only time out, so end the connection; the owner reconnects.
-                LOG.warn("helmd connection reader failed", e)
-                shutdown(NotConnected("connection to helmd failed", e))
+                LOG.warn("the daemon connection reader failed", e)
+                shutdown(NotConnected("connection to the daemon failed", e))
             }
         }
         // The owner's scope was cancelled.
@@ -183,14 +183,14 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
 
     private fun notConnected(cause: Throwable? = null): NotConnected {
         val reason = closeReason
-        return reason as? NotConnected ?: NotConnected("not connected to helmd", reason ?: cause)
+        return reason as? NotConnected ?: NotConnected("not connected to the daemon", reason ?: cause)
     }
 
     private suspend fun handle(text: String) {
         val msg = try {
             HelmJson.json.parseToJsonElement(text).jsonObject
         } catch (_: IllegalArgumentException) {
-            LOG.warn("helmd sent a message that is not a JSON object")
+            LOG.warn("the daemon sent a message that is not a JSON object")
             return
         }
         if ("method" in msg && "id" !in msg) {
@@ -200,13 +200,13 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
         val response = try {
             HelmJson.json.decodeFromJsonElement(RpcResponse.serializer(), msg)
         } catch (_: IllegalArgumentException) {
-            LOG.warn("helmd sent an undecodable response")
+            LOG.warn("the daemon sent an undecodable response")
             return
         }
         val id = (response.id as? JsonPrimitive)?.longOrNull
         if (id == null) {
             // E.g. PARSE_ERROR for a request whose id the daemon couldn't read.
-            LOG.warn("helmd error without a request id: ${response.error?.code} ${response.error?.message}")
+            LOG.warn("the daemon error without a request id: ${response.error?.code} ${response.error?.message}")
             return
         }
         pending.remove(id)?.complete(response)
@@ -224,7 +224,7 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
     }
 
     private fun shutdown(cause: Throwable?) {
-        val failure = cause as? NotConnected ?: NotConnected("connection to helmd closed", cause)
+        val failure = cause as? NotConnected ?: NotConnected("connection to the daemon closed", cause)
         if (!_closed.complete(cause)) return
         closeReason = failure
         pending.values.forEach { it.completeExceptionally(failure) }
@@ -262,12 +262,12 @@ class RpcClient(info: DaemonInfo, scope: CoroutineScope) {
         }
 
         override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String): CompletionStage<*>? {
-            shutdown(NotConnected("helmd closed the connection ($statusCode${if (reason.isEmpty()) "" else " $reason"})"))
+            shutdown(NotConnected("the daemon closed the connection ($statusCode${if (reason.isEmpty()) "" else " $reason"})"))
             return null
         }
 
         override fun onError(webSocket: WebSocket, error: Throwable) {
-            shutdown(NotConnected("connection to helmd lost", error))
+            shutdown(NotConnected("connection to the daemon lost", error))
         }
     }
 

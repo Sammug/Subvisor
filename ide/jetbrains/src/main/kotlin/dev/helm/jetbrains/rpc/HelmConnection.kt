@@ -62,7 +62,7 @@ import java.net.http.WebSocketHandshakeException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/** The plugin's connection to `helmd`, as shown in the status bar. */
+/** The plugin's connection to the daemon, as shown in the status bar. */
 sealed interface ConnState {
     /** No daemon: no discovery file, or its process is gone. Polled every 2 s. */
     data object Stopped : ConnState
@@ -75,13 +75,13 @@ sealed interface ConnState {
 }
 
 /**
- * Why the plugin can't sync with a running daemon (an older or incompatible `helmd`, a refused connection…): the last
+ * Why the plugin can't sync with a running daemon (an older or incompatible daemon, a refused connection…): the last
  * failure of a connection attempt that never got to [ConnState.Connected]. [daemonVersion] is from the discovery file.
  */
 data class SyncError(val message: String, val daemonVersion: String)
 
 /**
- * The plugin's single connection to `helmd`. Everything else renders [state], [agents] and [approvals], and
+ * The plugin's single connection to the daemon. Everything else renders [state], [agents] and [approvals], and
  * talks to the daemon through [call] (or [events] for one agent's output).
  *
  * On every connect: `session.hello {approvals: true}`, `settings.get`, `agents.list`, `approvals.list`, then
@@ -262,7 +262,7 @@ class HelmConnection internal constructor(
         var retryAfterDelay = false
         while (true) {
             // Not just alive: a stale file's pid may belong to another process by now (as DaemonLauncher checks).
-            val info = withContext(Dispatchers.IO) { discovery.read()?.takeIf { isHelmdProcess(it.pid) } }
+            val info = withContext(Dispatchers.IO) { discovery.read()?.takeIf { isDaemonProcess(it.pid) } }
             if (info == null) {
                 setStopped()
                 backoff = INITIAL_BACKOFF
@@ -297,7 +297,7 @@ class HelmConnection internal constructor(
         _syncError.value = e
         if (e == lastFailure && notified.add(e)) {
             if (notified.size > MAX_NOTIFIED) notified.remove(notified.first())
-            LOG.warn("cannot sync with helmd ${e.daemonVersion}: ${e.message}")
+            LOG.warn("cannot sync with the daemon ${e.daemonVersion}: ${e.message}")
             notifySyncError(e)
         }
         lastFailure = e
@@ -342,7 +342,7 @@ class HelmConnection internal constructor(
                 _syncError.value = null
                 _state.value = ConnState.Connected(info.copy(token = ""), settings.approvalsAvailable == true)
                 reached = true
-                LOG.info("connected to helmd on port ${info.port}")
+                LOG.info("connected to the daemon on port ${info.port}")
                 launch {
                     while (true) {
                         refresh {
@@ -352,14 +352,14 @@ class HelmConnection internal constructor(
                     }
                 }
                 val cause = client.closed.await()
-                LOG.info("connection to helmd on port ${info.port} ended", cause)
+                LOG.info("connection to the daemon on port ${info.port} ended", cause)
                 coroutineContext.job.cancel()
             }
         } catch (e: CancellationException) {
             // Ours (the connection ended) unless the service itself is being cancelled.
             currentCoroutineContext().job.let { if (it.isCancelled) throw e }
         } catch (e: Exception) {
-            LOG.info("cannot sync with helmd on port ${info.port}: ${e.message}")
+            LOG.info("cannot sync with the daemon on port ${info.port}: ${e.message}")
             failure = e
         } finally {
             live = null
@@ -375,7 +375,7 @@ class HelmConnection internal constructor(
                 }
             }
         }
-        return if (reached) null else failure ?: NotConnected("connection to helmd closed")
+        return if (reached) null else failure ?: NotConnected("connection to the daemon closed")
     }
 
     private suspend fun refresh(block: suspend () -> Unit) {

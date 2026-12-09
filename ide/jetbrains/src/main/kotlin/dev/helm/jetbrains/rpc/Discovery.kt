@@ -33,7 +33,7 @@ open class DaemonDiscovery(
             LOG.debug("cannot read $file", e)
             return null
         }
-        // Can be half-written only by a foreign writer: helmd writes it atomically (rename).
+        // Can be half-written only by a foreign writer: the daemon writes it atomically (rename).
         return try {
             HelmJson.json.decodeFromString(DaemonInfo.serializer(), text)
         } catch (_: IllegalArgumentException) { // SerializationException is one
@@ -53,10 +53,13 @@ open class DaemonDiscovery(
 object Discovery : DaemonDiscovery(env = System::getenv, userHome = { System.getProperty("user.home") })
 
 /**
- * Whether [pid] is a live `helmd`: alive, and its executable's file name is `helmd`. A stale discovery file's pid may
+ * Whether [pid] is a live daemon: alive, and its executable's file name is `helm` (`helm serve`). A stale discovery file's pid may
  * belong to an unrelated process by now; neither the launcher nor the connection treats that as a running daemon.
  */
-internal fun isHelmdProcess(pid: Long): Boolean = ProcessHandle.of(pid).map(::isHelmdProcess).orElse(false)
+internal fun isDaemonProcess(pid: Long): Boolean = ProcessHandle.of(pid).map(::isDaemonProcess).orElse(false)
 
-internal fun isHelmdProcess(h: ProcessHandle): Boolean =
-    h.isAlive && h.info().command().map { java.io.File(it).name.removeSuffix(".exe") == "helmd" }.orElse(false)
+internal fun isDaemonProcess(h: ProcessHandle): Boolean =
+    h.isAlive && h.info().command().map { java.io.File(it).name.removeSuffix(".exe") == DAEMON_EXECUTABLE }.orElse(false)
+
+/** The daemon is `helm serve`: the same executable as the CLI. */
+private const val DAEMON_EXECUTABLE = "helm"

@@ -820,7 +820,7 @@ async fn reconcile_marks_terminal_ended() {
         .unwrap();
     }
 
-    // helmd starts again.
+    // The daemon starts again.
     let bus = Arc::new(EventBus::open(store.clone(), 16).await.unwrap());
     reconcile(&bus).await.unwrap();
     let last_state = |evs: &[Event]| {
@@ -864,7 +864,7 @@ async fn reconcile_marks_terminal_ended() {
 
 #[tokio::test]
 async fn terminal_tool_activity_after_registration_is_running() {
-    // helmd started mid-turn: the first event seen is a tool call.
+    // The daemon started mid-turn: the first event seen is a tool call.
     let (sup, _bus) = setup().await;
     hook(
         &sup,

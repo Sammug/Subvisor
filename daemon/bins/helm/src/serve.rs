@@ -1,4 +1,4 @@
-//! `helmd` — the Helm daemon.
+//! `helm serve` — the Helm daemon, in the foreground.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
 use helm_adapters::Adapter;
 use helm_adapters::claude_code::locate::{claude_version, find_claude};
 use helm_adapters::claude_code::{ClaudeCodeAdapter, ClaudeCodeConfig};
@@ -19,9 +18,9 @@ use helm_server::{AppState, bind, router};
 use helm_store::Store;
 use tracing_subscriber::EnvFilter;
 
-#[derive(Parser)]
-#[command(version, about = "Helm daemon")]
-struct Cli {
+/// Options of `helm serve`.
+#[derive(clap::Args)]
+pub struct ServeArgs {
     /// Port to listen on (0 = pick a free port).
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -33,13 +32,12 @@ struct Cli {
     claude_bin: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<ExitCode> {
+/// Runs the daemon until Ctrl-C, SIGTERM or SIGHUP.
+pub async fn run(cli: ServeArgs) -> anyhow::Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let cli = Cli::parse();
 
     let home = discovery::helm_home();
     discovery::ensure_home(&home).context("creating helm home")?;
@@ -59,8 +57,11 @@ async fn main() -> anyhow::Result<ExitCode> {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             match existing {
-                Some(i) => eprintln!("helmd already running on port {} (pid {})", i.port, i.pid),
-                None => eprintln!("helmd already running (starting up)"),
+                Some(i) => eprintln!(
+                    "the Helm daemon is already running on port {} (pid {})",
+                    i.port, i.pid
+                ),
+                None => eprintln!("the Helm daemon is already running (starting up)"),
             }
             return Ok(ExitCode::from(1));
         }
@@ -71,7 +72,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         && discovery::is_alive(&info).await
     {
         eprintln!(
-            "helmd already running on port {} (pid {})",
+            "the Helm daemon is already running on port {} (pid {})",
             info.port, info.pid
         );
         return Ok(ExitCode::from(1));
@@ -153,7 +154,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         },
     )
     .context("writing discovery file")?;
-    tracing::info!(port = addr.port(), pid, "helmd listening on {addr}");
+    tracing::info!(port = addr.port(), pid, "daemon listening on {addr}");
 
     let state = AppState {
         supervisor: supervisor.clone(),
@@ -166,7 +167,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         .with_graceful_shutdown(shutdown_signal())
         .await;
 
-    tracing::info!("helmd shutting down");
+    tracing::info!("daemon shutting down");
     supervisor.shutdown().await;
     if let Err(e) = discovery::remove_if_owned(&home, pid) {
         tracing::warn!("removing discovery file: {e}");
@@ -175,28 +176,18 @@ async fn main() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `helm` next to this executable, else on `PATH`.
-fn find_helm() -> Option<PathBuf> {
-    let name = format!("helm{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(me) = std::env::current_exe()
-        && let Some(sibling) = me.parent().map(|d| d.join(&name))
-        && sibling.is_file()
-    {
-        return Some(sibling);
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(&name))
-            .find(|p| p.is_file())
-    })
-}
-
 /// Materialize the hooks plugin under `home`. `None` means Helm-run approvals are
 /// unavailable (`Settings.approvalsAvailable` is `plugin_dir.is_some()`).
 fn prepare_plugin(home: &std::path::Path) -> Option<PathBuf> {
-    let Some(helm) = find_helm() else {
-        tracing::warn!("`helm` binary not found; approvals for Helm-run agents are unavailable");
-        return None;
+    // The hooks run this same binary (`helm hook <Event>`).
+    let helm = match std::env::current_exe() {
+        Ok(me) => me,
+        Err(e) => {
+            tracing::warn!(
+                "cannot locate this executable ({e}); approvals for Helm-run agents are unavailable"
+            );
+            return None;
+        }
     };
     let dir = home.join("claude-plugin");
     match helm_client::materialize_plugin(&dir, &helm) {

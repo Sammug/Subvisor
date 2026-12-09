@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/** Runs the real `helmd --enable-fake` (built with `cargo build -p helmd -p helm`) on a temporary `HELM_HOME`. */
+/** Runs the real `helm serve --enable-fake` (built with `cargo build -p helm`) on a temporary `HELM_HOME`. */
 class HelmConnectionIT {
     @get:Rule
     val tmp = TemporaryFolder()

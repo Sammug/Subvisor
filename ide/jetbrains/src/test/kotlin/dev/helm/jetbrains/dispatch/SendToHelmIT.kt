@@ -27,7 +27,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import kotlin.time.Duration.Companion.seconds
 
-/** *Send to Helm…*'s dispatch against the real `helmd --enable-fake`, in a folder that is not a git repository. */
+/** *Send to Helm…*'s dispatch against the real `helm serve --enable-fake`, in a folder that is not a git repository. */
 class SendToHelmIT {
     @get:Rule
     val tmp = TemporaryFolder()

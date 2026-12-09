@@ -289,7 +289,7 @@ mod tests {
   101   100   501 Tue Dec  8 15:45:10 2026 /opt/tools/native-binary/claude
   102     1   502 Tue Dec  8 15:46:00 2026 claude
   200     1   501 Tue Dec  8 16:00:00 2026 claude
-  300     1   501 Tue Dec  8 16:01:00 2026 /usr/local/bin/helmd
+  300     1   501 Tue Dec  8 16:01:00 2026 /usr/local/bin/helm
   301   300   501 Tue Dec  8 16:02:00 2026 /bin/sh
   302   301   501 Tue Dec  8 16:02:01 2026 claude
   400     1   501 Tue Dec  8 16:03:00 2026 /Applications/My Tool/claude
@@ -331,7 +331,7 @@ garbage line
             reporting: HashSet::from([200]),
             ..KnownPids::default()
         };
-        // 101 is a helper of 100, 200 reports, 302 is under helmd.
+        // 101 is a helper of 100, 200 reports, 302 is under the daemon.
         assert_eq!(unconnected(&r, &known, &children), vec![100, 400]);
         assert_eq!(
             unconnected(&r, &KnownPids::default(), &HashSet::new()),

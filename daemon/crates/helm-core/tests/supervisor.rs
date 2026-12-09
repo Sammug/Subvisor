@@ -810,7 +810,7 @@ async fn invalid_resume_session_id_rejected() {
     sup.dispatch(p).await.unwrap();
 }
 
-/// helmd's `--enable-fake` adapter runs an endless first turn (`ticks: None`);
+/// `helm serve`'s `--enable-fake` adapter runs an endless first turn (`ticks: None`);
 /// a message must still be answered and `finish` must complete the agent.
 #[tokio::test]
 async fn endless_fake_answers_inject_and_finishes() {

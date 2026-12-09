@@ -50,7 +50,7 @@ jobs:
         working-directory: ide/jetbrains
     steps:
       - uses: actions/checkout@v4
-      # The integration tests run the real `helmd --enable-fake` and `helm`
+      # The integration tests run the real `helm serve --enable-fake` and `helm hook`
       # from daemon/target/debug (see src/test/.../rpc/TestDaemon.kt).
       - name: Install toolchain from rust-toolchain.toml
         working-directory: daemon
@@ -58,9 +58,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: daemon
-      - name: Build helmd and helm for the integration tests
+      - name: Build helm for the integration tests
         working-directory: daemon
-        run: cargo build --locked -p helmd -p helm
+        run: cargo build --locked -p helm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -124,16 +124,14 @@ jobs:
         run: cargo install cargo-zigbuild --locked
       - name: Build (zigbuild, static musl)
         if: matrix.zig
-        run: cargo zigbuild --release --locked -p helmd -p helm --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p helm --target ${{ matrix.target }}
       - name: Build
         if: ${{ !matrix.zig }}
-        run: cargo build --release --locked -p helmd -p helm --target ${{ matrix.target }}
+        run: cargo build --release --locked -p helm --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: helm-${{ matrix.target }}
           if-no-files-found: error
           path: |
-            daemon/target/${{ matrix.target }}/release/helmd
             daemon/target/${{ matrix.target }}/release/helm
-            daemon/target/${{ matrix.target }}/release/helmd.exe
             daemon/target/${{ matrix.target }}/release/helm.exe
