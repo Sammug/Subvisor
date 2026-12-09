@@ -15,7 +15,7 @@ dist/
 .idea/
 
 # Local runtime state & logs
-.helm/
+.subvisor/
 *.log
 *.db
 *.db-shm

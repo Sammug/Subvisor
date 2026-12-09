@@ -11,7 +11,7 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
-group = "dev.helm"
+group = "dev.subvisor"
 version = providers.gradleProperty("pluginVersion").get()
 
 val platformVersion = providers.gradleProperty("platformVersion").get()
@@ -34,7 +34,7 @@ kotlin {
 
 sourceSets {
     main {
-        // Generated from daemon/crates/helm-protocol (protocol/scripts/gen.sh). Never copied or edited here.
+        // Generated from daemon/crates/subvisor-protocol (protocol/scripts/gen.sh). Never copied or edited here.
         kotlin.srcDir(protocolDir.dir("generated/kotlin"))
     }
 }
@@ -50,7 +50,7 @@ dependencies {
     intellijPlatform {
         intellijIdeaCommunity(platformVersion)
         bundledPlugin("Git4Idea")
-        // Tests only: a language with real error highlighting for the Send to Helm diagnostics test.
+        // Tests only: a language with real error highlighting for the Send to Subvisor diagnostics test.
         testBundledPlugin("com.intellij.java")
         testFramework(TestFrameworkType.Platform)
         pluginVerifier()
@@ -67,8 +67,8 @@ dependencies {
 
 intellijPlatform {
     pluginConfiguration {
-        id = "dev.helm.jetbrains"
-        name = "Helm"
+        id = "dev.subvisor.jetbrains"
+        name = "Subvisor"
         version = project.version.toString()
         ideaVersion {
             sinceBuild = providers.gradleProperty("pluginSinceBuild")
@@ -99,7 +99,7 @@ if (androidStudio.exists()) {
 }
 
 tasks.test {
-    systemProperty("helm.protocolDir", protocolDir.asFile.absolutePath)
+    systemProperty("subvisor.protocolDir", protocolDir.asFile.absolutePath)
     // Re-run when a golden fixture changes.
     inputs.dir(protocolDir.dir("fixtures")).withPathSensitivity(PathSensitivity.RELATIVE)
 }

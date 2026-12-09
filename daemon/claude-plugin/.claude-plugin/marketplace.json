@@ -1,12 +1,12 @@
 {
-  "name": "helm-local",
-  "owner": { "name": "Helm" },
+  "name": "subvisor-local",
+  "owner": { "name": "Subvisor" },
   "plugins": [
     {
-      "name": "helm",
+      "name": "subvisor",
       "source": "./",
       "version": "{{VERSION}}",
-      "description": "Reports Claude Code hook events to the local Helm daemon."
+      "description": "Reports Claude Code hook events to the local Subvisor daemon."
     }
   ]
 }

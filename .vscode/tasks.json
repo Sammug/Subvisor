@@ -4,8 +4,8 @@
     {
       "label": "daemon: run",
       "type": "shell",
-      "command": "cargo run -p helm -- serve",
-      "options": { "cwd": "${workspaceFolder}/daemon", "env": { "RUST_LOG": "info,helm=debug" } },
+      "command": "cargo run -p subvisor -- serve",
+      "options": { "cwd": "${workspaceFolder}/daemon", "env": { "RUST_LOG": "info,subvisor=debug" } },
       "problemMatcher": ["$rustc"],
       "isBackground": false
     },
@@ -28,7 +28,7 @@
     {
       "label": "protocol: export schema",
       "type": "shell",
-      "command": "cargo run -p helm-protocol --bin export-schema",
+      "command": "cargo run -p subvisor-protocol --bin export-schema",
       "options": { "cwd": "${workspaceFolder}/daemon" },
       "problemMatcher": ["$rustc"]
     },

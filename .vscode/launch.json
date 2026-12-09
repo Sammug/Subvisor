@@ -2,19 +2,19 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug daemon (helm serve)",
+      "name": "Debug daemon (subvisor serve)",
       "type": "lldb",
       "request": "launch",
-      "cargo": { "args": ["build", "-p", "helm", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "helm" } },
+      "cargo": { "args": ["build", "-p", "subvisor", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "subvisor" } },
       "args": ["serve"],
-      "env": { "RUST_LOG": "info,helm=debug" },
+      "env": { "RUST_LOG": "info,subvisor=debug" },
       "cwd": "${workspaceFolder}"
     },
     {
-      "name": "Debug helm CLI",
+      "name": "Debug subvisor CLI",
       "type": "lldb",
       "request": "launch",
-      "cargo": { "args": ["build", "-p", "helm", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "helm" } },
+      "cargo": { "args": ["build", "-p", "subvisor", "--manifest-path", "daemon/Cargo.toml"], "filter": { "kind": "bin", "name": "subvisor" } },
       "args": ["run", "hello"],
       "cwd": "${workspaceFolder}"
     }

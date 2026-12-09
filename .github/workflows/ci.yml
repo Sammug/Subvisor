@@ -25,7 +25,7 @@ jobs:
           workspaces: daemon
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # Includes the schema drift check (helm-protocol/tests/protocol.rs).
+      # Includes the schema drift check (subvisor-protocol/tests/protocol.rs).
       - run: cargo test --workspace --locked
 
   protocol-codegen:
@@ -50,7 +50,7 @@ jobs:
         working-directory: ide/jetbrains
     steps:
       - uses: actions/checkout@v4
-      # The integration tests run the real `helm serve --enable-fake` and `helm hook`
+      # The integration tests run the real `subvisor serve --enable-fake` and `subvisor hook`
       # from daemon/target/debug (see src/test/.../rpc/TestDaemon.kt).
       - name: Install toolchain from rust-toolchain.toml
         working-directory: daemon
@@ -58,9 +58,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: daemon
-      - name: Build helm for the integration tests
+      - name: Build subvisor for the integration tests
         working-directory: daemon
-        run: cargo build --locked -p helm
+        run: cargo build --locked -p subvisor
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -80,7 +80,7 @@ jobs:
 
   # Cross-compiled release binaries. Unsigned: codesigning/notarization is not
   # part of M0. Runs only on pushes to main and version tags, not on PRs.
-  helm-binaries:
+  subvisor-binaries:
     name: binaries (${{ matrix.target }})
     if: github.event_name == 'push'
     needs: [daemon]
@@ -124,14 +124,14 @@ jobs:
         run: cargo install cargo-zigbuild --locked
       - name: Build (zigbuild, static musl)
         if: matrix.zig
-        run: cargo zigbuild --release --locked -p helm --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p subvisor --target ${{ matrix.target }}
       - name: Build
         if: ${{ !matrix.zig }}
-        run: cargo build --release --locked -p helm --target ${{ matrix.target }}
+        run: cargo build --release --locked -p subvisor --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: helm-${{ matrix.target }}
+          name: subvisor-${{ matrix.target }}
           if-no-files-found: error
           path: |
-            daemon/target/${{ matrix.target }}/release/helm
-            daemon/target/${{ matrix.target }}/release/helm.exe
+            daemon/target/${{ matrix.target }}/release/subvisor
+            daemon/target/${{ matrix.target }}/release/subvisor.exe

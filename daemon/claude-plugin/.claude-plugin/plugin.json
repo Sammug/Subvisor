@@ -1,5 +1,5 @@
 {
-  "name": "helm",
+  "name": "subvisor",
   "version": "{{VERSION}}",
-  "description": "Reports Claude Code hook events to the local Helm daemon (fails open when Helm is not running)."
+  "description": "Reports Claude Code hook events to the local Subvisor daemon (fails open when Subvisor is not running)."
 }

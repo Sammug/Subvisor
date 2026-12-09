@@ -17,15 +17,15 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # internal
-helm-protocol = { path = "crates/helm-protocol" }
-helm-core = { path = "crates/helm-core" }
-helm-store = { path = "crates/helm-store" }
-helm-adapters = { path = "crates/helm-adapters" }
-helm-mcp = { path = "crates/helm-mcp" }
-helm-policy = { path = "crates/helm-policy" }
-helm-worktree = { path = "crates/helm-worktree" }
-helm-server = { path = "crates/helm-server" }
-helm-client = { path = "crates/helm-client" }
+subvisor-protocol = { path = "crates/subvisor-protocol" }
+subvisor-core = { path = "crates/subvisor-core" }
+subvisor-store = { path = "crates/subvisor-store" }
+subvisor-adapters = { path = "crates/subvisor-adapters" }
+subvisor-mcp = { path = "crates/subvisor-mcp" }
+subvisor-policy = { path = "crates/subvisor-policy" }
+subvisor-worktree = { path = "crates/subvisor-worktree" }
+subvisor-server = { path = "crates/subvisor-server" }
+subvisor-client = { path = "crates/subvisor-client" }
 
 # external — add to a crate with `foo.workspace = true`
 anyhow = "1.0.105"

@@ -1,0 +1,6 @@
+<!-- Loaded only when the bundled Git4Idea plugin is enabled. -->
+<idea-plugin>
+    <extensions defaultExtensionNs="dev.subvisor.jetbrains">
+        <gitInfo implementation="dev.subvisor.jetbrains.dispatch.GitBranch"/>
+    </extensions>
+</idea-plugin>

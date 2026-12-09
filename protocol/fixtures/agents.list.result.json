@@ -2,13 +2,13 @@
   "agents": [
     {
       "agentId": "ag_7f3",
-      "origin": "helm",
+      "origin": "subvisor",
       "state": "idle",
       "title": "Fix flaky test",
       "cwd": "/repo",
       "repoRoot": "/repo",
       "branch": "main",
-      "worktreePath": "/repo/.helm/worktrees/ag_7f3",
+      "worktreePath": "/repo/.subvisor/worktrees/ag_7f3",
       "sessionId": "0193a5e0-7c1e-7b2a-9d4f-3a6b8c1d2e4f",
       "hasPid": true,
       "pendingApprovals": 1,

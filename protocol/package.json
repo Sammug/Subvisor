@@ -1,5 +1,5 @@
 {
-  "name": "helm-protocol-codegen",
+  "name": "subvisor-protocol-codegen",
   "private": true,
   "description": "Generates Kotlin and TypeScript types from protocol/schemas",
   "scripts": {

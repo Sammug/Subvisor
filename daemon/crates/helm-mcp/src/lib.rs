@@ -1,3 +1,0 @@
-//! MCP gateway: Helm is the only MCP server agents see (rmcp).
-//!
-//! Placeholder — see PLAN.md §3.3.

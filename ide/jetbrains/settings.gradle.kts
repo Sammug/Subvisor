@@ -1,1 +1,1 @@
-rootProject.name = "helm-jetbrains"
+rootProject.name = "subvisor-jetbrains"

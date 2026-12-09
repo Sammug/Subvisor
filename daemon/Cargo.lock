@@ -710,147 +710,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "helm"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "futures-util",
- "getrandom 0.4.3",
- "helm-adapters",
- "helm-client",
- "helm-core",
- "helm-protocol",
- "helm-server",
- "helm-store",
- "hex",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "helm-adapters"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "dirs",
- "helm-protocol",
- "nix",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "helm-client"
-version = "0.2.0"
-dependencies = [
- "dirs",
- "futures-util",
- "helm-protocol",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite 0.30.0",
-]
-
-[[package]]
-name = "helm-core"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "dirs",
- "helm-adapters",
- "helm-protocol",
- "helm-store",
- "helm-worktree",
- "nix",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
-name = "helm-mcp"
-version = "0.2.0"
-
-[[package]]
-name = "helm-policy"
-version = "0.2.0"
-
-[[package]]
-name = "helm-protocol"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "chrono",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "helm-server"
-version = "0.2.0"
-dependencies = [
- "axum",
- "futures-util",
- "helm-adapters",
- "helm-core",
- "helm-protocol",
- "helm-store",
- "serde",
- "serde_json",
- "subtle",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "helm-store"
-version = "0.2.0"
-dependencies = [
- "chrono",
- "helm-protocol",
- "serde_json",
- "sqlx",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "helm-worktree"
-version = "0.2.0"
-dependencies = [
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1934,6 +1793,147 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "subvisor"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "serde_json",
+ "subvisor-adapters",
+ "subvisor-client",
+ "subvisor-core",
+ "subvisor-protocol",
+ "subvisor-server",
+ "subvisor-store",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "subvisor-adapters"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs",
+ "nix",
+ "serde",
+ "serde_json",
+ "subvisor-protocol",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "subvisor-client"
+version = "0.2.0"
+dependencies = [
+ "dirs",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "subvisor-protocol",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
+name = "subvisor-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dirs",
+ "nix",
+ "regex",
+ "serde",
+ "serde_json",
+ "subvisor-adapters",
+ "subvisor-protocol",
+ "subvisor-store",
+ "subvisor-worktree",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "subvisor-mcp"
+version = "0.2.0"
+
+[[package]]
+name = "subvisor-policy"
+version = "0.2.0"
+
+[[package]]
+name = "subvisor-protocol"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "subvisor-server"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "subtle",
+ "subvisor-adapters",
+ "subvisor-core",
+ "subvisor-protocol",
+ "subvisor-store",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "subvisor-store"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "sqlx",
+ "subvisor-protocol",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "subvisor-worktree"
+version = "0.2.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "syn"

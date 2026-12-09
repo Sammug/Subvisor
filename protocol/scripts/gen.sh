@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerates Kotlin and TypeScript types from protocol/schemas/helm-protocol.schema.json.
+# Regenerates Kotlin and TypeScript types from protocol/schemas/subvisor-protocol.schema.json.
 #
 # One type per Rust type: export-schema writes ONE bundled schema in which every
 # Rust type is a `$defs` entry and nested types are `$ref`s. Each entry is passed
@@ -17,11 +17,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-HEADER='// GENERATED — do not edit. Source: daemon/crates/helm-protocol'
+HEADER='// GENERATED — do not edit. Source: daemon/crates/subvisor-protocol'
 QT=./node_modules/.bin/quicktype
-BUNDLE=schemas/helm-protocol.schema.json
-KT=generated/kotlin/HelmProtocol.kt
-TS=generated/ts/helm-protocol.ts
+BUNDLE=schemas/subvisor-protocol.schema.json
+KT=generated/kotlin/SubvisorProtocol.kt
+TS=generated/ts/subvisor-protocol.ts
 
 # Type names, sorted (locale-independent) so output is deterministic.
 NAMES=()
@@ -52,7 +52,7 @@ check_names() {
   fi
 }
 
-"$QT" --src-lang schema --lang kotlin --framework kotlinx --package dev.helm.protocol \
+"$QT" --src-lang schema --lang kotlin --framework kotlinx --package dev.subvisor.protocol \
   --acronym-style original -o "$KT" "${SRCS[@]}"
 # RPCRequest -> RpcRequest (and rPCRequest -> rpcRequest in the usage comment).
 perl -pi -e 's/\bRPC(?=[A-Z][a-z])/Rpc/g; s/\brPC(?=[A-Z][a-z])/rpc/g' "$KT"

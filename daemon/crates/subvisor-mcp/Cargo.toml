@@ -1,0 +1,13 @@
+[package]
+name = "subvisor-mcp"
+description = "MCP gateway: Subvisor is the only MCP server agents see (rmcp)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

@@ -1,74 +1,74 @@
 <idea-plugin>
-    <id>dev.helm.jetbrains</id>
-    <name>Helm</name>
-    <vendor>Helm</vendor>
+    <id>dev.subvisor.jetbrains</id>
+    <name>Subvisor</name>
+    <vendor>Subvisor</vendor>
     <description><![CDATA[
-    Run and supervise Claude Code agents from the IDE through the local Helm daemon (<code>helm serve</code>):
+    Run and supervise Claude Code agents from the IDE through the local Subvisor daemon (<code>subvisor serve</code>):
     dispatch tasks, follow their output, answer tool approvals and talk to running agents.
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
     <!-- Without Git the branch is just omitted from dispatch context. -->
-    <depends optional="true" config-file="helm-git.xml">Git4Idea</depends>
+    <depends optional="true" config-file="subvisor-git.xml">Git4Idea</depends>
 
-    <resource-bundle>messages.HelmBundle</resource-bundle>
+    <resource-bundle>messages.SubvisorBundle</resource-bundle>
 
     <extensionPoints>
-        <!-- Implemented in helm-git.xml (dispatch.GitBranch) when Git4Idea is enabled. -->
-        <extensionPoint qualifiedName="dev.helm.jetbrains.gitInfo" interface="dev.helm.jetbrains.dispatch.HelmGitInfo" dynamic="true"/>
+        <!-- Implemented in subvisor-git.xml (dispatch.GitBranch) when Git4Idea is enabled. -->
+        <extensionPoint qualifiedName="dev.subvisor.jetbrains.gitInfo" interface="dev.subvisor.jetbrains.dispatch.SubvisorGitInfo" dynamic="true"/>
     </extensionPoints>
 
     <extensions defaultExtensionNs="com.intellij">
-        <notificationGroup id="Helm" displayType="BALLOON" bundle="messages.HelmBundle" key="notification.group"/>
-        <notificationGroup id="Helm approvals" displayType="STICKY_BALLOON" bundle="messages.HelmBundle" key="notification.group.approvals"/>
-        <statusBarWidgetFactory id="dev.helm.jetbrains.status" implementation="dev.helm.jetbrains.ui.HelmStatusBarWidgetFactory"/>
-        <applicationConfigurable parentId="tools" instance="dev.helm.jetbrains.settings.HelmConfigurable"
-                                 id="dev.helm.jetbrains.settings" bundle="messages.HelmBundle" key="settings.display"/>
-        <postStartupActivity implementation="dev.helm.jetbrains.daemon.HelmStartupActivity"/>
-        <postStartupActivity implementation="dev.helm.jetbrains.approvals.HelmApprovalsStartup"/>
-        <!-- Agents' worktrees (<repo>/.helm/worktrees) are copies of the repository: not indexed. -->
-        <directoryIndexExcludePolicy implementation="dev.helm.jetbrains.worktrees.HelmWorktreesExcludePolicy"/>
-        <fileEditorProvider implementation="dev.helm.jetbrains.board.BoardEditorProvider"/>
-        <toolWindow id="Helm" anchor="bottom" icon="AllIcons.Toolwindows.ToolWindowMessages" doNotActivateOnStart="true"
-                    factoryClass="dev.helm.jetbrains.toolwindow.HelmToolWindowFactory"/>
+        <notificationGroup id="Subvisor" displayType="BALLOON" bundle="messages.SubvisorBundle" key="notification.group"/>
+        <notificationGroup id="Subvisor approvals" displayType="STICKY_BALLOON" bundle="messages.SubvisorBundle" key="notification.group.approvals"/>
+        <statusBarWidgetFactory id="dev.subvisor.jetbrains.status" implementation="dev.subvisor.jetbrains.ui.SubvisorStatusBarWidgetFactory"/>
+        <applicationConfigurable parentId="tools" instance="dev.subvisor.jetbrains.settings.SubvisorConfigurable"
+                                 id="dev.subvisor.jetbrains.settings" bundle="messages.SubvisorBundle" key="settings.display"/>
+        <postStartupActivity implementation="dev.subvisor.jetbrains.daemon.SubvisorStartupActivity"/>
+        <postStartupActivity implementation="dev.subvisor.jetbrains.approvals.SubvisorApprovalsStartup"/>
+        <!-- Agents' worktrees (<repo>/.subvisor/worktrees) are copies of the repository: not indexed. -->
+        <directoryIndexExcludePolicy implementation="dev.subvisor.jetbrains.worktrees.SubvisorWorktreesExcludePolicy"/>
+        <fileEditorProvider implementation="dev.subvisor.jetbrains.board.BoardEditorProvider"/>
+        <toolWindow id="Subvisor" anchor="bottom" icon="AllIcons.Toolwindows.ToolWindowMessages" doNotActivateOnStart="true"
+                    factoryClass="dev.subvisor.jetbrains.toolwindow.SubvisorToolWindowFactory"/>
     </extensions>
 
     <projectListeners>
-        <listener class="dev.helm.jetbrains.toolwindow.HelmToolWindowShownListener"
+        <listener class="dev.subvisor.jetbrains.toolwindow.SubvisorToolWindowShownListener"
                   topic="com.intellij.openapi.wm.ex.ToolWindowManagerListener"/>
     </projectListeners>
 
     <applicationListeners>
-        <listener class="dev.helm.jetbrains.approvals.ApprovalProjectListener"
+        <listener class="dev.subvisor.jetbrains.approvals.ApprovalProjectListener"
                   topic="com.intellij.openapi.project.ProjectManagerListener"/>
     </applicationListeners>
 
     <actions>
-        <group id="Helm.Menu" popup="true">
-            <action id="Helm.Start" class="dev.helm.jetbrains.ui.StartHelmAction"/>
-            <action id="Helm.Stop" class="dev.helm.jetbrains.ui.StopHelmAction"/>
-            <action id="Helm.Open" class="dev.helm.jetbrains.ui.OpenHelmAction"/>
+        <group id="Subvisor.Menu" popup="true">
+            <action id="Subvisor.Start" class="dev.subvisor.jetbrains.ui.StartSubvisorAction"/>
+            <action id="Subvisor.Stop" class="dev.subvisor.jetbrains.ui.StopSubvisorAction"/>
+            <action id="Subvisor.Open" class="dev.subvisor.jetbrains.ui.OpenSubvisorAction"/>
             <separator/>
-            <action id="Helm.ConnectTerminal" class="dev.helm.jetbrains.ui.ConnectTerminalSessionsAction"/>
-            <action id="Helm.DisconnectTerminal" class="dev.helm.jetbrains.ui.DisconnectTerminalSessionsAction"/>
+            <action id="Subvisor.ConnectTerminal" class="dev.subvisor.jetbrains.ui.ConnectTerminalSessionsAction"/>
+            <action id="Subvisor.DisconnectTerminal" class="dev.subvisor.jetbrains.ui.DisconnectTerminalSessionsAction"/>
             <add-to-group group-id="ToolsMenu" anchor="last"/>
         </group>
-        <action id="Helm.SendToHelm" class="dev.helm.jetbrains.dispatch.SendToHelmAction" icon="AllIcons.Actions.Execute">
+        <action id="Subvisor.SendToSubvisor" class="dev.subvisor.jetbrains.dispatch.SendToSubvisorAction" icon="AllIcons.Actions.Execute">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
             <add-to-group group-id="ProblemsView.ToolWindow.TreePopup" anchor="last"/>
         </action>
         <!-- The agent tree's toolbar and context menu. -->
-        <group id="Helm.AgentTree">
-            <action id="Helm.Pause" class="dev.helm.jetbrains.toolwindow.PauseAgentAction" icon="AllIcons.Actions.Pause"/>
-            <action id="Helm.Resume" class="dev.helm.jetbrains.toolwindow.ResumeAgentAction" icon="AllIcons.Actions.Resume"/>
-            <action id="Helm.StopAgent" class="dev.helm.jetbrains.toolwindow.StopAgentAction" icon="AllIcons.Actions.Suspend"/>
-            <action id="Helm.ViewResult" class="dev.helm.jetbrains.toolwindow.ViewResultAction" icon="AllIcons.Actions.Preview"/>
+        <group id="Subvisor.AgentTree">
+            <action id="Subvisor.Pause" class="dev.subvisor.jetbrains.toolwindow.PauseAgentAction" icon="AllIcons.Actions.Pause"/>
+            <action id="Subvisor.Resume" class="dev.subvisor.jetbrains.toolwindow.ResumeAgentAction" icon="AllIcons.Actions.Resume"/>
+            <action id="Subvisor.StopAgent" class="dev.subvisor.jetbrains.toolwindow.StopAgentAction" icon="AllIcons.Actions.Suspend"/>
+            <action id="Subvisor.ViewResult" class="dev.subvisor.jetbrains.toolwindow.ViewResultAction" icon="AllIcons.Actions.Preview"/>
             <separator/>
-            <action id="Helm.PauseAll" class="dev.helm.jetbrains.toolwindow.PauseAllAction" icon="AllIcons.Actions.Pause"/>
-            <action id="Helm.ResumeAll" class="dev.helm.jetbrains.toolwindow.ResumeAllAction" icon="AllIcons.Actions.Execute"/>
+            <action id="Subvisor.PauseAll" class="dev.subvisor.jetbrains.toolwindow.PauseAllAction" icon="AllIcons.Actions.Pause"/>
+            <action id="Subvisor.ResumeAll" class="dev.subvisor.jetbrains.toolwindow.ResumeAllAction" icon="AllIcons.Actions.Execute"/>
             <separator/>
-            <action id="Helm.OpenBoard" class="dev.helm.jetbrains.toolwindow.OpenBoardAction" icon="AllIcons.Actions.GroupByModule"/>
+            <action id="Subvisor.OpenBoard" class="dev.subvisor.jetbrains.toolwindow.OpenBoardAction" icon="AllIcons.Actions.GroupByModule"/>
         </group>
     </actions>
 </idea-plugin>

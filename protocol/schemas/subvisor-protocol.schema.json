@@ -1,0 +1,1366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SubvisorProtocol",
+  "description": "Subvisor wire protocol. Every type is a `$defs` entry; generate code from `#/$defs/<Name>`.",
+  "$defs": {
+    "AgentIdParams": {
+      "description": "Params for `agent.stop`, `agent.endSession` and `agent.finish`.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId"
+      ]
+    },
+    "AgentKind": {
+      "description": "Whether an agent is a top-level Claude Code session or one of its subagents.",
+      "type": "string",
+      "enum": [
+        "session",
+        "subagent"
+      ]
+    },
+    "AgentOrigin": {
+      "description": "Who owns the Claude Code process: Subvisor spawned it, or the user runs it in a terminal.",
+      "type": "string",
+      "enum": [
+        "subvisor",
+        "terminal"
+      ]
+    },
+    "AgentResult": {
+      "description": "Result of `agent.result`. `status` is `completed`, `stopped` or `failed`.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "transcriptPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "text",
+        "status"
+      ]
+    },
+    "AgentState": {
+      "description": "Agent lifecycle state (PLAN.md §3.2).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "created",
+            "running",
+            "awaitingApproval",
+            "paused",
+            "completed",
+            "failed",
+            "killed"
+          ]
+        },
+        {
+          "description": "Waiting for the next user message (conversation turn finished).",
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "description": "The session was closed (terminal session exited or was taken over).",
+          "type": "string",
+          "const": "ended"
+        }
+      ]
+    },
+    "AgentStateResult": {
+      "description": "Result of `agent.stop`, `agent.endSession` and `agent.finish`.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/AgentState"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "AgentSummary": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "background": {
+          "type": "boolean",
+          "default": false
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currentTool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "hasPid": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/AgentKind",
+          "default": "session"
+        },
+        "lastActivity": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/AgentOrigin"
+        },
+        "parentAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pauseDeadline": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pausing": {
+          "type": "boolean",
+          "default": false
+        },
+        "pendingApprovals": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "queuedMessages": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "repoRoot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resultAvailable": {
+          "type": "boolean",
+          "default": false
+        },
+        "runningSubagents": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/AgentState"
+        },
+        "subagentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "toolCalls": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worktreePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "origin",
+        "state",
+        "title",
+        "cwd",
+        "hasPid",
+        "pendingApprovals",
+        "queuedMessages",
+        "lastActivity"
+      ]
+    },
+    "AgentsListResult": {
+      "type": "object",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentSummary"
+          }
+        },
+        "lastSeq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "agents",
+        "lastSeq"
+      ]
+    },
+    "Approval": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "approvalId": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/AgentOrigin"
+        },
+        "requestedAt": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        },
+        "toolInput": true,
+        "toolName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approvalId",
+        "agentId",
+        "toolName",
+        "toolInput",
+        "origin",
+        "requestedAt"
+      ]
+    },
+    "ApprovalDecision": {
+      "description": "`None` means no decision was returned to Claude Code.",
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "none"
+      ]
+    },
+    "ApprovalRequestedPayload": {
+      "description": "Carries exactly the fields of `Approval` (what `approvals.list`\nreturns), so a client builds the same card from either. Unlike the listed\napproval, `toolInput` is redacted here.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "approvalId": {
+          "type": "string"
+        },
+        "filePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/AgentOrigin"
+        },
+        "requestedAt": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        },
+        "toolInput": true,
+        "toolName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approvalId",
+        "agentId",
+        "toolName",
+        "toolInput",
+        "origin",
+        "requestedAt"
+      ]
+    },
+    "ApprovalResolvedPayload": {
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "by": {
+          "$ref": "#/$defs/ApprovalResolver"
+        },
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approvalId",
+        "decision",
+        "by"
+      ]
+    },
+    "ApprovalResolver": {
+      "type": "string",
+      "enum": [
+        "client",
+        "answeredInTerminal",
+        "timedOut",
+        "agentStopped",
+        "hookDisconnected"
+      ]
+    },
+    "ApprovalRespondParams": {
+      "description": "`decision` must be `allow` or `deny`; `none` is rejected with `INVALID_PARAMS`.\nThe result is the empty object `{}`.",
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/$defs/ApprovalDecision"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "approvalId",
+        "decision"
+      ]
+    },
+    "ApprovalsListResult": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Approval"
+          }
+        }
+      },
+      "required": [
+        "approvals"
+      ]
+    },
+    "DaemonInfo": {
+      "description": "Contents of the discovery file `~/.subvisor/daemon.json` (mode 0600).",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "token": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "port",
+        "token",
+        "pid",
+        "version"
+      ]
+    },
+    "Diagnostic": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "severity",
+        "line",
+        "message"
+      ]
+    },
+    "DispatchContext": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "diagnostics": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          }
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Selection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      }
+    },
+    "DispatchParams": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DispatchContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "finishAfterFirstResult": {
+          "type": "boolean",
+          "default": false
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "default": "claude-code"
+        },
+        "resumeSessionId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "worktree": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "prompt",
+        "cwd"
+      ]
+    },
+    "DispatchResult": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "taskId",
+        "agentId"
+      ]
+    },
+    "ErrorPayload": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ]
+    },
+    "Event": {
+      "description": "Normalized agent event (`subvisor.event.v1`). Every agent action is one of these,\nappended to the event log.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EventKind"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {
+          "default": null
+        },
+        "provider": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "taskId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ts": {
+          "description": "RFC 3339 UTC timestamp, e.g. `2026-01-01T00:00:00Z`.",
+          "type": "string"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "v": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "v",
+        "seq",
+        "ts",
+        "agentId",
+        "provider",
+        "kind"
+      ]
+    },
+    "EventKind": {
+      "type": "string",
+      "enum": [
+        "session.started",
+        "message.delta",
+        "reasoning.delta",
+        "tool_call.requested",
+        "tool_call.approved",
+        "tool_call.denied",
+        "tool_call.completed",
+        "file_edit.proposed",
+        "usage",
+        "state",
+        "error",
+        "approval.requested",
+        "approval.resolved",
+        "message.user",
+        "message.injected",
+        "turn.completed",
+        "session.ended",
+        "subagent.started",
+        "subagent.result",
+        "pause.requested",
+        "pause.released"
+      ]
+    },
+    "HelloParams": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "boolean",
+          "default": false
+        },
+        "client": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "client",
+        "protocol"
+      ]
+    },
+    "HelloResult": {
+      "type": "object",
+      "properties": {
+        "daemonVersion": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "daemonVersion",
+        "protocol"
+      ]
+    },
+    "HookReportParams": {
+      "type": "object",
+      "properties": {
+        "claudePid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "event": {
+          "type": "string"
+        },
+        "hooksTemplate": {
+          "description": "The version of the hooks template that ran the hook (`subvisor hook\n<Event> --template <n>`; see `HOOKS_TEMPLATE_VERSION`). Absent for a\nsession that loaded an M1-era template: the daemon then handles its\nhooks as M1 did (no subagents, no holds).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "payload": true,
+        "subvisorAgentId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "event",
+        "payload"
+      ]
+    },
+    "HookReportResult": {
+      "type": "object",
+      "properties": {
+        "hold": {
+          "description": "Set when the hook must wait: the client calls `hook.wait` with this hold id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": true
+      }
+    },
+    "HookWaitParams": {
+      "type": "object",
+      "properties": {
+        "holdId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "holdId"
+      ]
+    },
+    "InjectDelivery": {
+      "type": "string",
+      "enum": [
+        "now",
+        "queued"
+      ]
+    },
+    "InjectParams": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId",
+        "text"
+      ]
+    },
+    "InjectResult": {
+      "type": "object",
+      "properties": {
+        "delivered": {
+          "$ref": "#/$defs/InjectDelivery"
+        }
+      },
+      "required": [
+        "delivered"
+      ]
+    },
+    "KillParams": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId"
+      ]
+    },
+    "KillResult": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/AgentState"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "MessagePayload": {
+      "description": "Payload for `message.user` and `message.injected`.",
+      "type": "object",
+      "properties": {
+        "handback": {
+          "description": "The subagent agent id, when this turn hands a subagent's result back to the parent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "PauseReleasedPayload": {
+      "description": "`reason` is `resumed`, `stopped`, `ceiling` or `ended`.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "PauseRequestedPayload": {
+      "type": "object",
+      "properties": {
+        "deadline": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deadline"
+      ]
+    },
+    "Risk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "RpcError": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "data": true,
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "RpcNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ]
+    },
+    "RpcRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "JSON-RPC id: a number or a string (any JSON value in the schema for codegen)."
+        },
+        "jsonrpc": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": {
+          "default": null
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method"
+      ]
+    },
+    "RpcResponse": {
+      "description": "Response envelope. `id` is always emitted (`null` when the request id is unknown).",
+      "type": "object",
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "description": "JSON-RPC id: a number, a string, or null (any JSON value in the schema for codegen)."
+        },
+        "jsonrpc": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "jsonrpc"
+      ]
+    },
+    "Selection": {
+      "type": "object",
+      "properties": {
+        "endLine": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startLine": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "startLine",
+        "endLine",
+        "text"
+      ]
+    },
+    "SessionEndedPayload": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "takenOverBy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "SessionStartedPayload": {
+      "type": "object",
+      "properties": {
+        "cliVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/AgentOrigin",
+          "default": "subvisor"
+        },
+        "pid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "transcriptPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "cwd",
+        "tools"
+      ]
+    },
+    "Settings": {
+      "description": "Params and result of `settings.set`; result of `settings.get` (which takes `{}`).",
+      "type": "object",
+      "properties": {
+        "approvalsAvailable": {
+          "description": "Read-only: `true` when the hooks plugin is available, so Subvisor-run agents can ask\nfor approvals. Ignored by `settings.set`.",
+          "type": "boolean",
+          "default": false
+        },
+        "terminalApprovalTimeoutSecs": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "terminalApprovalTimeoutSecs"
+      ]
+    },
+    "StatePayload": {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/AgentState"
+        }
+      },
+      "required": [
+        "state"
+      ]
+    },
+    "SubagentResultPayload": {
+      "description": "`status` is `completed`, `stopped` or `failed`.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "status"
+      ]
+    },
+    "SubagentStartedPayload": {
+      "type": "object",
+      "properties": {
+        "background": {
+          "type": "boolean"
+        },
+        "claudeAgentId": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentAgentId": {
+          "type": "string"
+        },
+        "sessionAgentId": {
+          "type": "string"
+        },
+        "subagentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toolUseId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcriptPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "parentAgentId",
+        "sessionAgentId",
+        "claudeAgentId",
+        "description",
+        "background"
+      ]
+    },
+    "SubscribeParams": {
+      "description": "Result of `events.subscribe` is the empty object `{}`.",
+      "type": "object",
+      "properties": {
+        "afterSeq": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "agentId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
+    "TakeOverParams": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "agentId"
+      ]
+    },
+    "TakeOverResult": {
+      "type": "object",
+      "properties": {
+        "newAgentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "newAgentId"
+      ]
+    },
+    "TextDeltaPayload": {
+      "description": "Payload for `message.delta` and `reasoning.delta`.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    },
+    "ToolCallPayload": {
+      "type": "object",
+      "properties": {
+        "args": true,
+        "callId": {
+          "type": "string"
+        },
+        "risk": {
+          "$ref": "#/$defs/Risk"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "callId",
+        "tool",
+        "args",
+        "risk"
+      ]
+    },
+    "ToolResultPayload": {
+      "description": "`output` is truncated to 2048 chars plus `\"…\"` by the producer.",
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "output": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "callId",
+        "tool",
+        "ok",
+        "output"
+      ]
+    },
+    "TurnCompletedPayload": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "subtype": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "subtype"
+      ]
+    },
+    "UnconnectedSession": {
+      "description": "A Claude Code process running in a terminal that Subvisor has no hook connection to.",
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "startedAt": {
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pid",
+        "cwd",
+        "startedAt"
+      ]
+    },
+    "UnconnectedSessionsResult": {
+      "description": "Result of `sessions.unconnected` (which takes no params).",
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UnconnectedSession"
+          }
+        }
+      },
+      "required": [
+        "sessions"
+      ]
+    },
+    "Usage": {
+      "description": "Token and cost accounting attached to an event.",
+      "type": "object",
+      "properties": {
+        "cacheTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "outTok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "usd": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "required": [
+        "inTok",
+        "outTok",
+        "cacheTok",
+        "usd"
+      ]
+    },
+    "WorktreeRemoveParams": {
+      "description": "Result is the empty object `{}`.",
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "agentId"
+      ]
+    }
+  }
+}
