@@ -1,113 +1,313 @@
-# Helm
+# Subvisor
 
-Local control plane for running, steering and governing AI agents — cloud APIs (Anthropic, OpenAI, Gemini) and CLI coding agents (Claude Code, Gemini CLI, Codex CLI) — with JetBrains/Android Studio and VS Code as the context and approval surface.
+**See, pause and stop every Claude Code agent and subagent from your JetBrains IDE.**
 
-**Status:** M0 complete — manual smoke test passed on 2026-11-27 with Claude Code 2.1.332. See [PLAN.md](PLAN.md).
+When Claude Code fans out work to subagents, the terminal shows a wall of interleaved output and gives you one choice: let everything run, or kill the whole session. Subvisor runs a small daemon on your machine that follows your Claude Code sessions and every subagent they start, and shows them in Android Studio, IntelliJ IDEA and the other JetBrains IDEs. There you can watch each one, hold it, stop it, answer its permission requests and read what it found.
 
-## Layout
+> **Status: early, renaming in progress.** The project was called *Helm*. Until the rename lands in the code, the commands are `helmd` and `helm` instead of `subvisor`, the data folder is `~/.helm`, environment variables start with `HELM_`, and the IDE shows "Helm". Everything else below applies as written.
 
-| Path | What | State |
+---
+
+## What it does
+
+**For each subagent**, under the session that started it, Subvisor shows:
+- its task and type
+- the model it runs on
+- its state: running, paused, waiting for approval, done, failed or stopped
+- the tool it is using now and how many tool calls it has made
+
+**Pause and resume.** You can hold one subagent at its next tool call. The session and the other subagents carry on. **Pause All** holds a session together with its subagents. A pause is released automatically after about an hour.
+
+**Stop.** Stop is soft. The agent stops at its next tool call and replies with what it has so far, so the work isn't lost. Stopping a session stops every subagent in it.
+
+**Results.** When a subagent finishes, you can read its final reply as formatted Markdown, copy it, or open it in an editor tab.
+
+**The board.** *Open as Board* opens an editor tab with one card per agent, grouped by session. It's useful when five or more agents are running at once.
+
+**Approvals in the IDE.** Claude Code's permission prompts appear in the IDE as cards and balloons with Approve and Deny. In a terminal session, the normal terminal prompt still appears if you don't answer in the IDE within 30 seconds (you can change this). Whichever answer comes first wins.
+
+**Send to Subvisor…** Right-click a file, a selection or a problem in the editor to start a new agent with that context: the file, the selected lines, errors and warnings, and the git branch. You can run it in its own git worktree, so it doesn't touch your working copy.
+
+**Terminal sessions too.** Claude Code sessions you start yourself in any terminal are followed once you connect them. Sessions that aren't reporting to Subvisor are listed as "Not connected", so nothing runs unseen.
+
+**Talk to a running agent.** Send it a message, end its session, or **Take over**: end a terminal session and continue the same conversation inside the IDE.
+
+### Why not just the terminal?
+
+| | Claude Code alone | With Subvisor |
 |---|---|---|
-| `daemon/` | Rust cargo workspace: `helmd` daemon, `helm` CLI, `helm-*` crates | Daemon, CLI and Claude Code adapter implemented (M0) |
-| `protocol/` | Generated JSON Schemas + golden fixtures | Generated from `helm-protocol` |
-| `ide/jetbrains/` | Kotlin plugin for Android Studio / IntelliJ ([README](ide/jetbrains/README.md)) | Implemented (M1b) |
-| `ide/vscode/` | TS extension (Phase 4) | Not started |
-| `web/` | React Command Center (Phase 3) | Not started |
-| `skills/` | Sample Skill + SOP packages | Not started |
-| `docs/adr/` | Architecture decision records | ADR-0001 (protocol and transport), ADR-0002 (adapter trait and Claude Code) |
+| See what each subagent is doing | Mixed into one output stream | One row or card per subagent, live |
+| Stop one subagent | Not possible; Ctrl-C interrupts everything | Stop just that one; it reports what it has |
+| Pause | Not possible | Hold any subagent, or a whole session |
+| Read one subagent's result | Scroll back and hunt | Open its result directly |
+| Approve tool calls | In the terminal that asked | In the IDE, for every session in one place |
 
-## Quick start (daemon)
+---
 
-Requires Rust (toolchain pinned in `daemon/rust-toolchain.toml`).
+## How it works
 
-```sh
-cd daemon
-cargo test --workspace                                  # includes schema drift check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p helm -- --help
-cargo run -p helm-protocol --bin export-schema          # after changing protocol types
+```
+ Android Studio / IntelliJ / other JetBrains IDE
+        │  Subvisor plugin (tool window, board, approvals)
+        │  WebSocket, 127.0.0.1 only, token-protected
+        ▼
+ subvisor daemon ──────────── SQLite event log (~/.subvisor)
+        ▲            ▲
+        │ hooks      │ starts and follows
+        │            │
+ Claude Code      Claude Code agents
+ in your terminal started from the IDE
 ```
 
-VS Code tasks (`daemon: run|test|lint`, `protocol: export schema`) and LLDB launch configs are in `.vscode/`.
+- Subvisor installs a small **Claude Code plugin made only of hooks**. Claude Code calls it at each step: a session starts, a tool is about to run, a subagent starts or stops, a permission is needed. The hook reports the step to the daemon, and the daemon can answer it. Pausing is the daemon holding a subagent's next tool call. Stopping is the daemon refusing that call with an instruction to wrap up.
+- Hooks **fail open**: if the daemon isn't running, Claude Code carries on exactly as if Subvisor weren't installed.
+- Subvisor uses **your existing Claude Code login**. It needs no API key and never asks for one. Each agent is an ordinary `claude` process under your account.
 
-## Colleague setup
+---
 
-1. Install the binaries `helmd` and `helm` (for now, download the `helm-<target>` artifact from the latest CI run on `main`), make them executable with `chmod +x helmd helm` (CI artifacts lose the exec bit), and put them on your `PATH`.
-2. Be signed in to Claude Code: `claude` must work in a terminal. No API key is needed; Helm uses your existing Claude Code login.
-3. Start the daemon: `helmd`
-4. In another terminal: `helm run "Summarize README.md in one sentence"`, then `helm tail <id>` to replay or follow an agent and `helm kill <id>` to stop it.
+## Requirements
 
-### Android Studio
+- **Claude Code** installed and signed in: `claude` must work in a terminal. Tested with Claude Code 2.1.337.
+- **A JetBrains IDE on build 2025.1 to 2025.3 (251–253).**
+  - Tested on Android Studio (build 253) and IntelliJ IDEA Community 2025.1.
+  - The plugin uses only the base IntelliJ Platform, so it should also work in PyCharm, WebStorm, GoLand, PhpStorm, RubyMine, CLion, Rider and RustRover on the same builds. These haven't been tested yet.
+- **macOS or Linux.**
+  - Windows is experimental: start the daemon with `--claude-bin <path to claude.exe>`.
+  - The IDE's Start/Stop buttons don't work on Windows.
+- **To build from source** (there are no prebuilt downloads yet):
+  - the Rust toolchain; `rustup` picks up the pinned version, 1.96, automatically.
+  - JDK 21. Android Studio already includes one, see below.
 
-Build the plugin (`cd ide/jetbrains && ./gradlew build`, JDK 21), then Settings | Plugins | Install Plugin from Disk... and pick `build/distributions/helm-jetbrains-*.zip` (supports IntelliJ-platform builds 251-253, including Android Studio). Start Helm from the status bar, then use **Connect Terminal Sessions…** to include your terminal Claude Code sessions. Details and limitations: [ide/jetbrains/README.md](ide/jetbrains/README.md).
+---
 
-Notes:
+## Install
 
-- Binaries are not codesigned or notarized yet. macOS may quarantine downloaded binaries: `xattr -d com.apple.quarantine helmd helm`.
-- Approvals: Helm-run agents run Claude Code with `--permission-prompts none` and send each permission request to Helm. While an approvals-capable client (the IDE) is connected, or for an agent the IDE dispatched, the request waits for an answer there. `helm run` with no IDE connected keeps the M0 behaviour: the request gets no answer and Claude Code denies it at once.
-- Shutdown: `helmd` handles Ctrl-C, SIGTERM and SIGHUP (closing its terminal) the same way: it kills running agents, records them as `killed`, and removes `~/.helm/daemon.json`. If it dies uncleanly (for example SIGKILL), the next start marks any agent left unfinished as `failed` with reason "daemon restarted" so `helm tail` terminates.
-
-## Terminal sessions
-
-Helm can also follow and govern Claude Code sessions you start yourself in a terminal. `helm hooks install` registers a small Claude Code plugin (through `claude plugin marketplace add` and `claude plugin install`; Helm never edits Claude settings files) whose hooks call `helm hook`.
+### 1. Build and install the daemon
 
 ```sh
-helm hooks install     # register the plugin
-helm hooks status      # installed, helm path valid, blocked by managed policy? (--json for tools)
-helm hooks uninstall   # remove it
+git clone https://github.com/Sammug/Subvisor.git
+cd Subvisor/daemon
+cargo build --release
 ```
 
-- Restart running Claude Code sessions after installing; only new sessions load the plugin.
-- Claude Code asks you to trust a folder the first time. Accept that prompt, or hooks never fire there.
-- With Claude Code's `auto` permission mode, fewer actions need approval, so fewer reach Helm.
-- Approvals go to the IDE first. If nobody answers within 30 s, the normal terminal prompt appears. Answering in the terminal closes the IDE card.
-- Stop is a soft stop: it takes effect at the next tool call. End session ends the terminal session. Take over ends it and resumes the conversation as a Helm-run agent.
-- If the daemon is down, hooks fail open: Claude Code carries on as if Helm were not installed.
-- `blockedByPolicy` in `helm hooks status` reports managed settings (`disableAllHooks`, `allowManagedHooksOnly`, `strictPluginOnlyCustomization`) that stop plugin hooks.
+On macOS 27, if the build fails with "mis-aligned LINKEDIT string pool", run `CARGO_PROFILE_RELEASE_STRIP=none cargo build --release` instead.
 
-## Subagents
+Copy the binary to a folder on your `PATH`, for example:
 
-Claude Code subagents show up in Helm as agents of their own, under the session that started them (needs the hooks plugin for terminal sessions; Helm-run agents have it already). For each one you see its state, type, model, tool-call count and what it is doing now; for a background subagent, the session shows `waiting on {n} subagents` while they run.
+```sh
+cp target/release/subvisor ~/.local/bin/
+```
 
-- **Pause / Resume:** holds one subagent at its next tool call; the session and the other subagents carry on. Pause on a session pauses it and all its subagents. A pause lasts at most about an hour, then Helm resumes the agent itself.
-- **Stop:** a soft stop at the subagent's next tool call; it replies with what it has so far. Stop on a session stops everything in it.
-- **Result:** when a subagent finishes, its final reply is available to read and copy.
-- **Not connected:** Claude Code sessions running in a terminal without the hooks are listed separately (`sessions.unconnected`); restart them to include them.
-- **Android Studio / IntelliJ:** the plugin shows the tree, Pause/Resume/Stop, a result view and an *Open as Board* tab. After upgrading from M1, restart the daemon and your running Claude sessions; see the plugin [README](ide/jetbrains/README.md#upgrading-from-m1) for the upgrade steps and the manual smoke test.
+The binaries aren't code-signed yet. If macOS blocks one you downloaded or copied from elsewhere, run:
 
-Details for client authors (holds, ceiling, stale rule): [docs/protocol-notes.md](docs/protocol-notes.md#subagents).
+```sh
+xattr -d com.apple.quarantine ~/.local/bin/subvisor
+```
 
-## RPC methods
+### 2. Build the IDE plugin
 
-JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`). Error codes per method, event ordering and approval labels for client authors: [docs/protocol-notes.md](docs/protocol-notes.md).
+```sh
+cd ../ide/jetbrains
+# No JDK 21 installed? Use Android Studio's:
+export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
+./gradlew buildPlugin
+```
 
-| Method | Purpose |
+The plugin zip is written to `ide/jetbrains/build/distributions/`.
+
+### 3. Install the plugin in Android Studio
+
+1. Open **Settings** (**Android Studio → Settings…** on macOS, **File → Settings…** on Linux).
+2. Go to **Plugins**, click the **⚙** gear icon, and choose **Install Plugin from Disk…**.
+3. Pick the zip from step 2 and restart Android Studio.
+4. Click **Subvisor: Stopped** in the status bar and choose **Start Subvisor**. It changes to **Subvisor: Running**.
+5. Open the **Subvisor** tool window from the bottom tool-window bar.
+
+If the IDE can't find the binary, set its path in **Settings → Tools → Subvisor → Path to subvisor**. That's needed when you launch Android Studio from the Dock, because it doesn't see the `PATH` your shell sets.
+
+### 4. Install in IntelliJ IDEA, PyCharm, WebStorm and other JetBrains IDEs
+
+Follow the same steps. The menus are identical:
+
+| IDE | Where Settings is |
 |---|---|
-| `session.hello` | Handshake: client name, protocol version, whether it answers approvals. |
-| `task.dispatch` | Start a Helm-run agent (optionally in its own git worktree, or resuming a session). |
-| `agents.list` | List known agents and their state. |
-| `agent.kill` | Kill an agent. |
-| `agent.inject` | Queue a message for an agent (delivered at the end of its turn for terminal sessions). |
-| `agent.stop` | Terminal: soft stop at the next tool call; Helm-run: kill. |
-| `agent.endSession` | End a terminal session. |
-| `agent.finish` | Close a Helm-run agent's conversation. |
-| `agent.takeOver` | End a terminal session and resume it as a Helm-run agent. |
-| `agent.pause` / `agent.resume` | Hold or release an agent (a subagent, or a session and all its subagents) at its next tool call. |
-| `agent.result` | A finished subagent's final reply. |
-| `sessions.unconnected` | Claude Code processes running without a Helm hook connection. |
-| `events.subscribe` | Stream events, replaying from a sequence number. |
-| `event` | Notification carrying one event. |
-| `approvals.list` | List pending approvals. |
-| `approval.respond` | Answer an approval; the first answer wins. |
-| `worktree.remove` | Remove an agent's worktree. |
-| `hook.report` | Used by `helm hook` to report a Claude Code hook event. |
-| `hook.wait` | Used by `helm hook` to wait for a held `PreToolUse` to be released. |
-| `settings.get` / `settings.set` | Read or change daemon settings. |
+| macOS, any JetBrains IDE | *IDE name* → **Settings…** (⌘,) |
+| Linux / Windows | **File → Settings…** (Ctrl+Alt+S) |
 
-## Platform support
+Then go to **Plugins → ⚙ → Install Plugin from Disk…**, restart, and start Subvisor from the status bar.
 
-macOS and Linux are supported. Windows is experimental and not tested in CI: pass `helmd --claude-bin <path-to-claude.exe>`.
+Use **one daemon for all your IDEs.** Every open IDE window connects to the same daemon and shows the same agents. By default each window lists only the current project's agents; see [Settings](#settings).
 
-## Development notes
+### 5. Connect your terminal sessions
 
-On macOS 27, release builds may fail loading proc-macro dylibs ("mis-aligned LINKEDIT string pool"). Build with `CARGO_PROFILE_RELEASE_STRIP=none`.
+To follow Claude Code sessions that you start in a terminal, connect them once. Either:
+- in the IDE: **Tools → Subvisor → Connect Terminal Sessions…**, also in the status-bar menu, or
+- in a terminal:
+
+```sh
+subvisor hooks install     # register the hooks plugin with Claude Code
+subvisor hooks status      # check it (add --json for scripts)
+```
+
+This runs `claude plugin marketplace add` and `claude plugin install` for you. Subvisor never edits your Claude Code settings files.
+
+Then:
+- **Restart your running Claude Code sessions.** Only new sessions load the hooks. Sessions that are still running show as *Not connected* until you restart them.
+- **Trust the folder** when Claude Code asks, the first time it runs in a folder. Hooks don't fire in an untrusted folder.
+
+To try it on one session without installing anything permanently:
+
+```sh
+claude --plugin-dir ~/.subvisor/claude-plugin
+```
+
+The folder exists once the daemon has run at least once.
+
+---
+
+## Using it: a quick tour
+
+1. In a connected terminal session, ask Claude Code something that uses subagents, for example: *"Use 3 subagents in parallel to review the networking, database and UI layers, then give me a combined report."*
+2. In the **Subvisor** tool window, the session appears with three subagents under it, each showing what it is doing.
+3. Select one and click **Pause**. It holds at its next tool call while the others continue. Click **Resume** to let it carry on.
+4. Select another and click **Stop**. It wraps up and reports what it found so far.
+5. When a subagent finishes, select it and click **View Result** to read its reply.
+6. Click **Open as Board** to see every agent as a card in an editor tab.
+
+To start an agent from the IDE: right-click in the editor and choose **Send to Subvisor…**. Write the task, optionally tick **Isolate in a git worktree**, and click **Send**.
+
+To start one from the command line instead:
+
+```sh
+subvisor run "Summarize README.md in one sentence"   # start an agent and follow its output
+subvisor tail <agent-id>                             # replay or follow an agent's events
+subvisor kill <agent-id>                             # stop it
+```
+
+---
+
+## Settings
+
+### In the IDE: Settings → Tools → Subvisor
+
+| Setting | Default | What it does |
+|---|---|---|
+| **Path to subvisor** | empty: look it up on `PATH` | The daemon binary the IDE starts. Set this if Start can't find it. |
+| **Start Subvisor automatically when a project opens** | off | Starts the daemon with the IDE instead of waiting for you to click Start. |
+| **Default model** | empty: Claude Code's default | The model for agents started with *Send to Subvisor…*, for example `sonnet` or `opus`. |
+| **Show agents from all projects** | off | Off: each IDE window lists only agents working inside its project, plus any agent with a pending approval. On: every window lists every agent. |
+| **Wait for an IDE answer before showing the terminal prompt** | 30 seconds | For terminal sessions: how long a permission request waits for an answer in the IDE before Claude Code's own terminal prompt appears. `0` shows the terminal prompt at once. This setting is stored by the daemon, so it applies to every IDE, and it can only be changed while the daemon is running. |
+
+The IDE-side settings are stored in `subvisor.xml` in the IDE's config folder. They aren't synced between machines.
+
+### In the tool window
+
+- **Clear Finished** hides finished agents in that window and on the board. Nothing is deleted.
+- **Pause All / Resume All** on a session row act on that session and its subagents only, not on other sessions.
+
+### Daemon command-line options
+
+`subvisor serve` runs the daemon in the foreground; this is what the IDE runs for you.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--port <n>` | `0`: pick a free port | The local port to listen on. Clients find it through `~/.subvisor/daemon.json`, so you rarely need this. |
+| `--claude-bin <path>` | `claude` on `PATH`, then `~/.local/bin/claude` and `~/.claude/local/claude` | The Claude Code binary to run. |
+
+### Environment variables
+
+| Variable | What it does |
+|---|---|
+| `SUBVISOR_HOME` | Where Subvisor keeps its data. The default is `~/.subvisor`. Set it to run a separate, isolated instance, for example for testing. |
+| `SUBVISOR_CLAUDE_BIN` | The path to the `claude` binary. It takes precedence over `PATH`. |
+| `SUBVISOR_HOOK_DEBUG=1` | Hooks print why they did nothing to stderr. By default they stay silent so they never get in Claude Code's way. |
+| `RUST_LOG` | How much the daemon logs: `info` by default, or `debug` / `warn`. |
+
+### Files and folders
+
+| Path | What it is |
+|---|---|
+| `~/.subvisor/` | Subvisor's data folder. Only your user can read it (permissions `0700`). |
+| `~/.subvisor/daemon.json` | The running daemon's port, process id and access token (`0600`). It's removed when the daemon stops. |
+| `~/.subvisor/subvisor.db` | The event log, a SQLite database: agents, their output, approvals and state. It is kept across restarts. |
+| `~/.subvisor/daemon.log` | The daemon's log, when the IDE started it. |
+| `~/.subvisor/claude-plugin/` | The hooks plugin that Claude Code loads. It's rewritten each time the daemon starts. |
+| `<repo>/.subvisor/worktrees/<agent-id>` | The git worktree of an agent started with *Isolate in a git worktree*, on branch `subvisor/<agent-id>`. `.subvisor/` is added to `.git/info/exclude`, not to `.gitignore`, and the IDE doesn't index it. Remove one with **Remove Worktree…**; the branch is kept. |
+
+---
+
+## Upgrading
+
+1. Install the new plugin zip and restart the IDE.
+2. Restart the daemon: **Stop Subvisor**, then **Start Subvisor**. The new daemon rewrites the hooks plugin.
+3. Restart your Claude Code terminal sessions so they load the new hooks. Sessions you don't restart keep working with the features of their old hooks. For example, a session from before subagent support shows no subagents, and Pause does nothing on it.
+
+## Uninstall
+
+```sh
+subvisor hooks uninstall        # remove the hooks plugin from Claude Code
+rm ~/.local/bin/subvisor        # or wherever you put it
+rm -rf ~/.subvisor              # deletes the event log and settings
+```
+
+In the IDE, go to **Settings → Plugins**, find Subvisor, and uninstall it. Worktrees under `<repo>/.subvisor/worktrees` and their `subvisor/*` branches are left in place; remove them with `git worktree remove` and `git branch -D`.
+
+---
+
+## Privacy and security
+
+- **Everything stays on your machine.** Subvisor itself makes no network connections except to its own daemon on `127.0.0.1`. Claude Code talks to Anthropic exactly as it does without Subvisor.
+- **The daemon is local and locked down.**
+  - It listens only on `127.0.0.1`.
+  - Every connection needs the token in `~/.subvisor/daemon.json`, which only your user can read.
+  - Requests with a foreign `Host` or `Origin` header are refused, so web pages in your browser can't talk to it.
+- **The event log holds what your agents saw and said.** That includes prompts, agent output, tool inputs (file paths, commands, file edits) and results, so it can contain source code and any data your agents read.
+  - Anthropic API keys and `Bearer` tokens are masked before anything is written to it.
+  - Nothing else is masked.
+  - Treat `~/.subvisor/subvisor.db` like your shell history. Delete it to clear the history.
+- **No permission bypass.** Subvisor never starts Claude Code with flags that skip permissions. Approvals still go through Claude Code's normal permission system, and Subvisor only answers them when you click Approve or Deny.
+- **Company policy is respected.** If your organization's managed Claude Code settings block plugin hooks (`disableAllHooks`, `allowManagedHooksOnly`, `strictPluginOnlyCustomization`), Subvisor detects it. `subvisor hooks status` reports it, and the IDE disables Connect Terminal Sessions with an explanation.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| The tool window says no agents, but Claude Code is running | Those sessions started before the hooks were installed. Restart them. Check that `subvisor hooks status` reports the hooks as installed. |
+| A session shows as **Not connected** | Same as above: restart that Claude Code session. |
+| **Subvisor: Stopped**, and Start does nothing | Set **Path to subvisor** in settings. Then check `~/.subvisor/daemon.log`. |
+| The status bar says the plugin can't sync | The daemon is older than the plugin. Stop it from the notification, then Start again. |
+| Approvals never reach the IDE | Claude Code's `auto` permission mode approves many actions itself, so fewer requests reach Subvisor. This is expected. Also make sure you trusted the folder in Claude Code. |
+| Pause seems to do nothing | Pause takes effect at the agent's **next tool call**. An agent that is thinking, or in the middle of a long command such as a build, holds when that step ends. |
+| Hooks act strangely | Run the session with `SUBVISOR_HOOK_DEBUG=1` set to see what the hooks are doing. |
+
+## Known limitations
+
+- **Pause and Stop act at the next tool call.** Neither can interrupt a long-running command that's already started. **End Session** can, but it ends the whole terminal session.
+- **A pause lasts at most about an hour.** After that the daemon resumes the agent itself, because Claude Code limits how long a hook may wait.
+- **Choosing a model per subagent, re-running a subagent, and starting agent teams from the IDE** are planned but not built yet.
+- **There's no VS Code extension yet.**
+- **Claude Code updates itself often.** Subvisor relies on its hook behaviour, which was checked against version 2.1.337. If something stops working after a Claude Code update, please open an issue.
+
+---
+
+## Project layout and development
+
+| Path | What |
+|---|---|
+| `daemon/` | Rust workspace: the daemon and CLI, the Claude Code adapter, storage, and the protocol types |
+| `ide/jetbrains/` | The Kotlin plugin. Its [README](ide/jetbrains/README.md) covers building, `runIde` and a manual test checklist. |
+| `protocol/` | JSON Schemas and Kotlin/TypeScript types generated from the Rust protocol crate |
+| `docs/` | Design specs, architecture decisions (`docs/adr/`) and [protocol notes for client authors](docs/protocol-notes.md) |
+
+```sh
+cd daemon && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
+cd ide/jetbrains && ./gradlew build test verifyPlugin
+```
+
+## License
+
+Not chosen yet. Until a license is added, all rights are reserved.
+
+Subvisor isn't affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic.

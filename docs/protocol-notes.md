@@ -1,6 +1,33 @@
 # Protocol notes for client authors
 
-Short, practical notes on `helmd`'s JSON-RPC protocol for anyone writing a client (first: the M1b Android Studio plugin). The types are in `daemon/crates/helm-protocol/src/` and generated into `protocol/generated/` (Kotlin, TypeScript). The method list is in the [README](../README.md#rpc-methods).
+Short, practical notes on `helmd`'s JSON-RPC protocol for anyone writing a client (first: the M1b Android Studio plugin). The types are in `daemon/crates/helm-protocol/src/` and generated into `protocol/generated/` (Kotlin, TypeScript). The method list is [below](#methods).
+
+## Methods
+
+JSON-RPC over the daemon's WebSocket (see `daemon/crates/helm-protocol/src/rpc.rs`).
+
+| Method | Purpose |
+|---|---|
+| `session.hello` | Handshake: client name, protocol version, whether it answers approvals. |
+| `task.dispatch` | Start a Helm-run agent (optionally in its own git worktree, or resuming a session). |
+| `agents.list` | List known agents and their state. |
+| `agent.kill` | Kill an agent. |
+| `agent.inject` | Queue a message for an agent (delivered at the end of its turn for terminal sessions). |
+| `agent.stop` | Terminal: soft stop at the next tool call; Helm-run: kill. |
+| `agent.endSession` | End a terminal session. |
+| `agent.finish` | Close a Helm-run agent's conversation. |
+| `agent.takeOver` | End a terminal session and resume it as a Helm-run agent. |
+| `agent.pause` / `agent.resume` | Hold or release an agent (a subagent, or a session and all its subagents) at its next tool call. |
+| `agent.result` | A finished subagent's final reply. |
+| `sessions.unconnected` | Claude Code processes running without a Helm hook connection. |
+| `events.subscribe` | Stream events, replaying from a sequence number. |
+| `event` | Notification carrying one event. |
+| `approvals.list` | List pending approvals. |
+| `approval.respond` | Answer an approval; the first answer wins. |
+| `worktree.remove` | Remove an agent's worktree. |
+| `hook.report` | Used by `helm hook` to report a Claude Code hook event. |
+| `hook.wait` | Used by `helm hook` to wait for a held `PreToolUse` to be released. |
+| `settings.get` / `settings.set` | Read or change daemon settings. |
 
 ## Connecting: snapshot, then subscribe
 
